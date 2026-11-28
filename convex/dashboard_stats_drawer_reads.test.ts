@@ -8,7 +8,7 @@ import { confirmedForDemandWindow } from "./lib/missed_revenue";
 
 type FilterSet = Record<string, Array<{ op: string; value: unknown }>>;
 
-function makeEmptyContext(reservationRows: any[] = []) {
+function makeEmptyContext(reservationRows: any[] = [], insuranceClaimRows: any[] = []) {
   const reservationReads: Array<{ index: string; filters: FilterSet }> = [];
   const collectedReads: Array<{ table: string; index: string; filters: FilterSet }> = [];
   const db = {
@@ -53,6 +53,7 @@ function makeEmptyContext(reservationRows: any[] = []) {
         async collect() {
           collectedReads.push({ table, index, filters: structuredClone(filters) });
           if (table === "reservations") reservationReads.push({ index, filters: structuredClone(filters) });
+          if (table === "insurance_claims") return insuranceClaimRows;
           if (table !== "reservations") return [];
           const matches = reservationRows.filter((row) => Object.entries(filters).every(([field, entries]) =>
             entries.every(({ op, value }) => op === "eq" ? row[field] === value
@@ -268,6 +269,36 @@ describe("actual headline handler reuses confirmed pickup rows", () => {
       expect(context.reservationReads.some(({ index, filters }) => index === "by_account_revenue_date" &&
         filters.account_slug?.some(({ value }) => value === "dbcinema_web") &&
         filters.revenue_date?.some(({ op, value }) => op === "gte" && value === "2026-11-01"))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps insurance payouts separate from month confirmed rental revenue", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-25T12:00:00Z"));
+    try {
+      const context = makeEmptyContext([
+        { _id: "confirmed-rental", _creationTime: 1, status: "confirmed", account_slug: "dbcinema_web", start_date: "2026-11-12", end_date: "2026-11-13", pickup_date: "2026-11-12", net_to_owner_gbp: 5_309.56, order_step: "REVIEWED", items: [] },
+      ], [
+        { _id: "insurance-payout", _creationTime: 2, account_slug: "dbcinema_web", claim_date: "2026-11-14", amount_gbp: 1_292, payout_amount_gbp: 1_292, credited_to_month: "2026-11", status: "added_to_revenue", stage: "added_to_revenue", created_at: "2026-11-14T12:00:00.000Z" },
+      ]);
+
+      const headlineHandler = Reflect.get(getRentalHeadlineStats, "_handler") as (
+        ctx: unknown,
+        args: { accountSlug: null },
+      ) => Promise<{ monthly: { confirmed_revenue: number; current_earnings: number } }>;
+      const fallbackHandler = Reflect.get(getStatsDrawerData, "_handler") as (
+        ctx: unknown,
+        args: { accountSlug: null; _bypassMv: true },
+      ) => Promise<{ confirmed: { month_revenue: number; claims_value_gbp: number } }>;
+      const headline = await headlineHandler(context.ctx, { accountSlug: null });
+      const fallback = await fallbackHandler(context.ctx, { accountSlug: null, _bypassMv: true });
+
+      expect(headline.monthly.confirmed_revenue).toBe(5_309.56);
+      expect(headline.monthly.current_earnings).toBe(5_309.56);
+      expect(fallback.confirmed.month_revenue).toBe(5_309.56);
+      expect(fallback.confirmed.claims_value_gbp).toBe(1_292);
     } finally {
       vi.useRealTimers();
     }

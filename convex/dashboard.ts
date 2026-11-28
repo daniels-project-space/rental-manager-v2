@@ -1848,9 +1848,9 @@ export const getStatsDrawerData = query({
 
     const todayDay = parseInt(today.slice(8, 10), 10);
 
-    // Insurance claims credited to the current month — match the SAME predicate
-    // revenue.ts:343-351 uses for the lifetime chart's white bar so the Month
-    // Confirmed tile and the lifetime current-month claims agree.
+    // Insurance claims remain a separate financial component. They are
+    // returned as claims_value_gbp below and must not inflate confirmed rental
+    // revenue.
     const currentMonth = monthStart.slice(0, 7); // "YYYY-MM"
     let claims_count = 0;
     let claims_value_gbp = 0;
@@ -1913,7 +1913,7 @@ export const getStatsDrawerData = query({
 
     const confirmed = {
       month_count: monthBookedRentals.length,
-      month_revenue: Math.round((monthBookedRevenue + claims_value_gbp) * 100) / 100,
+      month_revenue: Math.round(monthBookedRevenue * 100) / 100,
       done_count: monthDone.length,
       active_count: monthActive.length,
       upcoming_count: monthUpcoming.length,
@@ -3324,18 +3324,10 @@ async function loadRentalHeadlineStats(
       return date !== undefined && date <= today && isPostPickupRental(row);
     })
     .reduce((sum, row) => sum + netOf(row), 0);
-  const claimRows = accountSlug
-    ? await ctx.db.query("insurance_claims")
-        .withIndex("by_account", (q) => q.eq("account_slug", accountSlug)).collect()
-    : await ctx.db.query("insurance_claims").collect();
-  const claimsThisMonth = claimRows.reduce((sum, claim) => {
-    const payout = claim.payout_amount_gbp;
-    return claim.credited_to_month === monthKey && typeof payout === "number" && Number.isFinite(payout)
-      ? sum + payout
-      : sum;
-  }, 0);
-  const confirmedRevenue = Math.round((monthly.netGbp + claimsThisMonth) * 100) / 100;
-  const earnedRevenue = Math.round((earnedThisMonth + claimsThisMonth) * 100) / 100;
+  // Confirmed and earned revenue are rental income only. Insurance payouts
+  // are reported separately in the claims data, never in rental projections.
+  const confirmedRevenue = Math.round(monthly.netGbp * 100) / 100;
+  const earnedRevenue = Math.round(earnedThisMonth * 100) / 100;
   const activeRentals = [...ongoingRows.map((row) => ({ row, kind: "ongoing" as const })),
     ...upcomingRows.map((row) => ({ row, kind: "upcoming" as const }))]
     .map(({ row, kind }) => {
