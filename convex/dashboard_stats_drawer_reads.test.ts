@@ -274,12 +274,12 @@ describe("actual headline handler reuses confirmed pickup rows", () => {
     }
   });
 
-  it("keeps insurance payouts separate from month confirmed rental revenue", async () => {
+  it("counts a credited insurance payout once in month confirmed revenue", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-25T12:00:00Z"));
     try {
       const context = makeEmptyContext([
-        { _id: "confirmed-rental", _creationTime: 1, status: "confirmed", account_slug: "dbcinema_web", start_date: "2026-11-12", end_date: "2026-11-13", pickup_date: "2026-11-12", net_to_owner_gbp: 5_309.56, order_step: "REVIEWED", items: [] },
+        { _id: "confirmed-rental", _creationTime: 1, status: "confirmed", account_slug: "dbcinema_web", start_date: "2026-11-12", end_date: "2026-11-13", pickup_date: "2026-11-12", net_to_owner_gbp: 4_017.56, order_step: "REVIEWED", items: [] },
       ], [
         { _id: "insurance-payout", _creationTime: 2, account_slug: "dbcinema_web", claim_date: "2026-11-14", amount_gbp: 1_292, payout_amount_gbp: 1_292, credited_to_month: "2026-11", status: "added_to_revenue", stage: "added_to_revenue", created_at: "2026-11-14T12:00:00.000Z" },
       ]);
