@@ -247,16 +247,51 @@ describe("lower-value recommendations use recorded replacement value",()=>{
   {_id:"lower",name_canonical:"Canon EF 16-35mm f/2.8",kind:"lens",lens_mount:"EF",qty:1,status:"active",is_marketing_only:false,replacement_cost_gbp:800},
   {_id:"higher",name_canonical:"Canon EF 70-200mm f/2.8",kind:"lens",lens_mount:"EF",qty:1,status:"active",is_marketing_only:false,replacement_cost_gbp:1200},
   {_id:"unknown",name_canonical:"Canon EF 50mm f/1.8",kind:"lens",lens_mount:"EF",qty:1,status:"active",is_marketing_only:false},
- ];return f;}
+ ];
+  f.tables.online_listings=[];f.tables.hygglo_products=[];f.tables.hygglo_product_index=[];f.tables.listing_resolution_override=[];
+  for(const [productId,itemId,name] of [[10,"original","Canon EF 24-105mm f/4"],[11,"lower","Canon EF 16-35mm f/2.8"],[12,"higher","Canon EF 70-200mm f/2.8"],[13,"unknown","Canon EF 50mm f/1.8"]] as const){
+   f.tables.online_listings.push({account_slug:"leo",product_id:productId,name,description:`Included in this rental: • ${name}`,daily_price:30,is_published:true});
+   f.tables.hygglo_products.push({accountSlug:"leo",productId,name,masterItemId:itemId,prices:[{days:1,pricePerDay:30}]});
+   f.tables.hygglo_product_index.push({account_slug:"leo",product_id:productId,item_id:itemId});
+   f.tables.listing_resolution_override.push({account_slug:"leo",product_id:productId,components:[{item_id:itemId,qty:1}]});
+  }
+  return f;}
  it("returns only known lower replacement values, independent of daily rental cost",async()=>{
   const result=await run(lenses());expect(result).toMatchObject({target_identity_resolved:true,target_replacement_cost_gbp:1000,verification_approval_guaranteed:false,count:1});
-  expect(result.alternatives[0]).toMatchObject({name:"Canon EF 16-35mm f/2.8",replacement_cost_gbp:800});
+  expect(result.alternatives[0]).toMatchObject({name:"Canon EF 16-35mm f/2.8",replacement_cost_gbp:800,renter_safe:true,product_id:11});
  });
  it("fails closed for unknown original values and uncertain item variants",async()=>{
   const f=lenses();delete f.tables.items[0].replacement_cost_gbp;
   expect(await run(f)).toMatchObject({count:0});
   expect(await run(lenses(),"Canon RF 16-35mm f/2.8")).toMatchObject({target_identity_resolved:false,count:0});
  });
+  function cameras(){const f=fixture();f.tables.items=[
+   {_id:"original-camera",name_canonical:"BMPCC 6K Full Frame",kind:"camera",qty:1,status:"active",is_marketing_only:false,replacement_cost_gbp:2200},
+   {_id:"lower-camera",name_canonical:"BMPCC 6K Pro",kind:"camera",qty:1,status:"active",is_marketing_only:false,replacement_cost_gbp:1800},
+  ];
+   f.tables.online_listings=[];f.tables.hygglo_products=[];f.tables.hygglo_product_index=[];f.tables.listing_resolution_override=[];
+   for(const [productId,itemId,name] of [[20,"original-camera","BMPCC 6K Full Frame"],[21,"lower-camera","BMPCC 6K Pro"]] as const){
+    f.tables.online_listings.push({account_slug:"dbcinema",product_id:productId,name,description:`Included in this rental: • ${name}`,daily_price:35,is_published:true});
+    f.tables.hygglo_products.push({accountSlug:"dbcinema",productId,name,masterItemId:itemId,prices:[{days:1,pricePerDay:35}]});
+    f.tables.hygglo_product_index.push({account_slug:"dbcinema",product_id:productId,item_id:itemId});
+    f.tables.listing_resolution_override.push({account_slug:"dbcinema",product_id:productId,components:[{item_id:itemId,qty:1}]});
+   }
+   return f;}
+  const runCamera=async(f:any,camera_requirements?:Record<string,unknown>)=>{
+   const {find_owned_alternatives}=await import("./renter_bot_tools");
+   return (find_owned_alternatives as any)._handler(f.ctx,{account_slug:"dbcinema",kind:"camera",item_name:"BMPCC 6K Full Frame",lower_value_only:true,...(camera_requirements?{camera_requirements}:{})});
+  };
+  it("does not inherit a failed camera's inferred capability in lower-value recovery",async()=>{
+   const result=await runCamera(cameras());
+   expect(result).toMatchObject({camera_requirements:{},camera_search_outcome:"lower_value_options",count:1,verification_approval_guaranteed:false});
+   expect(result.alternatives[0]).toMatchObject({name:"BMPCC 6K Pro",replacement_cost_gbp:1800,renter_safe:true,product_id:21});
+   expect(result.camera_guidance).toContain("not an equivalence search");
+  });
+  it("still enforces an explicit camera capability constraint during lower-value recovery",async()=>{
+   const result=await runCamera(cameras(),{role:"interchangeable_lens"});
+   expect(result).toMatchObject({camera_requirements:{role:"interchangeable_lens"},camera_search_outcome:"needs_spec_review",count:0});
+   expect(result.camera_review_needed).toEqual([expect.objectContaining({name:"BMPCC 6K Pro",unverified_requirements:["role"]})]);
+  });
 });
 
 
@@ -265,11 +300,12 @@ describe("friend recognition requires an explicit opaque referral",()=>{
   const {requestsFriendBasketRestore}=await import("./lib/verification_failure");
   expect(requestsFriendBasketRestore("Yes, that location works and please add the quoted gear to my request.")).toBe(true);
   expect(requestsFriendBasketRestore("Yes, please add the same BMPCC 6K Full Frame kit from that referral to my inquiry for 11 December.")).toBe(true);
+  expect(requestsFriendBasketRestore("Yes, add the quoted BMPCC 6K Full Frame kit for 12 December to my rental request.")).toBe(true);
   expect(requestsFriendBasketRestore("Could you check the same BMPCC 6K Full Frame for 11 December, tell me the current price, and add it to my own request if it is available?")).toBe(true);
   expect(requestsFriendBasketRestore("Can you check availability and price and add it to my new inquiry?")).toBe(true);
   expect(requestsFriendBasketRestore("Could you check the same kit, tell me the price, and add it to my new inquiry if it is available?")).toBe(true);
   expect(requestsFriendBasketRestore("If it is available, please add the same camera to my request.")).toBe(true);
-  for(const text of ["If I ask you to add the quoted gear, what happens?","Please do not add the quoted gear.","Wait, add the quoted gear after I confirm.","How do I add this camera kit?","Maybe add it to my request if it is available.","Please add it to my request if I confirm the price and it is available."])
+  for(const text of ["If I ask you to add the quoted gear, what happens?","Please do not add the quoted gear.","No, add the quoted gear to my request.","Wait, add the quoted gear after I confirm.","How do I add this camera kit?","Maybe add it to my request if it is available.","Please add it to my request if I confirm the price and it is available.","Yes, add the gear if I confirm later."])
    expect(requestsFriendBasketRestore(text),text).toBe(false);
  });
  it("accepts a friend's referral in chat without identifying anyone by name",async()=>{
@@ -360,6 +396,7 @@ describe("Lab generation failure evidence", () => {
      case 4: return null;
      case 5: return { messages: [], rental_stage: { stage: "INQUIRY" } };
      case 6: return [];
+     case 7: return [];
      default: throw new Error(`Unexpected Lab query ${queryIndex}`);
     }
    },

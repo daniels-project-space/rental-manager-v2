@@ -1,12 +1,25 @@
 export type RecommendationLine = { name: string; qty: number; item_id?: string; product_id?: number };
 export type RecommendationUse = "standalone" | "additional" | "replacement" | "separate";
 
-/** Only unambiguous wording supplies an inferred stock scenario. This is not
- * permission to edit a booking; mixed/conditional wording still needs context. */
+/** Only affirmative booking-change language supplies an inferred basket use.
+ * Availability and recommendation questions without a change request stay
+ * read-only; negated wording such as "do not add" must never select an add. */
 export function explicitRecommendationUse(message: string): Exclude<RecommendationUse,"standalone"|"separate"> | undefined {
   const text=message.toLowerCase().replace(/[’‘]/g,"'");
-  const additional=/\b(?:add|adding)\b|\b(?:additional|extra|another|second|third)\b[^.!?]{0,35}\b(?:camera|body|kit|lens|item|gear|equipment|monitor|light|microphone|mic|drone|gimbal)s?\b/.test(text);
-  const replacement=/\b(?:replace|replacing|replacement|swap|instead)\b/.test(text);
+  const actionIsNegated=(index:number)=>{
+    const boundary=Math.max(text.lastIndexOf(".",index),text.lastIndexOf("!",index),text.lastIndexOf("?",index),text.lastIndexOf(",",index),text.lastIndexOf(";",index),text.lastIndexOf(" but ",index));
+    const prefix=text.slice(boundary+1,index);
+    return /\b(?:do\s+not|don't|does\s+not|doesn't|did\s+not|didn't|never|without|avoid|cannot|can't|not\s+(?!only\b))\b[^.!?]{0,48}$/i.test(prefix);
+  };
+  const hasPositiveAction=(pattern:RegExp)=>{
+    for(const match of text.matchAll(pattern)){
+      if(match.index!==undefined&&!actionIsNegated(match.index))return true;
+    }
+    return false;
+  };
+  const additional=hasPositiveAction(/\b(?:add|adding|include|including)\b/g) ||
+    hasPositiveAction(/\b(?:need|want|would like|would prefer|request|i'd like|we'd like)\b[^.!?]{0,35}\b(?:additional|extra|another|second|third)\b[^.!?]{0,35}\b(?:camera|body|kit|lens|item|gear|equipment|monitor|light|microphone|mic|drone|gimbal)s?\b/g);
+  const replacement=hasPositiveAction(/\b(?:replace|replacing|replacement|swap|switch|instead)\b/g);
   return additional===replacement ? undefined : additional ? "additional" : "replacement";
 }
 

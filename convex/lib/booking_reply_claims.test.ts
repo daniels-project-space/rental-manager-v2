@@ -1,9 +1,15 @@
 import {describe,it,expect} from 'vitest';
-import {claimsBookingConfirmation,claimsCurrentOwnerApproval,hasPickupDisclosure,unsupportedBookingDateClaims} from './booking_reply_claims';
+import {claimsBookingConfirmation,claimsCurrentOwnerApproval,hasPickupDisclosure,invitesBookingNextStep,unsupportedBookingDateClaims} from './booking_reply_claims';
 import {rentalStage,rentalReplyPermissions} from './rental_stage';
 import {guardDraft} from './draft_guard';
 const address='12 Example Road, London, W1A 1AA';
 describe('current rental reply permissions',()=>{
+ it('recognizes ordinary booking invitations while leaving explanations and refusals alone',()=>{
+  for(const text of ["Let me know if you'd like to proceed with the booking.","You can go ahead with your new request.","Please submit the rental request.","Please submit it from your account."])
+   expect(invitesBookingNextStep(text),text).toBe(true);
+  for(const text of ["I can't proceed with the booking until you accept the pickup area.","I can explain the next steps if you want.","I can go ahead and update your request."])
+   expect(invitesBookingNextStep(text),text).toBe(false);
+ });
  it('does not transfer current confirmation to an undated separate inquiry',()=>{
   const dates={start_date:'2026-10-08',end_date:'2026-10-09'};
   for(const text of ['Your new rental is confirmed.','Your booking is approved.','You are booked.','Your new rental is confirmed for 8 to 9 October.'])expect(unsupportedBookingDateClaims(text,dates,true)).toEqual([text]);

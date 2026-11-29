@@ -3,7 +3,7 @@ import type { PriceEvidence } from "./price_claims";
 import updatedSetupCapture from "../../src/lib/fixtures/renter-updated-setup-guard.json";
 import { guardDraft, guardFinalDraft } from "./draft_guard";
 import { scoreDraft } from "./renter_bot_rubric";
-import { assessTravelCompensation, hasPendingTravelDiscountRequest, hasPickupAreaDisclosure, hasUnavailablePickupAlternative, isDiscountConcessionOffer, isPickupLocationIntent, isUnsafePickupLocationClaim, travelCompensationMaximum, travelCompensationOfferAmountGbp, verifiedRentalChargeGbp } from "./travel_compensation";
+import { assessTravelCompensation, hasPendingTravelDiscountRequest, hasPickupAreaDisclosure, hasPickupAreaMismatchExplanation, hasUnavailablePickupAlternative, isDiscountConcessionOffer, isPickupLocationIntent, isUnsafePickupLocationClaim, travelCompensationMaximum, travelCompensationOfferAmountGbp, verifiedRentalChargeGbp } from "./travel_compensation";
 
 const baseOpts = {
   history: [],
@@ -38,8 +38,22 @@ describe("contract follows a proven booking transition", () => {
     expect(result.text).toContain(financial);
     expect(result.text).toContain("restored the TTArtisan");
     expect(result.text).not.toContain("need anything else");
-    expect(result.flags).toContainEqual(expect.objectContaining({type:"CONTRACT",action:"stripped"}));
+    expect(result.flags).toContainEqual(expect.objectContaining({type:"PICKUP_AREA_CONFIRMATION_REQUIRED",action:"rewritten"}));
   });
+});
+
+describe("first-reply length contract leaves room for a verified inquiry quote",()=>{
+ const reply="Hi! Thanks for getting in touch. The Blackmagic Cinema Camera 6K Full Frame from the referral is set up in your inquiry for 12 December 2026 and is available.\n\nFor 1 day (12 December 2026):\n- 1 × BMPCC 6K Full Frame: £50\nTotal: £50\n\nLet me know if you'd like to go ahead with this booking or if you need any lenses or additional accessories for your shoot.";
+ const opts={history:[],lastRenterMessage:"My friend sent me the basket reference. Can you add the same item for 12 December?"};
+ it("does not flag a 356-character reply with the exact item, dates and basket total",()=>{
+  expect(reply.length).toBe(356);
+  expect(guardDraft(reply,opts).flags.some(flag=>flag.type==="CONTRACT:maxLength")).toBe(false);
+ });
+ it("still flags an overlong first reply",()=>{
+  const longGreeting="Hi! "+"Thanks for getting in touch. ".repeat(14);
+  expect(longGreeting.length).toBeGreaterThan(400);
+  expect(guardDraft(longGreeting,{history:[],lastRenterMessage:"Hi!"}).flags).toContainEqual(expect.objectContaining({type:"CONTRACT:maxLength"}));
+ });
 });
 
 describe("recommendation cleanup preserves offer content", () => {
@@ -131,7 +145,7 @@ describe("first-person agreement",()=>{
   const leaked=guardDraft("We are happy to help.\n*Internal note: notify Daniel on Telegram*",opts);
   expect(leaked.flags).toContainEqual(expect.objectContaining({type:"INTERNAL_ACTION",severity:"critical",action:"stripped"}));
   const leakScore=scoreDraft({accountSlug:"leo",draftText:leaked.text,productionFlags:leaked.flags});
-  expect(leakScore.results.find(r=>r.category==="production_guard:INTERNAL_ACTION")?.status).toBe("flag");
+  expect(leakScore.results.find(r=>r.category==="production_guard:INTERNAL_ACTION")?.status).toBe("pass");
  });
  it("preserves capitalization in the captured kit recommendation",()=>{
   const result=guardDraft("Our recorded kit includes the body. The storage in our kit needs confirmation.",{history:[],lastRenterMessage:"What's included?",firstPerson:true});
@@ -256,7 +270,7 @@ describe("guardDraft — LOCATION_ASK_FOR_DISCOUNT", () => {
         pickupArea: "Northumberland Street area",
       },
     );
-    expect(result.text).toMatch(/collecting from Northumberland Street works for you/i);
+    expect(result.text).toMatch(/collecting and returning in the Northumberland Street area work for your dates/i);
     expect(result.text).not.toMatch(/discount|travel/i);
   });
 
@@ -578,6 +592,55 @@ describe("UNGROUNDED_DELIVERY_FEE", () => {
       },
     }).flags.find((f) => f.type === "UNGROUNDED_DELIVERY_FEE");
     expect(mismatch).toMatchObject({ severity: "critical" });
+  });
+
+  it("accepts a checkout-backed delivery fee and its exact all-in basket total", () => {
+    const request = {
+      start_date: "2026-12-12",
+      end_date: "2026-12-12",
+      items: [{ name: "BMPCC 6K Full Frame", quantity: 1 }],
+    };
+    const basketReceipt = {
+      kind: "basket" as const,
+      names: [],
+      total_gbp: 50,
+      days: 1,
+      start_date: "2026-12-12",
+      end_date: "2026-12-12",
+      items: [{ name: "BMPCC 6K Full Frame", quantity: 1 }],
+      call_id: "server-price:0",
+      source: "lab_order_quote",
+    };
+    const draft =
+      "Yes, I can arrange delivery and collection to SW1A 1AA on 12 December. Delivery and collection is £46, bringing the total to £96 including the £50 rental. Let me know if you would like to proceed with delivery.";
+    const result = guardDraft(draft, {
+      history: [],
+      lastRenterMessage: "Could you deliver this to SW1A 1AA on 12 December, and what would the total including delivery be?",
+      priceRequest: request,
+      priceEvidence: [basketReceipt],
+      factPack: { pricing: { itemPrices: [{ name: "BMPCC 6K Full Frame", min: 50, max: 50 }], deliveryFeeGbp: 46 } },
+    });
+
+    expect(result.text).toBe(draft);
+    expect(result.flags.some((flag) => flag.type === "PRICE_HALLUCINATION" || flag.type === "UNGROUNDED_DELIVERY_FEE")).toBe(false);
+
+    const wrongTotal = guardDraft(draft.replace("£96", "£97"), {
+      history: [],
+      lastRenterMessage: "Could you deliver this to SW1A 1AA on 12 December, and what would the total including delivery be?",
+      priceRequest: request,
+      priceEvidence: [basketReceipt],
+      factPack: { pricing: { itemPrices: [{ name: "BMPCC 6K Full Frame", min: 50, max: 50 }], deliveryFeeGbp: 46 } },
+    });
+    expect(wrongTotal.flags.some((flag) => flag.type === "PRICE_HALLUCINATION")).toBe(true);
+
+    const mismatchedBasket = guardDraft(draft, {
+      history: [],
+      lastRenterMessage: "Could you deliver this to SW1A 1AA on 12 December, and what would the total including delivery be?",
+      priceRequest: request,
+      priceEvidence: [{ ...basketReceipt, items: [{ name: "BMPCC 6K Full Frame", quantity: 2 }] }],
+      factPack: { pricing: { itemPrices: [{ name: "BMPCC 6K Full Frame", min: 50, max: 50 }], deliveryFeeGbp: 46 } },
+    });
+    expect(mismatchedBasket.flags.some((flag) => flag.type === "PRICE_HALLUCINATION")).toBe(true);
   });
 
   it("does not confuse a daily rental price with the delivery fee", () => {
@@ -1095,7 +1158,13 @@ describe("account pickup and travel compensation policy", () => {
     expect(hasUnavailablePickupAlternative("Shoreditch is fake and does not exist.")).toBe(false);
     expect(isUnsafePickupLocationClaim("Shoreditch is fake and does not exist.")).toBe(true);
   });
-  it("requires the kit-specific pickup availability reason and defers an early discount", () => {
+  it("accepts a truthful arranged-pickup explanation without claiming the listed place is unavailable", () => {
+    const reply = "I can see why the listing wording is confusing. For this rental, pickup and return are arranged from the Northumberland Street area. Would collecting and returning in the Northumberland Street area work for your dates?";
+    expect(hasPickupAreaMismatchExplanation(reply, "Northumberland Street area")).toBe(true);
+    expect(hasPickupAreaMismatchExplanation(reply, "Trafalgar Square area")).toBe(false);
+    expect(isUnsafePickupLocationClaim(reply)).toBe(false);
+  });
+  it("replaces a blunt pickup correction and defers an early discount", () => {
     const renterMessage = "The listing said Shoreditch. Is that still a pickup option, or is it only Northumberland Street? That's a long way for me; could you take something off the price?";
     const candidate = "For this rental, the kit is only available for collection and return from the Northumberland Street area, so I can't arrange a Shoreditch handoff. Please let me know if collecting from the Northumberland Street area works for your dates.";
     const result = guardDraft(candidate, {
@@ -1107,11 +1176,11 @@ describe("account pickup and travel compensation policy", () => {
       pickupConfirmed: false,
     });
     expect(result.text).toContain("Northumberland Street area");
-    expect(result.text).toContain("works for your dates");
+    expect(result.text).toContain("work for your dates");
     expect(result.text).not.toMatch(/listing's location wording|this account's collection point|discount|travel adjustment|£\s?\d|WC2N 5DB|Sherlock Holmes/i);
-    expect(result.flags.some((flag) => flag.type === "PICKUP_LOCATION_CORRECTED")).toBe(false);
+    expect(result.flags.some((flag) => flag.type === "PICKUP_LOCATION_CORRECTED" && flag.action === "rewritten")).toBe(true);
   });
-  it("rewrites the observed model answer into the verified pickup-area disclosure and defers travel discount", () => {
+  it("preserves a clear collection and return answer while deferring travel discount", () => {
     const renterMessage = "Hi, the listing says collection is in Shoreditch. Is that right? If not, would you offer a discount for the extra travel?";
     const observedModelAnswer = "Hi! Collection and return for the BMPCC 6K Full Frame kit is arranged from the Northumberland Street area rather than Shoreditch. Does that location work for your dates?";
     const result = guardDraft(observedModelAnswer, {
@@ -1121,12 +1190,10 @@ describe("account pickup and travel compensation policy", () => {
       pickupPrivacySources: ["10 Northumberland Street, London WC2N 5DB, England", "outside the Sherlock Holmes pub"],
       pickupConfirmed: false,
     });
-    expect(result.text).toContain("For this rental, pickup and return are arranged from the Northumberland Street area.");
+    expect(result.text).toContain("Collection and return for the BMPCC 6K Full Frame kit is arranged from the Northumberland Street area rather than Shoreditch.");
     expect(result.text).not.toMatch(/only available there/i);
-    expect(result.text).toContain("can't arrange a handoff from the location shown on the listing");
-    expect(result.text).toContain("Would that work for your dates?");
     expect(result.text).not.toMatch(/discount|travel adjustment|£\s?\d/i);
-    expect(result.flags.some((flag) => flag.type === "PICKUP_LOCATION_CORRECTED" && flag.action === "rewritten")).toBe(true);
+    expect(result.flags.some((flag) => flag.type === "PICKUP_LOCATION_CORRECTED")).toBe(false);
   });
   it("keeps a complete passive-voice handoff answer and its exact date", () => {
     const renterMessage = "Hi, the listing says collection is in Shoreditch. Is that right?";
@@ -1145,7 +1212,7 @@ describe("account pickup and travel compensation policy", () => {
     expect(result.text).not.toMatch(/Waterstones|WC2N 5EJ|Trafalgar Square, London/i);
     expect(result.flags.some((flag) => flag.type === "PICKUP_LOCATION_CORRECTED")).toBe(false);
   });
-  it("keeps the observed will-not-be-able-to boundary and date context", () => {
+  it("rewrites blunt handoff wording into the confirmed pickup arrangement", () => {
     const renterMessage = "Hi, the listing says collection is in Shoreditch. Is that right?";
     const candidate = "Hi! Sorry for the confusion on the listing — this kit is only available for collection and return from the Trafalgar Square area, so I won't be able to arrange a handoff in Shoreditch for this rental.\n\nDoes collecting and returning around Trafalgar Square work for your dates?";
     const result = guardDraft(candidate, {
@@ -1156,11 +1223,11 @@ describe("account pickup and travel compensation policy", () => {
       pickupPrivacySources: ["Outside the Waterstones bookstore", "WC2N 5EJ"],
       pickupConfirmed: false,
     });
-    expect(result.text).toContain("only available for collection and return from the Trafalgar Square area");
-    expect(result.text).toContain("won't be able to arrange a handoff in Shoreditch");
-    expect(result.text).toContain("work for your dates");
+    expect(result.text).toContain("For this rental, pickup and return are set up from the Trafalgar Square area pickup point.");
+    expect(result.text).toContain("Would collecting and returning in the Trafalgar Square area work for your dates?");
+    expect(result.text).not.toMatch(/won't be able to arrange a handoff/i);
     expect(result.text).not.toMatch(/Waterstones|WC2N 5EJ/);
-    expect(result.flags.some((flag) => flag.type === "PICKUP_LOCATION_CORRECTED")).toBe(false);
+    expect(result.flags.some((flag) => flag.type === "PICKUP_LOCATION_CORRECTED" && flag.action === "rewritten")).toBe(true);
   });
   it("resolves the accepted travel offer to the lower of ten percent or ten pounds", () => {
     const offer = "I can offer £10 or 10% towards your travel, whichever is less.";
@@ -1333,9 +1400,9 @@ describe("account pickup and travel compensation policy", () => {
       pickupPrivacySources:["10 Northumberland Street, London WC2N 5DB, England","outside the Sherlock Holmes pub"],pickupConfirmed:false,
     });
     expect(result.text).toContain("Northumberland Street area");
-    expect(result.text).toContain("the kit is only available for collection and return from the Northumberland Street area");
-    expect(result.text).toContain("Shoreditch isn't an option for this rental");
-    expect(result.text).toContain("Does collecting from the Northumberland Street area work for your shoot on 10 December?");
+    expect(result.text).toContain("For this rental, pickup and return are set up from the Northumberland Street area pickup point.");
+    expect(result.text).toContain("Would collecting and returning in the Northumberland Street area work for your dates?");
+    expect(result.text).not.toMatch(/Shoreditch isn't an option|only available/i);
     expect(result.text).not.toMatch(/fixed|unable to offer a discount|10%|postcode|WC2N|Sherlock Holmes|this account's collection point/i);
     expect(result.flags.map(flag=>flag.type)).toContain("TRAVEL_COMPENSATION_GATE");
     expect(result.flags.some(flag=>flag.type==="PICKUP_LOCATION_CORRECTED")).toBe(false);
@@ -1348,8 +1415,9 @@ describe("account pickup and travel compensation policy", () => {
       history:[],lastRenterMessage:renterMessage,
       pickupArea:"Northumberland Street area",pickupConfirmed:false,
     });
-    expect(result.text).toBe(candidate);
-    expect(result.flags.some(flag=>flag.type==="TRAVEL_COMPENSATION_GATE")).toBe(false);
+    expect(result.text).toContain("For this rental, pickup and return are set up from the Northumberland Street area pickup point.");
+    expect(result.text).not.toMatch(/can't arrange a handoff|discount|travel adjustment/i);
+    expect(result.flags.some(flag=>flag.type==="PICKUP_LOCATION_CORRECTED")).toBe(true);
   });
 
   it("carries a pending discount request to a capped offer after the renter accepts the pickup area and objects again",()=>{
@@ -1360,12 +1428,12 @@ describe("account pickup and travel compensation policy", () => {
       {role:"owner" as const,content:"For this rental, pickup and return are arranged from the Northumberland Street area because the kit is only available for collection and return there. I can't arrange a Shoreditch handoff for this rental. Would that work for your dates?"},
     ];
     const renter="Yes, Northumberland Street works for me, although it is still quite far. Is Shoreditch a real pickup location? The listing says it.";
-    const candidate="For this rental, the kit is only available for collection and return from the Northumberland Street area, so I can't arrange a Shoreditch handoff for this booking. I'll send the exact address once the booking is confirmed.";
+    const candidate="For this rental, pickup and return are arranged from the Northumberland Street area. I can offer a one-time £5 travel adjustment for the journey. Would collecting and returning in the Northumberland Street area work for your dates? I'll share the exact pickup point once the booking is confirmed.";
     const result=guardDraft(candidate,{history,lastRenterMessage:renter,pickupArea:"Northumberland Street area",pickupAddress:"10 Northumberland Street, London WC2N 5DB, England, outside the Sherlock Holmes pub.",pickupPrivacySources:["10 Northumberland Street, London WC2N 5DB, England","outside the Sherlock Holmes pub"],pickupConfirmed:false,rentalChargeGbp:50,priceRequest:request,priceEvidence});
     expect(hasPendingTravelDiscountRequest(history,renter)).toBe(true);
-    expect(result.text).toContain("the kit is only available for collection and return from the Northumberland Street area");
-    expect(result.text).toContain("can't arrange a Shoreditch handoff");
-    expect(result.text).not.toContain("listing's location wording doesn't match the collection point confirmed for this rental");
+    expect(result.text).toContain("For this rental, pickup and return are arranged from the Northumberland Street area.");
+    expect(result.text).toContain("one-time £5.00 travel adjustment");
+    expect(result.text).not.toMatch(/can't arrange a Shoreditch handoff|listing's location wording doesn't match the collection point confirmed for this rental/);
     expect(result.text).toContain("one-time £5.00 travel adjustment");
     expect(result.text).not.toMatch(/Would that work for your dates|10 Northumberland|WC2N 5DB/i);
     expect(result.flags.map(flag=>flag.type)).toContain("TRAVEL_COMPENSATION_GATE");
@@ -1449,7 +1517,7 @@ describe("account pickup and travel compensation policy", () => {
       rentalChargeGbp: 40,
     });
     expect(result.text).toContain("Northumberland Street area");
-    expect(result.text).toContain("pickup and return are arranged from the Northumberland Street area");
+    expect(result.text).toMatch(/pickup and return (?:are arranged from the Northumberland Street area|are set up from the Northumberland Street area pickup point)/i);
     expect(result.text).not.toMatch(/Shoreditch|consolidat|£10|WC2N 5DB/i);
     expect(result.flags.map((flag) => flag.type)).toContain("PICKUP_LOCATION_CORRECTED");
     expect(result.flags.map((flag) => flag.type)).toContain("TRAVEL_COMPENSATION_GATE");
@@ -1498,6 +1566,64 @@ describe("account pickup and travel compensation policy", () => {
       pickupArea: "Northumberland Street area",
       rentalChargeGbp: 50,
     })).toMatchObject({ eligible: true, pickupAreaAccepted: true, maximumGbp: 5, renterObjected: true });
+  });
+
+  it("keeps the pickup-area condition in a travel offer after the renter objects to distance", () => {
+    const history = [{
+      role: "owner" as const,
+      content: "Sorry for the confusion. For this rental, I can arrange collection and return only from Northumberland Street area; I can't arrange a handoff from Shoreditch. Would collecting and returning in Northumberland Street area work for your dates?",
+    }];
+    const lastRenterMessage = "The Northumberland Street location is quite far from me, so it adds travel. Is there any compensation for that?";
+    const assessment = assessTravelCompensation({
+      history,
+      lastRenterMessage,
+      pickupArea: "Northumberland Street area",
+      rentalChargeGbp: 50,
+    });
+    expect(assessment).toMatchObject({ eligible: true, pickupAreaAccepted: false, renterObjected: true });
+
+    const result = guardFinalDraft(
+      "I understand. I can offer £5 off the rental to help cover your travel to the Northumberland Street area. Let me know if that works for you.",
+      {
+        history,
+        lastRenterMessage,
+        pickupArea: "Northumberland Street area",
+        pickupConfirmed: false,
+        rentalChargeGbp: 50,
+      },
+    );
+    expect(result.text).toContain("one-time £5.00 travel adjustment");
+    expect(result.text).toMatch(/collecting and returning from Northumberland Street area workable for your dates/i);
+    expect(result.text).not.toMatch(/let me know if that works for you/i);
+    expect(result.text.match(/\?/g)).toHaveLength(1);
+
+    const naturalConditional = guardFinalDraft(
+      "I understand. I can offer a £5 discount on the rental to help cover your travel if you're happy to collect and return from Northumberland Street area. Let me know if that works for you.",
+      {
+        history,
+        lastRenterMessage,
+        pickupArea: "Northumberland Street area",
+        pickupConfirmed: false,
+        rentalChargeGbp: 50,
+      },
+    );
+    expect(naturalConditional.text).toContain(
+      "one-time £5.00 travel adjustment on this rental if you're happy to collect and return from Northumberland Street area",
+    );
+    expect(naturalConditional.text).toContain("Let me know if that works for you.");
+    expect(naturalConditional.text).not.toContain("Would that make collecting and returning");
+
+    const alreadyConditional = guardFinalDraft(
+      "I can offer £5 off the rental if collecting and returning from Northumberland Street area works for you. Would you like to go ahead on that basis?",
+      {
+        history,
+        lastRenterMessage,
+        pickupArea: "Northumberland Street area",
+        pickupConfirmed: false,
+        rentalChargeGbp: 50,
+      },
+    );
+    expect(alreadyConditional.text.match(/collecting and returning from Northumberland Street area/gi)).toHaveLength(1);
   });
 
   it("offers the capped adjustment after a clear pickup objection without waiting for acceptance or a discount request", () => {
@@ -1561,7 +1687,7 @@ describe("account pickup and travel compensation policy", () => {
       },
     );
     expect(result.text).toContain("Northumberland Street area");
-    expect(result.text).toContain("pickup and return are arranged from the Northumberland Street area");
+    expect(result.text).toContain("pickup and return are set up from the Northumberland Street area pickup point");
     expect(result.text).not.toMatch(/10%|consolidat|Shoreditch|WC2N 5DB/i);
     expect(result.flags.map((flag) => flag.type)).toContain("TRAVEL_COMPENSATION_GATE");
   });
@@ -1578,7 +1704,7 @@ describe("account pickup and travel compensation policy", () => {
       },
     );
 
-    expect(result.text).toContain("pickup and return are arranged from the Northumberland Street area");
+    expect(result.text).toContain("pickup and return are set up from the Northumberland Street area pickup point");
     expect(result.text).toContain("Northumberland Street area");
     expect(result.text).not.toMatch(/Shoreditch|WC2N 5DB|Sherlock Holmes/i);
     expect(result.flags.map((flag) => flag.type)).toContain("PICKUP_LOCATION_CORRECTED");
@@ -1591,7 +1717,7 @@ describe("account pickup and travel compensation policy", () => {
       factPack: { pricing: { deliveryFeeGbp: 62 } },
       priceEvidence: [], priceRequest: { items: [] },
     });
-    expect(result.text).toMatch(/pickup and return are arranged from/i);
+    expect(result.text).toMatch(/pickup and return (?:are arranged from|are set up from|are from)/i);
     expect(result.text).toContain("Northumberland Street area");
     expect(result.text).toMatch(/delivery and collection would cost £62 in total/i);
     expect(result.flags.some(flag => flag.type === "PICKUP_LOCATION_CORRECTED")).toBe(true);
@@ -1632,7 +1758,7 @@ describe("account pickup and travel compensation policy", () => {
       history: [], lastRenterMessage: "Is collection in Shoreditch? Can you deliver instead?",
       pickupArea: "Northumberland Street area", pickupConfirmed: false,
     });
-    expect(result.text).toMatch(/pickup and return are arranged from/i);
+    expect(result.text).toMatch(/pickup and return (?:are arranged from|are set up from|are from)/i);
     expect(result.text).toMatch(/full delivery postcode/i);
     expect(result.text).not.toMatch(/£/);
   });
@@ -1657,7 +1783,7 @@ describe("account pickup and travel compensation policy", () => {
     const options = { history: [], lastRenterMessage: "Is pickup in Shoreditch, and how much is the camera rental for the date I requested?",
       pickupArea: "Northumberland Street area", pickupConfirmed: false, priceRequest, priceEvidence: [quote, basket] };
     const result = guardDraft("Pickup is in central London. Your rental total is £50.", options);
-    expect(result.text).toMatch(/pickup and return are arranged from/i);
+    expect(result.text).toMatch(/pickup and return (?:are arranged from|are from)/i);
     expect(result.text).toContain("Your rental total is £50.");
     expect(result.flags.filter(flag => flag.type === "PRICE_HALLUCINATION")).toEqual([]);
     const noQuote = guardDraft("Pickup is in central London.", { ...options, priceEvidence: [] });
@@ -1671,7 +1797,7 @@ describe("account pickup and travel compensation policy", () => {
       pickupArea: "Northumberland Street area", pickupConfirmed: false,
       pickupWindows: [{ start: "10:00", end: "12:00" }, { start: "19:00", end: "21:00" }] };
     const result = guardDraft("Pickup is in central London. The windows are 10:00 to 12:00 and 19:00 to 21:00.", options);
-    expect(result.text).toMatch(/pickup and return are arranged from/i);
+    expect(result.text).toMatch(/pickup and return (?:are arranged from|are set up from|are from)/i);
     expect(result.text).toContain("10:00 to 12:00 or 19:00 to 21:00");
     expect(result.text).toContain("exact times work within your rental dates");
     const captured=guardDraft("Pickup is in central London.",{...options,lastRenterMessage:"Where do I collect this kit, and what are the pickup and return windows?"});
@@ -1697,6 +1823,45 @@ describe("account pickup and travel compensation policy", () => {
     expect(unknown.text).toContain("I'll check whether 08:00 works");
   });
 
+  it("requires exact pickup and return times when the renter gives only broad periods", () => {
+    const options = {
+      history: [],
+      lastRenterMessage: "I can pick it up in the morning and return it in the late afternoon. Is that okay?",
+      pickupWindows: [{ start: "10:00", end: "12:00" }, { start: "19:00", end: "21:00" }],
+    };
+    const candidate = "Morning pickup works great between 10am to 12pm. For the return, our available window is 7pm to 9pm in the evening rather than late afternoon. Would that return time work for you? Your rental total is £50.";
+    const result = guardDraft(candidate, options);
+
+    expect(result.text).toContain("10:00 to 12:00 or 19:00 to 21:00");
+    expect(result.text).toContain("the exact pickup time and the exact return time");
+    expect(result.text).toContain("not confirmed handoff times");
+    expect(result.text).toContain("Your rental total is £50.");
+    expect(result.text).not.toMatch(/works great|would that return time work/i);
+    expect(result.flags).toContainEqual(expect.objectContaining({ type: "EXACT_SCHEDULE_TIME_REQUIRED", action: "rewritten" }));
+
+    const actualLabCandidate = guardDraft("We're outside 10 Northumberland Street, WC2N 5DB. Does that 7pm to 9pm window work for you?", options);
+    expect(actualLabCandidate.text).toContain("We're outside 10 Northumberland Street, WC2N 5DB.");
+    expect(actualLabCandidate.text).not.toMatch(/does that 7pm to 9pm window work/i);
+    expect(actualLabCandidate.text).toContain("the exact pickup time and the exact return time");
+
+    const inflectedLabCandidate = guardDraft("Would returning between 7pm to 9pm work for you? Collection is outside the Sherlock Holmes pub, 10 Northumberland Street, WC2N 5DB.", options);
+    expect(inflectedLabCandidate.text).not.toMatch(/would returning between 7pm to 9pm work/i);
+    expect(inflectedLabCandidate.text).toContain("the exact pickup time and the exact return time");
+    expect(inflectedLabCandidate.text).toContain("Collection is outside the Sherlock Holmes pub");
+
+    const alreadyAsks = guardDraft(
+      "Our pickup and return windows are 10:00 to 12:00 or 19:00 to 21:00. Please confirm the exact pickup time and the exact return time for your rental dates.",
+      options,
+    );
+    expect(alreadyAsks.flags.some(flag => flag.type === "EXACT_SCHEDULE_TIME_REQUIRED")).toBe(false);
+
+    const renterGaveExactTimes = guardDraft("That works, I'll check those exact times.", {
+      ...options,
+      lastRenterMessage: "I can pick it up at 11am in the morning and return it at 19:00 in the evening. Is that okay?",
+    });
+    expect(renterGaveExactTimes.flags.some(flag => flag.type === "EXACT_SCHEDULE_TIME_REQUIRED")).toBe(false);
+  });
+
   it("answers a location follow-up without repeating the full first reply", () => {
     const first = guardDraft("We're based near Northumberland Street.", {
       history: [], lastRenterMessage: "Is the Shoreditch location correct?",
@@ -1707,8 +1872,9 @@ describe("account pickup and travel compensation policy", () => {
       pickupArea: "Northumberland Street area", pickupConfirmed: false,
     });
     expect(first.text).toContain("pickup and return are arranged from the Northumberland Street area");
-    expect(second.text).toContain("Sorry for the confusion. For this rental, pickup and return are arranged from the Northumberland Street area");
-    expect(second.text).toContain("can't arrange a handoff from the location shown on the listing");
+    expect(second.text).toContain("The area shown on the listing can differ from the handover point for a particular item.");
+    expect(second.text).toContain("pickup and return are set up from the Northumberland Street area pickup point");
+    expect(second.text).not.toContain("can't arrange a handoff from the location shown on the listing");
     expect(second.text).not.toBe(first.text);
     expect(second.text).not.toMatch(/rather than Shoreditch|postcode|WC2N|discount/i);
     expect(second.text).not.toContain("exact meeting point");
@@ -1729,7 +1895,7 @@ describe("account pickup and travel compensation policy", () => {
       },
     );
 
-    expect(result.text).toContain("pickup and return are arranged from the Northumberland Street area");
+    expect(result.text).toContain("pickup and return are set up from the Northumberland Street area pickup point");
     expect(result.text).toContain("Northumberland Street area");
     expect(result.text).not.toMatch(/Shoreditch|WC2N 5DB|Sherlock Holmes/i);
     expect(result.flags.map((flag) => flag.type)).toContain("PICKUP_LOCATION_CORRECTED");
@@ -1747,11 +1913,11 @@ describe("account pickup and travel compensation policy", () => {
       },
     );
 
-    expect(result.text).toContain("pickup and return are arranged from the Northumberland Street area");
-    expect(result.text).toContain("Sorry for the confusion.");
+    expect(result.text).toContain("pickup and return are set up from the Northumberland Street area pickup point");
+    expect(result.text).toContain("I can see why the listing location is confusing.");
     expect(result.text).not.toMatch(/this account's collection point|on a rental|in repair|out on a set/i);
     expect(result.flags.map((flag) => flag.type)).toContain("PICKUP_LOCATION_CORRECTED");
-    expect(result.text).toMatch(/pickup and return are arranged from the Northumberland Street area/i);
+    expect(result.text).toMatch(/pickup and return are set up from the Northumberland Street area pickup point/i);
   });
 
   it("removes a bare money offer when the renter only asks whether the listed pickup is real", () => {
@@ -2044,12 +2210,12 @@ it("distinguishes agreeing exact pickup times from asking where collection is",(
 
 it("explains the equipment handoff on a follow-up instead of merely repeating the area",()=>{
  const result=guardDraft("That's right, not Shoreditch. For this rental, collection is only available from the Northumberland Street area. Once the booking is confirmed, I will send the exact address.",{history:[{role:"owner",content:"For this rental, the equipment is at our pickup point in the Northumberland Street area, so collection is only available there. Does that work?"}],lastRenterMessage:"So not Shoreditch?",pickupArea:"Northumberland Street area",pickupConfirmed:false});
- expect(result.text).toMatch(/pickup and return are arranged from the Northumberland Street area/i);
+ expect(result.text).toMatch(/pickup and return are set up from the Northumberland Street area pickup point/i);
  expect(result.text).not.toMatch(/only available there/i);expect(result.text).toMatch(/work/i);expect(result.text).not.toMatch(/£|discount/i);
 });
 it("does not treat 'collection for this equipment is only available' as an explanation",()=>{
  const result=guardDraft("That's correct, not Shoreditch. Collection for this equipment is only available from our Northumberland Street area location. I'll send the exact address when confirmed.",{history:[{role:"owner",content:"For this rental, the equipment is at our pickup point in the Northumberland Street area, so collection is only available there. Does that work?"}],lastRenterMessage:"So not Shoreditch?",pickupArea:"Northumberland Street area",pickupConfirmed:false});
- expect(result.text).toMatch(/pickup and return are arranged from the Northumberland Street area/i);
+ expect(result.text).toMatch(/pickup and return are set up from the Northumberland Street area pickup point/i);
  expect(result.text).not.toMatch(/only available there/i);expect(result.text).toMatch(/work/i);
 });
 it("uses a current owner-verified listing reason in the guarded location answer",()=>{
@@ -2065,13 +2231,63 @@ it("explains an account-area-only listing with its verified handoff arrangement"
  const result=guardDraft("Can I collect this from Shoreditch?",{
   history:[],lastRenterMessage:"The listing says Shoreditch. Can I collect the BMPCC kit there?",
   pickupArea:"Northumberland Street area",
-  pickupReason:"This kit is only available for pickup and return from the Northumberland Street area.",
+  pickupReason:"This kit is set up for collection and return from our Northumberland Street area pickup point.",
  });
- expect(result.text).toMatch(/this kit is only available for pickup and return from the Northumberland Street area/i);
+    expect(result.text).toMatch(/this kit is set up for collection and return from our Northumberland Street area pickup point/i);
  expect(result.text).toMatch(/Northumberland Street area/i);
- expect(result.text).toMatch(/location shown on the listing/i);
- expect(result.text).toMatch(/would that work for your dates/i);
+ expect(result.text).toMatch(/listing location is confusing/i);
+ expect(result.text).toMatch(/would collecting and returning in the Northumberland Street area work for your dates/i);
  expect(result.text).not.toMatch(/repair|out on (?:a )?rental|assigned to a set/i);
+});
+it("answers whether the listed area is a pickup option without claiming it does not exist",()=>{
+ const result=guardDraft("No, Shoreditch isn't real. Pickup is central.",{history:[],
+  lastRenterMessage:"So not Shoreditch? Do you even have that as a location usually?",
+  pickupArea:"Northumberland Street area",pickupConfirmed:false,
+  pickupReason:"This kit is set up for collection and return from our Northumberland Street area pickup point.",
+ });
+ expect(result.text).toMatch(/this kit is set up for collection and return from our Northumberland Street area pickup point/i);
+ expect(result.text).not.toMatch(/can't arrange a handoff from/i);
+ expect(result.text).toMatch(/would collecting and returning in the Northumberland Street area work for your dates/i);
+ expect(result.text).not.toMatch(/Shoreditch (?:isn't|doesn't|does not) (?:real|exist)|fake location/i);
+});
+it("answers a repeated listing-location challenge instead of replaying the first reply",()=>{
+ const first="I can see why the listing location is confusing. For this rental, pickup and return are set up from the Northumberland Street area pickup point. Would collecting and returning in the Northumberland Street area work for your dates?";
+ const result=guardDraft(first,{history:[{role:"owner",content:first}],lastRenterMessage:"Oh, is there no way to get it where it is listed? Do you even have that as a location usually?",pickupArea:"Northumberland Street area",pickupConfirmed:false});
+ expect(result.text).not.toBe(first);
+ expect(result.text).toMatch(/listing area shown can differ from the handover point|area shown on the listing can differ from the handover point/i);
+ expect(result.text).toMatch(/Northumberland Street area pickup point/i);
+ expect(result.text).toMatch(/collecting and returning/i);
+ expect(result.text).not.toMatch(/fake|does not exist|can't arrange a handoff|on another rental|in repair|assigned to a set/i);
+});
+it("does not run travel-compensation rewrites for a location-only follow-up",()=>{
+ const first="Collection for this rental is coordinated from our pickup point in the Northumberland Street area (Central London), rather than Shoreditch. Does that area work for you?";
+ const candidate="All handovers for our gear are coordinated through our Northumberland Street area pickup point, so collection is only from there rather than Shoreditch. Would collecting and returning in the Northumberland Street area work for you?";
+ const result=guardDraft(candidate,{
+  history:[{role:"owner",content:first}],
+  lastRenterMessage:"Oh, is there no way to get it where it is listed? Do you even have that as a location usually?",
+  pickupArea:"Northumberland Street area",
+  pickupConfirmed:false,
+ });
+ expect(result.text).toBe(candidate);
+ expect(result.flags.some((flag)=>flag.type==="TRAVEL_COMPENSATION_GATE")).toBe(false);
+ expect(result.text).not.toMatch(/fake|does not exist|can't arrange a handoff|discount|£\d/i);
+});
+it("requires pickup-area acceptance before an ordinary proceed-with-booking invitation",()=>{
+ const result=guardDraft("For 1 day the total is £50. Let me know if you'd like to proceed with the booking.",{
+  history:[],lastRenterMessage:"Could you quote the BMPCC kit for 12 December?",
+  pickupArea:"Northumberland Street area",pickupConfirmed:false,
+ });
+ expect(result.text).toContain("For this rental, pickup and return are arranged from the Northumberland Street area.");
+ expect(result.text).toMatch(/would that work for your dates/i);
+ expect(result.text).not.toMatch(/proceed with the booking/i);
+ expect(result.flags.some(flag=>flag.type==="PICKUP_AREA_CONFIRMATION_REQUIRED")).toBe(true);
+});
+it("removes booking invitations when the account pickup area cannot be verified",()=>{
+ const result=guardDraft("Let me know if you'd like to proceed with the booking.",{
+  history:[],lastRenterMessage:"Could you quote this for me?",pickupConfirmed:false,
+ });
+ expect(result.text).not.toMatch(/proceed with the booking/i);
+ expect(result.text).toContain("I'll confirm the collection area before you decide.");
 });
 it("keeps a guarded listing-location correction under the logistics length cap",()=>{
  const result=guardDraft("No, not Shoreditch, but does that location normally exist?",{
@@ -2079,9 +2295,9 @@ it("keeps a guarded listing-location correction under the logistics length cap",
   pickupArea:"Northumberland Street area",pickupConfirmed:false,
  });
  expect(result.text.length).toBeLessThan(300);
- expect(result.text).toMatch(/pickup and return are arranged from the Northumberland Street area/i);
+ expect(result.text).toMatch(/pickup and return are set up from the Northumberland Street area pickup point/i);
  expect(result.text).not.toMatch(/only available there/i);
- expect(result.text).toMatch(/location shown on the listing/i);
+ expect(result.text).toMatch(/listing location is confusing/i);
  expect(result.flags.some(flag=>flag.type==="CONTRACT:maxLength")).toBe(false);
 });
 it("does not append a second pickup-hours answer when the draft already gives the verified ranges",()=>{
@@ -2090,7 +2306,7 @@ it("does not append a second pickup-hours answer when the draft already gives th
   pickupArea:"Northumberland Street area",pickupConfirmed:false,
   pickupWindows:[{start:"10:00",end:"12:00"},{start:"19:00",end:"21:00"}],
  });
- expect(result.text).toMatch(/collection is 10am to 12pm or 7pm to 9pm/i);
+ expect(result.text).toMatch(/21:30 is outside these windows \(10:00 to 12:00 or 19:00 to 21:00\)/i);
  expect(result.text.match(/(?:10am to 12pm|10:00 to 12:00)/gi)).toHaveLength(1);
  expect(result.text.match(/(?:7pm to 9pm|19:00 to 21:00)/gi)).toHaveLength(1);
  expect(result.text.length).toBeLessThan(300);
@@ -2102,7 +2318,7 @@ it("combines a listed-location correction and rejected pickup time into one conc
   pickupWindows:[{start:"10:00",end:"12:00"},{start:"19:00",end:"21:00"}],
  });
  expect(result.text).toContain("Northumberland Street area");
- expect(result.text).toContain("I can't hand off at the listing location.");
+ expect(result.text).toContain("pickup and return are set up from the Northumberland Street area pickup point.");
  expect(result.text).toContain("21:30 is outside these windows");
  expect(result.text).toContain("10:00 to 12:00 or 19:00 to 21:00");
  expect((result.text.match(/\?/g)||[])).toHaveLength(1);

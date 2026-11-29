@@ -792,6 +792,48 @@ export const __service_acceptedAdditionCandidate=internalQuery({
 });
 export const __service_applyAdditionBasket=internalMutationOf(applyAdditionBasket);
 
+/** Resolve an explicit acceptance of the one current date quote before model
+ * generation. The public mutation still rechecks the Lab lease, consent,
+ * current Native price, and physical availability before applying it. */
+export const __service_acceptedDateChangeCandidate=internalQuery({
+ args:{thread_id:v.string(),request_message_id:v.string(),lab_turn_id:v.optional(v.string()),lab_lease_token:v.optional(v.string())},
+ handler:async(ctx,args)=>{
+  const {thread_id}=args;
+  assertLabThread(thread_id);
+  const row=await ctx.db.query("renter_bot_lab_orders").withIndex("by_thread",q=>q.eq("thread_id",thread_id)).unique();
+  const messages=await recentThreadMessages(ctx,thread_id,48),renter=messages.at(-1),owner=latestOwnerBeforeCurrentRenter(messages);
+  if(!row||owner?.sender!=="owner"||renter?.sender!=="renter"||renter.message_id!==args.request_message_id||
+    owner.quoted_dates?.length!==1||owner.quoted_inquiries?.length||owner.quoted_additions?.length||owner.quoted_replacements?.length||
+    renterRequestsReadOnly(renter.body_text,"set_dates"))return null;
+  const ownerIndex=messages.lastIndexOf(owner);
+  const sourceRenter=ownerIndex>0?[...messages.slice(0,ownerIndex)].reverse().find(message=>message.sender==="renter"):undefined;
+  if(!sourceRenter)return null;
+  const offer=owner.quoted_dates[0],settings=await ctx.db.query("settings").first();
+  if(offer.quoted_for_message_id!==sourceRenter.message_id)return null;
+  const candidate={thread_id,request_message_id:renter.message_id,action:"set_dates" as const,start_date:offer.start_date,end_date:offer.end_date,
+    ...(args.lab_turn_id?{lab_turn_id:args.lab_turn_id}:{}),...(args.lab_lease_token?{lab_lease_token:args.lab_lease_token}:{})};
+  const requestKey=JSON.stringify([renter.message_id,"set_dates",offer.start_date,offer.end_date]);
+  if(row.start_date===offer.start_date&&row.end_date===offer.end_date&&row.changes.some(change=>change.request_key===requestKey))return candidate;
+  const contextKey=await amendmentContext(ctx,thread_id),epoch=settings?.draft_epoch??0;
+  const currentItems=(items:Array<{name:string;quantity:number}>)=>JSON.stringify([...items.reduce((totals,item)=>{
+    totals.set(item.name,(totals.get(item.name)??0)+item.quantity);return totals;
+  },new Map<string,number>())].sort((a,b)=>a[0].localeCompare(b[0])));
+  if(offer.quoted_for_message_id!==sourceRenter.message_id||offer.context_key!==contextKey||offer.epoch!==epoch||
+    offer.from_start_date!==row.start_date||offer.from_end_date!==row.end_date||
+    currentItems(offer.items)!==currentItems(row.items.map(item=>({name:item.name,quantity:item.qty}))))return null;
+  const prepared=await prepareDateChange(ctx,row,offer.start_date,offer.end_date);
+  if(!prepared.ok||prepared.quote.total_gbp==null||prepared.base_quote.total_gbp==null||
+    Math.round(prepared.quote.total_gbp*100)!==Math.round(offer.total_gbp*100)||
+    Math.round(prepared.base_quote.total_gbp*100)!==Math.round(offer.base_total_gbp*100)||
+    prepared.physical_identity_key!==offer.physical_identity_key)return null;
+  if(!acceptsDateChange(renter.body_text,{context_key:contextKey,physical_identity_key:prepared.physical_identity_key,
+    from_start_date:prepared.base_quote.start_date!,from_end_date:prepared.base_quote.end_date!,
+    start_date:offer.start_date,end_date:offer.end_date,total_gbp:prepared.quote.total_gbp,
+    base_total_gbp:prepared.base_quote.total_gbp,today:londonToday()},owner))return null;
+  return candidate;
+ }
+});
+
 /** Apply one accepted full basket/date quote as a single Lab-only transaction. */
 export const applyAcceptedCompleteBasketOffer=mutation({
  args:{thread_id:v.string(),request_message_id:v.string(),lab_turn_id:v.optional(v.string()),lab_lease_token:v.optional(v.string())},

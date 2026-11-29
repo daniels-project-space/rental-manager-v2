@@ -38,6 +38,14 @@ export function unsupportedRenterCameraClaims(text: string, messages: string[]):
   const identities = renterCameraIdentities(messages);
   const failures: string[] = [];
   for (const sentence of sentences(text)) {
+    // Asking about acceptable needs is not an assertion that the renter owns
+    // or uses a particular body. Keep the identity guard focused on claims
+    // and presupposing questions such as "Which camera are you using?".
+    const asksForCameraPreference =
+      /\b(?:what|which)\b/i.test(sentence) &&
+      /\b(?:features?|specs?|requirements?|types?|kinds?|models?|options?|alternatives?)\b/i.test(sentence) &&
+      /\b(?:would you (?:be open to|consider|accept|prefer)|are you (?:open to|looking for)|do you need|are you after|would suit you|could work for you)\b/i.test(sentence);
+    if (asksForCameraPreference) continue;
     // A camera noun phrase must stay within its clause. Relative copulas
     // ("the A7 V, which is a ... body") describe the offered equipment;
     // they do not label the renter's camera. Do not consume that clause, so

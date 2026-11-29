@@ -345,10 +345,9 @@ export function verifiedPickupReasonForSingleListing(
     if (fact.status === "account_area_only") {
       const pickupArea = boundedString(row.pickup_area, 120);
       if (!pickupArea) continue;
-      // This standing owner-confirmed fact is itself the reason the listing
-      // cannot be handed off elsewhere. Describe that arrangement directly;
-      // do not invent a temporary rental, repair, or set conflict.
-      reasons.push(`This kit is only available for pickup and return from the ${pickupArea}.`);
+      // This standing owner-confirmed fact explains the item-specific handover
+      // point. Do not invent a temporary rental, repair, or set conflict.
+      reasons.push(`This kit is set up for collection and return from our ${pickupArea} pickup point.`);
       continue;
     }
     if (!fact.customer_explanation) continue;
@@ -359,5 +358,6 @@ export function verifiedPickupReasonForSingleListing(
 
 /** A neutral customer-safe fallback when no verified item-specific reason exists. */
 export function pickupAreaFallback(area: string): string {
-  return `For this rental, collection and return are arranged from the ${area} area. Would collecting and returning there work for your dates?`;
+  const pickupPoint = area.trim().replace(/\s+area$/i, "");
+  return `For this rental, collection and return are set up at the ${pickupPoint} pickup point. Would collecting and returning there work for your dates?`;
 }

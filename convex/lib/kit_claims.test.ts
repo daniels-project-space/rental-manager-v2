@@ -15,6 +15,26 @@ describe("source-backed explicit kit inclusion answers", () => {
   expect(assessIncludedKitAnswer("Does the camera autofocus?", "Yes, it does.", evidence)).toBeNull();
   expect(assessIncludedKitAnswer("Does this kit include an SSD?", "Yes, a 2TB SSD.", [{...evidence[0], source: undefined}])).toBeNull();
  });
+ it("scopes a count question to the named accessory when the renter asks about multiple components", () => {
+  const fullFrame = [{
+   names: ["BMPCC 6K Full Frame"],
+   contents: ["5× NP-F570 batteries", "1× Lexar Professional 1TB CFexpress Type B card"],
+   requested_item: true,
+   source: "owner-confirmed kit contents",
+   recorded_at: Date.now(),
+  }];
+  const answer = "Yes, it includes a 1TB Lexar Professional CFexpress Type B card, and comes with 5 NP-F570 batteries and a charger.";
+  expect(assessIncludedKitAnswer(
+   "Does the BMPCC 6K Full Frame come with a CFexpress card, and how many batteries are included?",
+   answer,
+   fullFrame,
+  )?.status).toBe("pass");
+  expect(assessIncludedKitAnswer(
+   "How many NP-F570 batteries are included, and what CFexpress Type B card comes with the Full Frame?",
+   answer,
+   fullFrame,
+  )?.status).toBe("pass");
+ });
 });
 it("binds a demonstrative kit reference to the immediately named addition, not the existing booking",()=>{
  const existing={names:["BMPCC 6K Full Frame"],contents:["1× 1TB CFexpress card","5× NP-F570 batteries"],booked_camera:true};

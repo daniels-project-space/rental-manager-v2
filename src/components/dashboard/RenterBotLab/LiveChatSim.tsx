@@ -8,6 +8,7 @@ import { renterBotLabAccountName } from "../../../../convex/lib/renter_bot_lab_s
 import { renterBotNeedsHumanReview } from "../../../../convex/lib/renter_bot_review_state";
 import type { RenterBotLabSessionContext } from "../../../lib/renter-bot-lab-session";
 import { resumableLabTurn } from "../../../lib/renter-bot-lab-resumable-turn";
+import { RunTelemetry } from "./RunTelemetry";
 
 interface ChatTurn {
   role: "renter" | "bot";
@@ -223,12 +224,13 @@ export function LiveChatSim({
           </div>
           <div>
             <p className="text-[#8b8fa3]">Rental price</p>
-            <p className="mt-1 font-medium text-[#e4e6eb]">
-              {order === undefined ? "Loading price…" : !order?.lines.length ? "No items yet" : order.total_gbp == null ? "Price not available" : poundAmount(order.total_gbp)}
-            </p>
-            {order?.travel_compensation_gbp ? (
-              <p className="mt-1 text-[#a8d5b1]">Subtotal {order.subtotal_gbp == null ? "not available" : poundAmount(order.subtotal_gbp)} · travel compensation −{poundAmount(order.travel_compensation_gbp)}</p>
-            ) : null}
+            {order === undefined ? <p className="mt-1 font-medium text-[#e4e6eb]">Loading price…</p> : order === null || !order.lines.length ? <p className="mt-1 font-medium text-[#e4e6eb]">No items yet</p> : (
+              <div className="mt-1 space-y-0.5">
+                <p className="font-medium text-[#e4e6eb]">Total: {order.total_gbp == null ? "Price not available" : poundAmount(order.total_gbp)}</p>
+                <p className="text-[#b6bac7]">Subtotal: {order.subtotal_gbp == null ? "not available" : poundAmount(order.subtotal_gbp)}</p>
+                <p className={order.travel_compensation_gbp ? "text-[#a8d5b1]" : "text-[#8b8fa3]"}>Travel adjustment: −{poundAmount(order.travel_compensation_gbp ?? 0)}</p>
+              </div>
+            )}
           </div>
           <div>
             <p className="text-[#8b8fa3]">Pickup and return times</p>
@@ -257,8 +259,12 @@ export function LiveChatSim({
         )}
         {followups && followups.length > 0 && (
           <div className="mt-3 rounded-md border border-amber-400/30 bg-amber-400/5 p-3 text-xs text-amber-100">
-            <p className="font-semibold">Unsent follow-up drafts</p>
-            {followups.map(draft=><p key={draft.kind} className="mt-2">{draft.text}</p>)}
+            <p className="font-semibold">Unsent follow-up drafts · Lab only</p>
+            {followups.map(draft=><div key={draft.kind} className="mt-2 rounded border border-amber-300/15 p-2">
+              <p className="font-medium">{draft.kind === "location" ? "Location follow-up" : "Missing pickup/return time"} · not sent</p>
+              <p className="mt-1 text-amber-100/70">Draft created {new Date(draft.created_at).toLocaleString()}</p>
+              <p className="mt-1">{draft.text}</p>
+            </div>)}
           </div>
         )}
         {order?.stage === "VERIFICATION_FAILED" && order.referral_code && (
@@ -334,16 +340,21 @@ export function LiveChatSim({
                   <pre className="mt-1 whitespace-pre-wrap font-sans">{turn.run.draft_text}</pre>
                 </div>
               )}
-              <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap">{JSON.stringify({
+              <div className="mt-2 rounded border border-white/10 p-2">
+                <p className="mb-2 font-semibold">Model and tool telemetry</p>
+                <RunTelemetry tokenUsage={turn.run.token_usage} toolStats={turn.run.tool_stats} />
+              </div>
+              <details className="mt-2 rounded border border-white/10 p-2">
+                <summary className="cursor-pointer">Raw persisted evidence</summary>
+                <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap">{JSON.stringify({
                 rubric_results: turn.run.rubric_results,
-                token_usage: turn.run.token_usage,
-                tool_stats: turn.run.tool_stats,
                 source_receipts: turn.run.source_receipts,
                 facts: turn.run.draft_evidence,
                 pending_owner_checks: turn.run.pending_owner_checks,
                 guard_flags: turn.run.production_guard_flags,
                 failure: turn.run.failure,
-              }, null, 2)}</pre>
+                }, null, 2)}</pre>
+              </details>
             </details>
           )}
           </div>

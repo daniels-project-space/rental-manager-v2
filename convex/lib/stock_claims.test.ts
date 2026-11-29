@@ -1,7 +1,7 @@
 import passiveActionFixture from "../../src/lib/fixtures/renter-passive-action-stock-claim.json";
 import { describe, expect, it } from "vitest";
 import { stockRequestForSeparateCheck, stockRequestForInquiryQuote, priceRequestForInquiryQuote, stockRequestWithVerifiedQuoteItems, unsupportedStockClaims, type StockReceipt, type StockRequest } from "./stock_claims";
-import { unsupportedPriceClaims, type PriceEvidence } from "./price_claims";
+import { hasVerifiedNewInquiryContext, unsupportedPriceClaims, type PriceEvidence } from "./price_claims";
 import { guardDraft } from "./draft_guard";
 const request: StockRequest = { start_date: "2026-10-02", end_date: "2026-10-04", items: [{ name: "Sony FX3", quantity: 1 }] };
 const stock: StockReceipt = { item: "Sony FX3", start_date: "2026-10-02", end_date: "2026-10-04", quantity: 1, available: false, free_units: 0, checked_at: 1790850651000, call_id: "fx3-stock" };
@@ -140,6 +140,29 @@ describe("availability references to a single current rental during a date chang
   expect(unsupportedStockClaims(candidate,receipts.filter(r=>r.item!=="ND filter"),scope)).not.toEqual([]);
   expect(unsupportedStockClaims(candidate,receipts.map(r=>({...r,start_date:"2026-12-12",end_date:"2026-12-12"})),scope)).not.toEqual([]);
  });
+ it("accepts the Lab date-quote availability phrasing only with exact proposed-date basket receipts",()=>{
+  const proposed:StockRequest={...scope,start_date:"2026-12-12",end_date:"2026-12-13"};
+  const physical=items;
+  const proposedReceipts:StockReceipt[]=physical.map((item,index)=>({...stock,item:item.name,
+   kind:index===2?"camera":index===3?"power":"accessory",start_date:proposed.start_date!,end_date:proposed.end_date!,
+   quantity:item.quantity,available:true,free_units:item.quantity,checked_at:1795886531559,call_id:`lab-date-proposal:${index}`,
+   basket:{available:true,items:physical}}));
+  const actual="Extending the rental to 13 December (12–13 December, 2 days) is available and would bring the total to £100 (an increase of £50). Let me know if you would like me to go ahead and update the booking for you.";
+  expect(unsupportedStockClaims(actual,proposedReceipts,proposed)).toEqual([]);
+  const guarded=guardDraft(actual,{history:[],lastRenterMessage:"I'd like to extend this rental to 13 December. Can you confirm the revised total and update the booking?",
+   stockEvidence:proposedReceipts,stockRequest:proposed});
+  expect(guarded.flags.filter(flag=>flag.type==="UNGROUNDED_AVAILABILITY")).toEqual([]);
+  expect(unsupportedStockClaims(actual,proposedReceipts.filter(r=>r.item!=="ND filter"),proposed)).not.toEqual([]);
+  expect(unsupportedStockClaims(actual,proposedReceipts.map(r=>({...r,end_date:"2026-12-12"})),proposed)).not.toEqual([]);
+   const throughWording="Yes, extending the rental through 13 December (12–13 December, 2 days) is available. That would bring the total to £100, which is an increase of £50 over your current booking.";
+   expect(unsupportedStockClaims(throughWording,proposedReceipts,proposed,[],"Could I extend this rental through 13 December? What would the new total be?")).toEqual([]);
+   expect(guardDraft(throughWording,{history:[],lastRenterMessage:"Could I extend this rental through 13 December? What would the new total be?",stockEvidence:proposedReceipts,stockRequest:proposed})
+    .flags.filter(flag=>flag.type==="UNGROUNDED_AVAILABILITY")).toEqual([]);
+   expect(unsupportedStockClaims(throughWording.replace("extending the rental through","extending through"),proposedReceipts,proposed)).not.toEqual([]);
+   expect(unsupportedStockClaims(throughWording,proposedReceipts,{...proposed,items:[...proposed.items,{name:"Sony FX3",quantity:1}]},[],"Could I extend this rental through 13 December? What would the new total be?")).not.toEqual([]);
+   expect(unsupportedStockClaims(throughWording,proposedReceipts.filter(r=>r.item!=="ND filter"),proposed,[],"Could I extend this rental through 13 December? What would the new total be?")).not.toEqual([]);
+   expect(unsupportedStockClaims(throughWording,proposedReceipts.map(r=>({...r,end_date:"2026-12-12"})),proposed,[],"Could I extend this rental through 13 December? What would the new total be?")).not.toEqual([]);
+ });
  it("does not infer a booking subject when more than one rental is active",()=>{
   const multiple={...scope,items:[...scope.items,{name:"Sony FX3",quantity:1}]};
   expect(unsupportedStockClaims(candidate,receipts,multiple)).not.toEqual([]);
@@ -164,7 +187,9 @@ describe("Native inquiry quote price and stock scopes",()=>{
     expect(stockRequestForInquiryQuote(existing,[quote])).toEqual(physical);
     const priceRequest=priceRequestForInquiryQuote(existing,[quote]);
     expect(priceRequest).toEqual({start_date:quote.start_date,end_date:quote.end_date,items:[{name:"Sony FX3",quantity:2}]});
-    expect(unsupportedPriceClaims(draft,prices,priceRequest)).toEqual([]);
+    const newInquiry=hasVerifiedNewInquiryContext({prices});
+    expect(newInquiry).toBe(true);
+    expect(unsupportedPriceClaims(draft,prices,priceRequest,"",undefined,undefined,newInquiry)).toEqual([]);
     expect(unsupportedPriceClaims(draft,prices,existing)).not.toEqual([]);
   });
 

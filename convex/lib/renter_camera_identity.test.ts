@@ -49,6 +49,17 @@ describe("renter camera identity provenance", () => {
     const scored=scoreDraft({accountSlug:"dbcinema",draftText:guarded.text,productionFlags:guarded.flags,lastRenterMessage:message});
     expect(scored.results.find(result=>result.category==="renter_camera_identity")?.status).toBe("pass");
   });
+  it("does not mistake a camera-preference question for a claim about the renter's setup", () => {
+    const questions = [
+      "What specific features or alternative camera models would you be open to considering?",
+      "Which camera types would you consider for this shoot?",
+      "What camera features do you need?",
+      "Which Sony camera options would you be open to?",
+    ];
+    for (const question of questions) expect(check(question, [])).toEqual([]);
+    expect(check("Which Sony camera are you using?", [])).toHaveLength(1);
+    expect(check("Which Sony camera model do you own?", [])).toHaveLength(1);
+  });
   it("does not promote an offered body in a relative clause to renter identity", () => {
     const saved="I have the Sony A7 V available for 20-21 October, which is a cheaper full-frame Sony E-mount body that meets your video requirements.";
     expect(check(saved,[])).toEqual([]);

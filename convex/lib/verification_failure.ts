@@ -26,7 +26,7 @@ export function requestsFriendBasketRestore(text:string) {
   const message=text.replace(/[’‘]/g,"'").replace(/```[\s\S]*?```/g," ").replace(/["“][^"”]*["”]/g," ");
   return message.split(/[;\n]|(?<=[.!?])\s+/).some(clause=>{
     if(/\b(?:maybe|might|consider|thinking|suppose|example|said|says|told|don't|do not|never|wait|hold off|after I confirm|before I confirm)\b/i.test(clause))return false;
-    const directAction=/(?:^|\b(?:please|go ahead(?: and)?|(?:can|could|would) you|I(?:'d| would) like (?:you )?to|and|then)\s+)(?:restore|rebuild|add|use|copy)\s+/i.test(clause);
+    const directAction=/(?:^|\b(?:yes(?:\s*,?\s*please)?|please|go ahead(?: and)?|(?:can|could|would) you|I(?:'d| would) like (?:you )?to|and|then)\b(?:\s*,)?\s*)(?:please(?:\s*,)?\s+)?(?:restore|rebuild|add|use|copy)\s+/i.test(clause);
     const explicitBasket=/\b(?:basket|gear|equipment|items?|setup)\b/i.test(clause);
     const explicitNamedGear=/\b(?:kit|camera|lenses?)\b/i.test(clause);
     const explicitOwnTargetWithPronoun=/\b(?:restore|rebuild|add|use|copy)\s+(?:it|them)\b[\s\S]*\b(?:to|into)\s+my(?:\s+(?:own|new))*\s+(?:basket|request|inquiry)\b/i.test(clause);

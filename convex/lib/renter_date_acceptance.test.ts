@@ -10,11 +10,13 @@ describe("date change agreement",()=>{
  for(const text of ["Yes please.","Please extend it.","Go ahead.","Yes, please update the dates."])
   it(`accepts the unchanged sent offer: ${text}`,()=>expect(acceptsDateChange(text,terms(),owner())).toBe(true));
  it("accepts an explicit reference to the single quoted date period",()=>{
+  expect(acceptsDateChange("Yes, please go ahead and update the booking to those dates.",terms(),owner())).toBe(true);
   expect(acceptsDateChange("Yes, please update it to those dates at £170.",terms(),owner())).toBe(true);
   expect(acceptsDateChange("Could you move it to those dates for £170?",terms(),owner())).toBe(true);
   expect(acceptsDateChange("Those dates are fine at £170.",terms(),owner())).toBe(true);
   expect(acceptsDateChange("Yes, please update it to those dates at £171.",terms(),owner())).toBe(false);
   expect(acceptsDateChange("Would those dates work at £170?",terms(),owner())).toBe(false);
+  expect(acceptsDateChange("If those dates work, please go ahead and update the booking.",terms(),owner())).toBe(false);
  });
  it("does not require a second confirmation for an explicit no-cost increase instruction",()=>{
   expect(acceptsDateChange("Please extend the return to 22 October.",{...terms(),total_gbp:124})).toBe(true);

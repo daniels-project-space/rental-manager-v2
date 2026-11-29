@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { watchRenterBotLabBackendRevision } from "../src/lib/renter-bot-lab-backend-revision.mjs";
-import { spawnRenterBotLabLocalChild, writeRenterBotLabLocalLog } from "./renter-bot-lab-local-process.mjs";
+import { sanitizeRenterBotLabLocalOutput, spawnRenterBotLabLocalChild, writeRenterBotLabLocalLog } from "./renter-bot-lab-local-process.mjs";
 
 const root = process.cwd();
 const envPath = join(root, ".env.local");
@@ -98,7 +98,14 @@ writeRenterBotLabLocalLog(`Starting local-only Lab at ${apiBase}/renter-bot-lab`
 const child = spawnRenterBotLabLocalChild("pnpm", ["exec", "convex", "dev", "--start", "node scripts/renter-bot-lab-local-next.mjs"], {
   cwd: root,
   env: { ...process.env, NODE_ENV: "development" },
+  stdio: ["ignore", "pipe", "pipe"],
 });
+let childOutput = "";
+for (const stream of [child.stdout, child.stderr]) {
+  stream?.on("data", (chunk) => {
+    childOutput = (childOutput + chunk.toString()).slice(-16_000);
+  });
+}
 const cleanup = () => {
   stopBackendRevisionWatch();
   rmSync(tempDir, { recursive: true, force: true });
@@ -107,6 +114,10 @@ process.once("SIGINT", () => child.kill("SIGINT"));
 process.once("SIGTERM", () => child.kill("SIGTERM"));
 child.once("close", (code, signal) => {
   cleanup();
+  if (code !== 0) {
+    const diagnostic = sanitizeRenterBotLabLocalOutput(childOutput, process.env);
+    if (diagnostic) writeRenterBotLabLocalLog(`Convex dev child output: ${diagnostic}`);
+  }
   writeRenterBotLabLocalLog(`Local Lab supervisor exited with code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}`);
   process.exitCode = code ?? (signal ? 1 : 0);
 });

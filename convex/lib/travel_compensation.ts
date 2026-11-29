@@ -13,6 +13,23 @@ export type TravelCompensationAssessment = {
   maximumGbp: number | null;
 };
 
+/** Build a generation hint from the same server assessment used by the Lab
+ * rubric and the order-action guard. This prevents each layer from inferring
+ * travel-offer eligibility independently from the transcript. */
+export function travelCompensationPromptGuidance(input: {
+  history: TravelCompensationTurn[];
+  lastRenterMessage: string;
+  pickupArea?: string | null;
+  rentalChargeGbp?: number | null;
+  rentalStage?: string | null;
+}): string | null {
+  const stage = input.rentalStage?.trim().toUpperCase().replace(/[ -]+/g, "_");
+  if (stage === "VERIFICATION_FAILED" || stage === "CANCELLED" || stage === "CANCELED") return null;
+  const assessment = assessTravelCompensation(input);
+  if (!assessment.eligible || assessment.maximumGbp == null) return null;
+  return `CANONICAL TRAVEL-OBJECTION STATE: The selected account's pickup area has already been disclosed and the renter has now objected to the travel. Offer one travel adjustment now, capped at £${assessment.maximumGbp.toFixed(2)}. Ask whether the adjustment would make this pickup area workable. Do not apply it unless the renter accepts the specific offer; do not repeat or increase it.`;
+}
+
 export function travelCompensationMaximum(rentalChargeGbp: number | null | undefined): number | null {
   if (rentalChargeGbp == null || !Number.isFinite(rentalChargeGbp) || rentalChargeGbp <= 0) return null;
   const maximum = Math.min(Math.floor(rentalChargeGbp * 10 + 1e-7) / 100, 10);
@@ -173,7 +190,7 @@ function isTravelDiscountRequest(message: string): boolean {
   if (/\b(?:no|not|never|don't|do not|doesn't|does not|don't want|do not want)\b.{0,30}\b(?:discount|money off|price reduction|travel adjustment|compensation)\b/i.test(message)) return false;
   const asksForRelief = /\b(?:discount|off|price break|cheaper|reduce|lower|travel costs?|travel expenses?|travel adjustment|compensation|credit)\b/i.test(message);
   const requestLanguage = /\b(?:can|could|would|will|please|any chance|is it possible|offer|give|take|make it)\b/i.test(message) ||
-    /\b(?:is|are)\s+there\s+(?:any\s+)?(?:help|support|assistance)\b/i.test(message);
+    /\b(?:is|are)\s+there\s+(?:any\s+)?(?:help|support|assistance|discounts?|compensation|credits?|adjustments?|price breaks?)\b/i.test(message);
   return asksForRelief && requestLanguage;
 }
 
@@ -284,8 +301,28 @@ export function hasUnavailablePickupAlternative(text: string): boolean {
     /\b(?:[a-z][a-z'-]*|the (?:listed|shown|other) location)\b.{0,35}\b(?:isn[’']t|is not)\b.{0,25}\b(?:available|an option)\b.{0,45}\b(?:for this rental|for this booking|for pickup|for collection|for handover)\b/i.test(sentence));
 }
 
+/** A listing-location question is answered when the renter gets the verified
+ * pickup arrangement for this request. It need not claim the other area is
+ * unavailable or nonexistent. */
+export function hasPickupAreaMismatchExplanation(text: string, pickupArea: string | null | undefined): boolean {
+  if (!pickupArea?.trim()) return false;
+  const lines = sentences(text);
+  const arrangedArea = lines.some(sentence =>
+    mentionsPickupArea(sentence, pickupArea) &&
+    /\b(?:pickup|pick[ -]?up|collection|collect(?:ion|ing)?|handover|handoff|point)\b/i.test(sentence) &&
+    /\b(?:arranged|coordinated|handled|set\s+up)\b/i.test(sentence),
+  );
+  const explicitCollectionAndReturn = lines.some(sentence =>
+    hasPickupAreaDisclosure(sentence, pickupArea) &&
+    /\b(?:arranged|coordinated|handled|set\s+up)\b/i.test(sentence),
+  );
+  return explicitCollectionAndReturn || (arrangedArea && lines.some(sentence =>
+    hasPickupAreaDisclosure(sentence, pickupArea),
+  ));
+}
+
 export function isTravelConcern(message: string): boolean {
-  return /\b(?:travel(?:ing|ling|ed|led|s)?|journey|distance|trip|commute|route|too far|long way|far for me|far from me|far away|bit far|quite far|out of my way|inconvenient)\b/i.test(message);
+  return /\b(?:travel(?:ing|ling|ed|led|s)?|journey|distance|trip|commute|route|trek|too far|long way|far for me|far from me|far away|bit far|quite far|out of my way|inconvenient)\b/i.test(message);
 }
 
 export function isUnsafePickupLocationClaim(text: string): boolean {
@@ -360,6 +397,9 @@ function explicitTravelObjection(message: string): boolean {
   if (neutralCost) return false;
   const explicitPattern = /\b(?:too\s+far|long\s+(?:way|journey|trip|drive)|(?:bit|quite|a little)\s+far|far\s+(?:for me|from me|away)|distance\s+(?:is\s+)?(?:too much|too far|an issue|a problem|long)|(?:too much|a lot of)\s+travel|travel\s+(?:costs?|expenses?|is\s+(?:too much|expensive|far)|feels\s+(?:too much|expensive))|extra\s+travel|hard\s+to\s+get\s+to|inconvenient|doesn'?t\s+work\s+for\s+me|out\s+of\s+my\s+way|pickup.{0,20}\b(?:too far|far|a long way)\b)\b/i.test(message);
   if (explicitPattern) return true;
+  // Natural burden language can describe the handover as a trek or difficult
+  // journey without saying “too far” or naming a cost.
+  if (/\b(?:(?:quite|rather)\s+(?:a\s+)?|a\s+bit\s+of\s+a\s+|a\s+little\s+|long\s+|hard\s+|difficult\s+|inconvenient\s+)(?:trek|journey|trip|drive|commute)\b/i.test(message)) return true;
   // Renters often explain the impact in their own words rather than saying
   // “too far”: recognize a disclosed trip that adds money or expense, while
   // requiring both an explicit cost and a burden signal.
@@ -407,7 +447,7 @@ export function replaceTravelCompensationOffers(text: string, maximumGbp: number
       // collection area. Replacing the whole model sentence used to erase
       // that decision point along with the unsafe amount.
       const locationCondition = sentence.match(
-        /\bif\b[^.!?]{0,120}\b(?:pickup|pick[ -]?up|collect(?:ion|ing)?|return(?:ing)?|area|location|handoff|hand[ -]?over)\b[^.!?]{0,90}\b(?:works?|okay|fine|suits?|agree)\b[^.!?]*/i,
+        /\bif\b[^.!?]{0,120}\b(?:pickup|pick[ -]?up|collect(?:ion|ing)?|return(?:ing)?|area|location|handoff|hand[ -]?over)\b[^.!?]{0,90}\b(?:works?|okay|fine|suits?|agree)\b[^.!?]*|\bif\b[^.!?]{0,100}\b(?:you(?:['’]re|\s+are)\s+)?(?:happy|comfortable|fine)\s+to\b[^.!?]{0,120}\b(?:collect(?:ion|ing)?|pickup|pick[ -]?up|return(?:ing)?)\b[^.!?]{0,120}\b(?:area|location)\b[^.!?]*/i,
       )?.[0]?.trim();
       return `I can offer a one-time ${amount} travel adjustment on this rental${locationCondition ? ` ${locationCondition}` : "."}`;
     })

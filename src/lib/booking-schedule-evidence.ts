@@ -8,6 +8,32 @@ export type ScheduleProof = {
   evidenceHash?: string;
   precision?: "approximate";
 };
+const scheduleEndpointContexts = () => /\b(pick\s*up|collect(?:ion)?|return|drop\s*(?:off|of)|back)\b/gi;
+const restatedScheduleAcceptance = /\bworks?\s+(?:perfectly|well|for me)\b/i;
+function restatesAcceptedClock(text: string, endpoint: "pickup" | "return", time: string, date: string) {
+  if (!restatedScheduleAcceptance.test(text) || /\b(?:today|tomorrow)\b/i.test(text)) return false;
+  const isoDates = [...text.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)].map(match => match[0]);
+  if (isoDates.some(value => value !== date)) return false;
+  const namedDate = /\b(\d{1,2})(?:st|nd|rd|th)?\s+(january|february|march|april|may|june|july|august|september|october|november|december)(?:\s+(\d{4}))?\b/i.exec(text);
+  if (namedDate) {
+    const month = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"].indexOf(namedDate[2].toLowerCase());
+    const year = Number(namedDate[3] ?? date.slice(0, 4));
+    const day = Number(namedDate[1]);
+    const normalized = new Date(Date.UTC(year, month, day)).toISOString().slice(0, 10);
+    if (normalized !== date) return false;
+  }
+  const weekday = /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i.exec(text)?.[0];
+  if (weekday && new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/London", weekday: "long" }).format(new Date(date + "T12:00:00Z")).toLowerCase() !== weekday.toLowerCase()) return false;
+
+  const contexts = [...text.matchAll(scheduleEndpointContexts())];
+  for (const clock of text.matchAll(scheduleClockPattern())) {
+    const context = scheduleContextForClock(text, contexts, clock.index!, clock.index! + clock[0].length);
+    if (!context) continue;
+    const side = /^(?:return|drop|back)/i.test(context[0]) ? "return" : "pickup";
+    if (side === endpoint && literalScheduleTime(clock[0]) === time) return true;
+  }
+  return false;
+}
 /** Corroborate exact model candidates against a literal schedule proposal and the other party's acceptance.
  * Broad morning/evening, ETAs, lone renter requests and model confidence cannot establish an agreement. */
 function corroborateChatClock(
@@ -37,7 +63,7 @@ function corroborateChatClock(
       index > proposal.index &&
       index <= proposal.index + 3 &&
       m.sender !== proposal.sender &&
-      acceptance.test(text.trim()) &&
+      (acceptance.test(text.trim()) || restatesAcceptedClock(text, endpoint, time, date)) &&
       !rejection.test(text)
     ) {
       if (proposal.dateProven)

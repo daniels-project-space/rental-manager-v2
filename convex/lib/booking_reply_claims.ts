@@ -29,6 +29,17 @@ export function claimsCurrentOwnerApproval(text: string): boolean {
 export function claimsBookingConfirmation(text:string) {
   return assertsOutsideConditional(text,/\b(?:(?:(?:your|the|this)\s+)?(?:(?:new|next)\s+)?(?:booking|rental|request|order)|it)\s*(?:is|has been|'s|’s)\s*(?:(?:now|already|fully)\s+)*(?:confirmed|booked|secured|locked in|all set)\b|\byou(?:'re|’re| are)\s+(?:all\s+)?(?:booked|confirmed|set|good to go|locked in)\b|\b(?:confirmed|booked)\s+(?:your|the|this)\s+(?:booking|request|order|rental)\b/i);
 }
+/** A booking next step is premature until the renter accepts this account's pickup area. */
+export function invitesBookingNextStep(text:string):boolean {
+ return text.split(/(?<=[.!?])\s+|\n+/).some(sentence=>{
+  if(/\b(?:cannot|can't|can’t|won't|won’t|not able to|unable to|don't|do not)\b/i.test(sentence))return false;
+  if(/\b(?:update|amend|change|modify|add|remove|adjust)\b[^.!?\n]{0,80}\b(?:request|basket|dates?|items?)\b/i.test(sentence) &&
+    !/\b(?:book(?:ing)?|checkout|payment)\b/i.test(sentence))return false;
+  return /^\s*(?:please\s+)?submit\s+it\b/i.test(sentence) ||
+   /\b(?:complete|submit|place|finali[sz]e|book|pay for|checkout)\b[^.!?\n]{0,80}\b(?:booking|request|reservation|rental)\b/i.test(sentence) ||
+   /\b(?:proceed|go ahead)\b[^.!?\n]{0,80}\b(?:book(?:ing)?|request|reservation|rental)\b/i.test(sentence);
+ });
+}
 const normal=(text:string)=>text.toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
 const UK_POSTCODE=/\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b/gi;
 export function renterProvidedDeliveryPostcodes(messages:string[]=[]):string[] {

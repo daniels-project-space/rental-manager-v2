@@ -107,6 +107,7 @@ export default defineConfig({
       "src/lib/renter-bot-lab-backend-revision.test.ts",
       "src/lib/renter-bot-lab-resumable-turn.test.ts",
       "src/lib/renter-bot-lab-request-facts.test.ts",
+      "src/lib/renter-bot-pickup-prompt.test.ts",
       "src/app/api/renter-bot-lab/chat/route.test.ts",
       "src/lib/convex-request-context.test.ts",
       "src/lib/convex-query-session.test.ts",

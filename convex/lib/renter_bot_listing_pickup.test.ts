@@ -15,7 +15,7 @@ describe("currentPickupAvailability", () => {
       verified_at: now,
     });
     expect(pickupAreaFallback("Northumberland Street")).toBe(
-      "For this rental, collection and return are arranged from the Northumberland Street area. Would collecting and returning there work for your dates?",
+      "For this rental, collection and return are set up at the Northumberland Street pickup point. Would collecting and returning there work for your dates?",
     );
   });
 
@@ -187,7 +187,7 @@ describe("listing and pickup evidence receipts", () => {
     };
 
     expect(verifiedPickupReasonForSingleListing([listing], [fact], "dbcinema", now)).toBe(
-      "This kit is only available for pickup and return from the Northumberland Street area.",
+      "This kit is set up for collection and return from our Northumberland Street area pickup point.",
     );
     expect(verifiedPickupReasonForSingleListing([listing], [{ ...fact, pickup_area: undefined }], "dbcinema", now)).toBeUndefined();
   });

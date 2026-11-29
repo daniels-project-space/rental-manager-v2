@@ -263,10 +263,6 @@ export function renderNativeQuoteReply(output:RenterBotOutput,receipts:ToolRecei
       if(!check||selectedBudgets.some(c=>c.budget_key===part.budget_key))return {ok:false,reason:"Budget comparison selection is missing, stale or duplicated"};
       const {request_revision,display_text,...proof}=check;
       selectedBudgets.push(proof);parts.push(display_text);
-    } else if(part.type==="replacement_value") {
-      const value=values.get(part.value_key);
-      if(!value||selectedValues.some(v=>v.value_key===part.value_key))return {ok:false,reason:"Replacement value selection is missing, stale or duplicated"};
-      selectedValues.push({value_key:value.value_key,original:value.original,alternative:value.alternative});parts.push(value.display_text);
     } else if(part.type==="booking_record") {
       const descriptor=scope.bookingRecord;
       if(selectedRecord||!descriptor||descriptor.record_key!==part.record_key||descriptor.request_revision!==scope.queryRevision?.()||

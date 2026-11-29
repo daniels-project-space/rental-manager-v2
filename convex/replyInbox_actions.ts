@@ -6,7 +6,7 @@ import { equipmentClaimsNeedProfiles } from "./lib/equipment_claim_profiles";
 import { committedAmendmentConfirmation } from "./lib/amendment_confirmation";
 import { replacementQuoteFallback } from "./lib/replacement_quote_fallback";
 import { minimumRentalContext, type MinimumRentalContext } from "./lib/minimum_rental";
-import type { PriceEvidence } from "./lib/price_claims";
+import { hasVerifiedNewInquiryContext, type PriceEvidence } from "./lib/price_claims";
 import { stockRequestWithVerifiedQuoteItems, type StockRequest, type StockReceipt } from "./lib/stock_claims";
 import type { KitEvidence } from "./lib/kit_claims";
 import { amendedDraftContext, currentDraftReview, type DraftContextTransition, type DraftReview } from "./lib/draft_review";
@@ -204,11 +204,11 @@ export const generateDraft = action({
     // Stage-specific objective for the draft (sales funnel awareness).
     const STAGE_OBJECTIVE: Record<string, string> = {
       INQUIRY:
-        "They're just asking — answer clearly and nudge them to send a booking request.",
+        "Answer the request and resolve decision-critical logistics before inviting a booking request; don't push or upsell.",
       INTERESTED:
-        "They're warming up — build confidence, answer their questions, move toward a request.",
+        "Answer their questions and resolve any remaining booking requirements before moving toward a request.",
       READY_TO_BOOK:
-        "They're close — remove the last bit of friction and get the request in.",
+        "Resolve remaining requirements, especially pickup-area acceptance and exact times, before inviting them to submit a request.",
       BOOKED:
         "Request placed but NOT yet confirmed/paid — guide them through payment/verification; do NOT say it's confirmed.",
       CONFIRMED:
@@ -239,6 +239,7 @@ export const generateDraft = action({
       "- NO em-dashes. Use commas, full stops, or separate sentences.\n" +
       "- No greeting unless it genuinely fits, and no formal sign-off or name placeholder.\n" +
       "- Don't over-explain or hedge. Say the useful thing plainly.\n" +
+      "- Answer only the renter's current request and the next required decision. Don't volunteer a full kit inventory or accessory upsell unless they ask or it is needed to answer.\n" +
       "- Only say 'I'll check' when the answer genuinely is NOT in the FACTS below. " +
       "If the FACTS already say an item is AVAILABLE for the dates, tell them it's " +
       "available, do NOT say you'll check. If an item is listed as NOT IN OUR " +
@@ -507,6 +508,9 @@ export const generateDraft = action({
           pickupConfirmed
             ? `The current booking is confirmed. Exact pickup point: ${pickupAddress}. You may share it now.`
             : "The current booking is not confirmed. Share only the vague pickup area above; do not reveal any street address, postcode, map link, or exact meeting point.",
+          travelCompensation.pickupAreaAccepted
+            ? "The renter has accepted this account's pickup area. You may continue with the next booking step, while still confirming any missing exact pickup/return times."
+            : "PICKUP-AREA GATE: Before inviting the renter to proceed, submit, or book, state this account's pickup area and ask whether collection and return there work for their dates. Wait for an explicit yes before inviting submission. You may still answer questions and update proposed items, dates, or prices; those changes are not a confirmed booking.",
           "If the renter names a different listing area or asks if it is real, answer with the grounded reason: state that this kit is only available for collection and return from this account's configured pickup area, then explain that a handoff from the other/listed location cannot be arranged for this rental. Apologize briefly for the confusion; ask whether collecting and returning in this account's area works for their dates. A bare 'collection is arranged from [area]' is incomplete and must not be the whole answer. Do not say the other area is fake/nonexistent or that all accounts use one central pickup. Never invent repair, another rental, relocation, or consolidation as the reason unless owner-confirmed facts explicitly support it. Share the exact point only after booking confirmation. If the same first message also asks for a discount, neither offer nor reject it until the renter has responded to the pickup-area question.",
           travelCompensation.eligible && travelCompensation.maximumGbp != null
             ? `The renter already received this pickup-area disclosure and has now objected to the travel. Offer one travel adjustment of exactly £${travelCompensation.maximumGbp.toFixed(2)} for this rental; this is the lower of 10% of the verified rental charge or £10. Do not offer it again.`
@@ -740,6 +744,8 @@ export const generateDraft = action({
           },
           body: JSON.stringify({
             thread_id,
+            pickup_area: pickupArea,
+            pickup_area_accepted: travelCompensation.pickupAreaAccepted,
             ...(endpoint.lab && request_message_id ? {
               request_message_id,
               lab_turn_id,
@@ -1064,7 +1070,7 @@ export const generateDraft = action({
       bookingRecord:generationMeta.evidence?.booking_record,
       replacementValueComparisons:generationMeta.evidence?.replacement_value_comparisons,
       budgetPriceChecks:generationMeta.evidence?.budget_price_checks,
-      newInquiry:generationMeta.evidence?.rental_request?.kind==="inquiry"||generationMeta.evidence?.stock_quotes?.some(q=>q.new_inquiry)||generationMeta.evidence?.stock.some(r=>r.new_inquiry),
+      newInquiry:hasVerifiedNewInquiryContext(generationMeta.evidence),
       stockEvidence: routeStockRequest ? generationMeta.evidence?.stock ?? [] : undefined,
       stockRequest: routeStockRequest,
       priceEvidence: routePriceEvidence,

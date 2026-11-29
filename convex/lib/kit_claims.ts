@@ -55,6 +55,18 @@ export function requestedIncludedKitEntries(message: string, evidence: KitEviden
 
 /** Check only inclusion details that are explicitly recorded for one selected
  * item. Other gear and specification questions remain outside this check. */
+function asksCountForCategory(message: string, categoryPattern: RegExp): boolean {
+  const cues = [...message.matchAll(/\b(?:how many|what number|how much|quantity|count)\b/gi)];
+  return cues.some((cue) => {
+    const remainder = message.slice(cue.index);
+    const sentenceEnd = remainder.search(/[.!?;]/);
+    let countQuestion = sentenceEnd < 0 ? remainder : remainder.slice(0, sentenceEnd);
+    const nextQuestion = /\b(?:how many|what number|how much|what|which|does|do|is|are|can)\b/i.exec(countQuestion.slice(cue[0].length));
+    if (nextQuestion) countQuestion = countQuestion.slice(0, cue[0].length + nextQuestion.index);
+    return categoryPattern.test(countQuestion);
+  });
+}
+
 export function assessIncludedKitAnswer(
   message: string,
   reply: string,
@@ -93,7 +105,7 @@ export function assessIncludedKitAnswer(
         answerDetails.capacities.some((value) => expectedCapacities.length && !expectedCapacities.includes(value))) {
       return fail(`The reply includes a conflicting ${category} detail.`);
     }
-    if (/\b(?:how many|what number|how much|quantity|count)\b/i.test(message) &&
+    if (asksCountForCategory(message, pattern) &&
         expectedDetails.some((value) => value.quantity !== undefined) &&
         answerDetails.quantity !== expectedDetails.find((value) => value.quantity !== undefined)?.quantity) {
       return fail(`The reply omits or contradicts the recorded ${category} count.`);

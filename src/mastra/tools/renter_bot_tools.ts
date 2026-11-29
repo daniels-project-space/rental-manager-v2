@@ -20,7 +20,7 @@ import { renterContextOutputSchema } from "../../lib/renter-owner-check-context"
 import "server-only";
 
 import { recordRentalRequest,recordRecommendationRequirements } from "@/lib/renter-tool-scope";
-import { nativeCompleteLabBasketQuote, nativeInquiryQuote, nativeBookingRecord, nativeReplacementValueComparisons, nativeBudgetPriceChecks } from "@/lib/renter-native-quote";
+import { nativeCompleteLabBasketQuote, nativeInquiryQuote, nativeBookingRecord, nativeBudgetPriceChecks } from "@/lib/renter-native-quote";
 import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import type { ConvexHttpClient } from "convex/browser";
@@ -29,6 +29,7 @@ import { getFunctionName } from "convex/server";
 import { bindRenterToolArgs, currentRenterToolScope } from "@/lib/renter-tool-scope";
 import { completeMountBasket, withBookingAdditionPreview } from "@/lib/renter-pricing-preview";
 import { travelCompensationMaximum } from "../../../convex/lib/travel_compensation";
+import { renterVisibleToolOutput } from "./renter-visible-tool-output";
 import { api } from "@/../convex/_generated/api";
 import type { Id } from "@/../convex/_generated/dataModel";
 // Convex typegen runs against a real deployment via `npx convex dev`.
@@ -110,7 +111,7 @@ export const getListingContextTool = createTool({
   execute: async ({ thread_id, equipment_names }) => {
     const scope=currentRenterToolScope(),revision=scope?.queryRevision?.();
     const result=await convex().query(anyApi.renter_bot_tools.get_listing_context, {thread_id,...(equipment_names?{equipment_names}:{})});
-    return {...result,booking_record:scope?nativeBookingRecord(result.booking_record,scope,scope.queryReadRevision?.(result)??revision):null};
+    return renterVisibleToolOutput({...result,booking_record:scope?nativeBookingRecord(result.booking_record,scope,scope.queryReadRevision?.(result)??revision):null});
   },
 });
 
@@ -455,7 +456,7 @@ export const findOwnedAlternativesTool = createTool({
     }).optional().describe("Pass every hard camera requirement, including recording frame rate, capture format and full_width=true for an uncropped/full-sensor-width request. Physical sensor size does not establish recording capture area. Only source-reviewed modes qualify; read their conditions and explain mandatory settings/crops. Codec and bit-depth claims still require separate exact-model proof."),
     lens_requirements: z.object({excluded_projections:z.array(z.enum(["fisheye","anamorphic","rectilinear"])).optional(),focus_mode:z.enum(["autofocus","manual_focus"]).optional(),wide_angle:z.boolean().optional(),macro:z.boolean().optional(),projection:z.enum(["fisheye","anamorphic","rectilinear"]).optional(),coverage:z.literal("full_frame").optional(),focal_mm:z.number().positive().optional(),max_wide_focal_mm:z.number().positive().optional(),max_aperture_f:z.number().positive().optional(),max_aperture_t:z.number().positive().optional()}).optional().describe("REQUIRED for lens searches: desired alternative requirements only. Use {} for an unconstrained lens search. A fact or question about the current lens is not a requirement for the alternative. If results need_spec_review, ask to confirm the named owned items; zero verified matches does not establish inventory absence or dated unavailability. Focal length must be covered by the reviewed range. max_wide_focal_mm requires that focal length or wider. Unknown model properties cannot establish a match; f-stops and T-stops are separate."),
     exclude_name: z.string().optional(),
-    lower_value_only: z.boolean().optional().describe("Use true for alternatives after failed verification. Compares recorded replacement values, never daily hire prices; unknown original value yields no lower-value suggestions. Keep the required category, mount, quantity and capability checks. Never promise approval."),
+    lower_value_only: z.boolean().optional().describe("Use true for alternatives after failed verification. The server compares owner-only recorded replacement values internally and returns lower-value options without those amounts; never disclose or compare the private values. Unknown original value yields no lower-value suggestions. Keep any explicit renter constraints. Do not imply equivalence or promise approval."),
     max_rental_total_gbp: z.number().finite().positive().optional().describe("Pass the renter's hard maximum hire total when looking for an affordable independent option, with exact dates and quantity. Native excludes verified over-budget prices and keeps unknown specification/price checks explicit. Do not soften a maximum into an ideal target or call a partially reviewed option the cheapest. This limit covers the candidate's hire, not delivery, a per-day rate or a current booking's amended basket. For additions/replacements use a Native complete-basket quote instead."),
     item_name: z.string().optional().describe("Exact item being replaced, to rank suitable substitutes."),
     start_date: z.string().optional(),
@@ -474,13 +475,13 @@ export const findOwnedAlternativesTool = createTool({
       : input);
     const scope=currentRenterToolScope();
     recordRecommendationRequirements(scope,result);
-    return {...result,
+    return renterVisibleToolOutput({...result,
       alternative_search_exhaustive:false,
       alternative_search_guidance:result.alternatives?.length
         ? "Only the returned alternatives were verified; the search is not exhaustive."
         : "No suitable alternative was verified by this search. This does not prove none are owned or date-available; say you could not verify a suitable alternative instead of claiming no alternative exists or is available.",
-      replacement_value_comparisons:scope?nativeReplacementValueComparisons(result,scope,scope.queryReadRevision?.(result)):[],
-      budget_price_checks:scope?nativeBudgetPriceChecks(result,scope,scope.queryReadRevision?.(result)):[]};
+      budget_price_checks:scope?nativeBudgetPriceChecks(result,scope,scope.queryReadRevision?.(result)):[]
+    });
   },
 });
 

@@ -55,6 +55,19 @@ it("does not use a declared replacement to bypass an explicit additional request
   expect(explicitRecommendationUse("Suggest a replacement for the Full Frame kit.")).toBe("replacement");
 });
 
+it("keeps read-only and explicitly negated requests out of basket-change intent",()=>{
+  for(const message of [
+    "Do not add anything to my request yet.",
+    "Please don't add the camera to my booking.",
+    "Can you check a second camera, without adding it to the basket?",
+    "I don't want you to add another lens yet.",
+  ]) expect(explicitRecommendationUse(message),message).toBeUndefined();
+  expect(explicitRecommendationUse("Please add one lens to this rental.")).toBe("additional");
+  expect(explicitRecommendationUse("I'd like an extra lens in my booking.")).toBe("additional");
+  expect(explicitRecommendationUse("Do not replace the current camera.")).toBeUndefined();
+  expect(explicitRecommendationUse("Please replace the booked camera with the A7 III.")).toBe("replacement");
+});
+
 describe("complete inquiry basket proposals",()=>{
   const current={name:"Sony FX3 kit",qty:1,product_id:1097510};
   it("treats proposed quantities as final totals when a renter adds a second unit and changes dates",()=>{

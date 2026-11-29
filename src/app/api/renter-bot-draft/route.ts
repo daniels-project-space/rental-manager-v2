@@ -12,6 +12,7 @@ import { minimumRentalContext, minimumRentalPrompt, requestedBasketEvidence, typ
 import { generationFailure } from "../../../../convex/lib/canonical_generation_error";
 import { renterPriceEvidence, type PriceListingIdentity } from "@/lib/renter-price-evidence";
 import type { PriceEvidence } from "../../../../convex/lib/price_claims";
+import { travelCompensationPromptGuidance, verifiedRentalChargeGbp, type TravelCompensationTurn } from "../../../../convex/lib/travel_compensation";
 import { relevantSensorComparisons, sensorComparisonInstruction } from "../../../../convex/lib/camera_sensor_comparisons";
 import { componentStockContext } from "../../../../convex/lib/renter_stock_prompt";
 import { renterItemNames } from "../../../../convex/lib/renter_item_names";
@@ -51,6 +52,11 @@ import {
   remainingWindowsToday,
   nextCollectableTime,
 } from "@/lib/pickup-hours";
+import {
+  pickupAreaAcceptanceForCurrentArea,
+  pickupAreaMismatchPromptInstruction,
+  pickupAreaPromptInstruction,
+} from "@/lib/renter-bot-pickup-prompt";
 
 const accountCommunicationRef = makeFunctionReference<"query">(
   "settings:listAccountCommunication",
@@ -244,15 +250,15 @@ const CONVERSATION_CRAFT = `
 CONVERSATION CRAFT — write from the Native evidence and workflow supplied:
 
 1. Answer THIS message's actual question first. Stay with the equipment and hire under discussion. Do not replace a kit/specification answer with an availability summary or unrelated product pitch.
-2. Move the conversation forward. Do not repeat an earlier price, alternative or pickup window unless it changed or the renter asks again. Acknowledge an existing owner check instead of restarting it.
-3. Recommend at most one or two items that serve the stated shoot. Prefer the renter's category, system and mount when suitable owned options exist. Explain verified differences and required adapters; a different mount alone does not prove their glass cannot fit.
+2. Move the conversation forward only to its next permitted step. Do not repeat an earlier price, alternative or pickup window unless it changed or the renter asks again. Acknowledge an existing owner check instead of restarting it, and never skip a consent or logistics prerequisite stated in the current context.
+3. Recommend at most one or two items that serve the stated shoot. Prefer the renter's category, system and mount when suitable owned options exist. Use only alternatives marked renter_safe=true; if none are marked true, say no suitable option is verified and ask whether they want another specific option checked. Do not turn an item already in the basket into a substitute unless the renter asks. Explain verified differences and required adapters; a different mount alone does not prove their glass cannot fit.
 4. If a needed lens, adapter, card or battery is missing, check for a suitable owned solution and offer the verified complete setup through the Native quote path. Do not imply readiness from ownership alone. Highlight gear already included rather than charging for it again. Body-only requests do not automatically need a lens upsell.
 5. For earlier collection or later return, use current policy, stock, pickup windows and the Native date quote. Offer a checked workable option; never assume an overnight arrangement changes the charged day count or invent a delivery fee.
-6. Use facts that are already verified. Unknown data is not a negative fact. Answer verified parts and explain a genuine remaining owner check naturally. Do not ask the renter to confirm our own inventory facts, promise a completion time, or promise an automatic follow-up message.
+6. Use facts that are already verified. Unknown data is not a negative fact. Answer verified parts and explain a genuine remaining owner check naturally. If no alternative is marked renter_safe=true, say you cannot verify a suitable option yet and ask what features or model the renter would accept. Do not say you are checking or promise to report back unless a specific follow-up is scheduled. Do not ask the renter to confirm our own inventory facts, promise a completion time, or promise an automatic follow-up message.
 7. Follow the selected hire's Native stage and consent path. A clear change request can authorize the corresponding tool action; a price/options question cannot. Report an edit only after action_performed:true. For action_performed:false or already_applied:true, describe the returned current order rather than claim a new change. Failed actions remain failed. Ask only when a missing detail would change the action.
 8. Keep internal ownership labels, verification fields, stock systems and pricing mechanics out of the reply. Explain useful capabilities and constraints in plain language. Exact pickup details still require the authoritative confirmation/privacy gate.
 9. Match the renter's tone and the account voice. Be concise, avoid unnecessary qualifying questions and extra sales lists. Write dates as a range, and use the Native day count when it matters to a quoted amount.
-10. For a kit question, give the complete verified contents and counts once, including material cable or power limits. For mixed kit/logistics replies, stay within 300 characters. If the renter names another pickup place, explicitly say collection is from the verified area, not that place, and ask if it works.
+10. For a kit question, give the complete verified contents and counts once, including material cable or power limits. For mixed kit/logistics replies, stay within 300 characters. If the renter names another pickup place, explain the verified account pickup boundary and ask if it works. Do not invite them to submit or book until they explicitly accept the pickup area; answer questions and discuss proposed changes while they decide.
 `;
 
 // Conversational/date/question filler — NOT item-name content. Strips a free-
@@ -304,7 +310,7 @@ const renterBotDraftHandler = async function POST(req: Request, rawConvex: Conve
   }
   const labToolFirst = authMode === "local-lab" || authMode === "hosted-lab";
 
-  let body: { thread_id?: string; request_message_id?: string; lab_turn_id?: string; lab_lease_token?: string; craft_override?: string; model_override?: string };
+  let body: { thread_id?: string; pickup_area?: string | null; pickup_area_accepted?: boolean; request_message_id?: string; lab_turn_id?: string; lab_lease_token?: string; craft_override?: string; model_override?: string };
   try {
     body = await req.json();
   } catch {
@@ -312,6 +318,12 @@ const renterBotDraftHandler = async function POST(req: Request, rawConvex: Conve
   }
   const { thread_id } = body;
   if (!thread_id) return NextResponse.json({ ok: false, error: "no_thread_id" }, { status: 400 });
+  if (body.pickup_area !== undefined && body.pickup_area !== null && typeof body.pickup_area !== "string") {
+    return NextResponse.json({ ok: false, error: "invalid_pickup_area" }, { status: 400 });
+  }
+  if (body.pickup_area_accepted !== undefined && typeof body.pickup_area_accepted !== "boolean") {
+    return NextResponse.json({ ok: false, error: "invalid_pickup_area_accepted" }, { status: 400 });
+  }
   if (body.request_message_id !== undefined && typeof body.request_message_id !== "string") {
     return NextResponse.json({ ok: false, error: "invalid_request_message_id" }, { status: 400 });
   }
@@ -388,6 +400,7 @@ const renterBotDraftHandler = async function POST(req: Request, rawConvex: Conve
   let account_slug = "";
   let lastRenter = "";
   let recentTranscript = "";
+  let travelCompensationHistory: TravelCompensationTurn[] = [];
   /**
    * Have we ALREADY told this renter the item isn't available?
    *
@@ -432,6 +445,9 @@ const renterBotDraftHandler = async function POST(req: Request, rawConvex: Conve
       .reverse()
       .find((m) => m.sender === "renter" && !isPlatformNotice(m.body));
     lastRenter = r?.body ?? "";
+    travelCompensationHistory = msgs
+      .filter((m) => !isPlatformNotice(m.body))
+      .map((m) => ({ role: m.sender === "renter" ? "renter" as const : "owner" as const, content: m.body ?? "" }));
     // The notice is still real, and the OWNER needs it: a renter trying to move
     // off-platform is Daniel's call, not something to answer autonomously.
     const notice = [...msgs]
@@ -1102,6 +1118,11 @@ const renterBotDraftHandler = async function POST(req: Request, rawConvex: Conve
     const globalSettings: any = globalSettingsCache;
     const hub = (hubs || []).find((h: { slug?: string }) => h.slug === account_slug);
     const pickupArea = typeof hub?.pickup_area === "string" ? hub.pickup_area.trim() : "";
+    const pickupAreaAccepted = pickupAreaAcceptanceForCurrentArea({
+      currentArea: pickupArea,
+      reportedArea: body.pickup_area,
+      accepted: body.pickup_area_accepted === true,
+    });
     pickupFacts = buildPickupFactReceipts(
       listingContext?.items,
       account_slug,
@@ -1122,16 +1143,29 @@ const renterBotDraftHandler = async function POST(req: Request, rawConvex: Conve
       };
     } | undefined;
     if (pickupArea) {
-      groundTruth += `PICKUP AREA FOR THIS ACCOUNT (${account_slug}): ${pickupArea}. When asked about a different listing location, acknowledge the mismatch and explain the truthful operational reason: this kit is handled through this account's collection point, so handoff from the other area cannot be arranged. Ask whether collecting and returning from ${pickupArea} works before proceeding. Use natural wording such as: I can see why the listing is confusing. This kit is handled from our ${pickupArea} collection point, so I can't arrange handover from the area shown. Would collecting and returning here work for your dates? Never claim the listed place is fake or nonexistent, imply all accounts share one pickup, or invent a temporary reason such as another rental or repair.\n`;
+      groundTruth += `PICKUP AREA FOR THIS ACCOUNT (${account_slug}): ${pickupArea}. ${pickupAreaMismatchPromptInstruction(pickupArea)} Never imply all accounts share one pickup.\n`;
       if (verifiedPickupReason) {
         groundTruth += `CURRENT OWNER-VERIFIED PICKUP REASON FOR THE REQUESTED LISTING: ${verifiedPickupReason} Use this renter-safe reason naturally when explaining the pickup-area difference; do not embellish it.\n`;
       } else {
-        groundTruth += `NO CURRENT ITEM-SPECIFIC PICKUP REASON IS VERIFIED. Use the truthful account rule that this kit's collection and return are arranged from ${pickupArea}; do not claim it is on a rental, in repair, or assigned to a set.\n`;
+        groundTruth += `NO TEMPORARY ITEM-SPECIFIC PICKUP CONFLICT IS VERIFIED. Explain that this particular item's collection and return are set up from ${pickupArea}; do not claim it is on a rental, in repair, or assigned to a set.\n`;
       }
     } else {
       groundTruth += `PICKUP AREA: no owner-confirmed area is configured for ${account_slug}. Do not invent a location or claim that a named listing location is fake or nonexistent; say you will confirm this account's pickup area before proceeding.\n`;
     }
+    groundTruth += `${pickupAreaPromptInstruction({
+      pickupArea: pickupArea || null,
+      accepted: pickupAreaAccepted,
+      bookingConfirmed,
+    })}\n`;
     groundTruth += `TRAVEL ADJUSTMENT: Do not offer a discount on the first location disclosure, for a location question alone, or for a generic discount request. Only after this account's pickup area was disclosed in an earlier owner message and the renter then explicitly objects to the travel may you offer one one-time adjustment. Its maximum is the lower of 10% of the exact verified rental total or £10. If that exact total is not already verified for the current basket and dates, check it with the Native quote tools before offering any amount. Never offer after failed verification or cancellation. Eligibility belongs only to this conversation and this renter; never carry it over to another chat.\n`;
+    const travelOfferGuidance = travelCompensationPromptGuidance({
+      history: travelCompensationHistory,
+      lastRenterMessage: lastRenter,
+      pickupArea: pickupArea || null,
+      rentalChargeGbp: verifiedRentalChargeGbp({ priceEvidence: currentPriceEvidence(), priceRequest }),
+      rentalStage: activeRequestStage?.stage,
+    });
+    if (travelOfferGuidance) groundTruth += `${travelOfferGuidance}\n`;
     if (hub?.pickup_address) {
       groundTruth += bookingConfirmed
         ? `PICKUP LOCATION (booking IS confirmed — OK to share): ${hub.pickup_address}. Give this exact address when arranging pickup and ask them to text "arrived" when they get there — no need to go inside.\n`

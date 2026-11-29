@@ -27,6 +27,24 @@ export type PriceEvidence = {
 const norm = (s: string) => s.toLowerCase().replace(/’/g, "'").replace(/\b(pl|ef)\s*(?:to|→)\s*(sony\s+e|l|rf|ef|e)\s*(?:mount\s*)?(?:adapter)?\b/g,(_,from:string,to:string)=>`mountadapter ${from} ${to.replace(/^sony\s+/,"")}`).replace(/\bmount\s+adapter\b/g,"mountadapter").replace(/[^a-z0-9]+/g, " ").trim();
 const aliases = (names: string[]) => [...new Set(names.flatMap(n => renterItemNames(n).flatMap(a => [norm(a), norm(shortItemName(a)), norm(a.replace(/^Sony\s+(?=(?:FX\d+|A7)\b)/i, ""))])))];
 
+/**
+ * Resolve inquiry context once from server-verified generation evidence.
+ * The Lab, production draft guard, and send-time recheck must agree about
+ * whether a quote belongs to a fresh inquiry or an existing booking.
+ */
+export function hasVerifiedNewInquiryContext(evidence?: {
+  rental_request?: { kind?: unknown } | null;
+  stock_quotes?: ReadonlyArray<{ new_inquiry?: unknown }> | null;
+  stock?: ReadonlyArray<{ new_inquiry?: unknown }> | null;
+  prices?: ReadonlyArray<PriceEvidence> | null;
+} | null): boolean {
+  return evidence?.rental_request?.kind === "inquiry" ||
+    evidence?.stock_quotes?.some(quote => quote.new_inquiry === true) === true ||
+    evidence?.stock?.some(receipt => receipt.new_inquiry === true) === true ||
+    evidence?.prices?.some(price => price.kind === "basket" &&
+      price.source === "native_inquiry_basket" && price.quote_role === "inquiry") === true;
+}
+
 /** A supported lens price does not price the adapter needed to use it. */
 export function incompleteSetupQuotes(text: string, evidence: PriceEvidence[]): string[] {
   const amounts = (part: string) => [...part.matchAll(/£\s*(\d+(?:\.\d{1,2})?)/g)].map(match => Number(match[1]));
@@ -82,7 +100,7 @@ function priceClauseAfterAmount(segment:string) {
 }
 
 /** Checks recognised currency claims against their subject, purpose and scope. */
-export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], request: StockRequest, latestRenterMessage="",record?:BookingRecord|null, verifiedDeliveryFeeGbp?:number|null) {
+export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], request: StockRequest, latestRenterMessage="",record?:BookingRecord|null, verifiedDeliveryFeeGbp?:number|null,newInquiry=false) {
   text=withoutBookingRecord(text,record);
   const failures: string[] = [];
   const moneyRoles = new Map(amendmentMoneyClaims(text).map(claim => [claim.index, claim.role]));
@@ -99,6 +117,33 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
   const breakdowns=parenthesizedPriceBreakdowns(text);
   const quoteGroups=itemQuoteGroups(text);
   const distinctKnown=known.filter((item,index)=>!known.slice(0,index).some(previous=>same(previous.names,item.names)));
+  // A checkout-verified delivery quote can support an all-in total only when
+  // it is paired with the exact current basket quote for the same dates and
+  // physical item quantities. A fee by itself must never authorize an
+  // arbitrary rental-plus-delivery amount.
+  const deliveryBaseTotals: number[] = [];
+  if (typeof verifiedDeliveryFeeGbp === "number" && Number.isFinite(verifiedDeliveryFeeGbp) &&
+      request.start_date && request.end_date && duration != null && request.items.length) {
+    for (const quote of evidence) {
+      if (quote.kind !== "basket" || quote.total_gbp == null || !Number.isFinite(quote.total_gbp) ||
+          !quote.call_id || !quote.source || quote.days !== duration ||
+          quote.start_date !== request.start_date || quote.end_date !== request.end_date ||
+          !quote.items || quote.items.length !== request.items.length || quote.proposal || quote.date_proposal ||
+          quote.quote_role === "addition" || quote.quote_role === "proposed_line") continue;
+      const remaining = [...quote.items];
+      const matchesCurrentBasket = request.items.every(item => {
+        const index = remaining.findIndex(line =>
+          same([item.name, ...(item.aliases ?? [])], [line.name]) && line.quantity === item.quantity,
+        );
+        if (index < 0) return false;
+        remaining.splice(index, 1);
+        return true;
+      });
+      if (matchesCurrentBasket && remaining.length === 0) deliveryBaseTotals.push(quote.total_gbp);
+    }
+  }
+  const renterAskedDeliveryTotal = /\b(?:delivery|courier)\b/i.test(latestRenterMessage) &&
+    /\b(?:total|overall|altogether)\b/i.test(latestRenterMessage);
   let subject: string[] = request.items.length === 1 ? [request.items[0].name, ...(request.items[0].aliases ?? [])] : [];
   let subjectQuantity: number | undefined;
   let pendingProposalTotal = false;
@@ -167,7 +212,8 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
     // An unchanged booking amount belongs to the current order, even when a
     // preceding paragraph discussed another item or the trailing text lists
     // supplied components. It still needs the current order's exact receipt.
-    let bookingSubject = /^\s*(?:(?:your|our|my|the|this|current|confirmed)\s+)*(?:booking|order|rental|hire)(?:\s+(?:total|price|cost))?\s+(?:remains|stays|is\s+still)(?:\s+(?:unchanged|the\s+same|set|confirmed|agreed))?(?:\s+(?:at|priced\s+at))?\s*$/i.test(segment);
+    let bookingSubject = /^\s*(?:(?:your|our|my|the|this|current|confirmed)\s+)*(?:booking|order|rental|hire)(?:\s+(?:total|price|cost))?\s+(?:remains|stays|is\s+still)(?:\s+(?:unchanged|the\s+same|set|confirmed|agreed))?(?:\s+(?:at|priced\s+at))?\s*$/i.test(segment) ||
+      /\b(?:current|existing|confirmed)\s+(?:booking|order|rental|hire)\b/i.test(segment);
     // "£32 reduction from £50" refers to the current basket in an explicit
     // replacement comparison. The previous reduction still needs its own
     // Native before/after receipt, and this amount needs the current price.
@@ -272,6 +318,8 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
     const quantity = declaredQuantity ?? requested?.quantity ?? (request.items.length && new Set(request.items.map(i=>i.quantity)).size===1 ? request.items[0].quantity : undefined);
     const amount = Number(m[1].replace(/,/g, ""));
     const breakdown=breakdowns.get(pos);
+    const currentBookingTotalClaim=/\b(?:current|existing|confirmed)\s+(?:booking|order|rental|hire)\s+(?:total|price|cost)\b/i.test(
+      `${text.slice(Math.max(text.lastIndexOf("\n",pos),text.lastIndexOf(";",pos))+1,pos)}${m[0]}`);
     const breakdownMembers=breakdown?.valid ? breakdown.parts.map(part=>{
       const count=/^(\d+|one|two|three|four)(?:\s+[x×]?\s*|[x×]\s*)/i.exec(part.reference);
       const match=priceReference(part.reference.slice(count?.[0].length??0),distinctKnown);
@@ -326,22 +374,49 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
     const currentBookedPrice = /\b(?:current|existing|confirmed|booked|already|remains|stays)\b/i.test(segment) &&
       !/\b(?:would|could|add|adding)\b/i.test(segment);
     const additionPrice = !bookingSubject && !currentBookedPrice && /\b(?:extra|additional|another|second|third|fourth|2nd|3rd|4th)\b/i.test(segment);
-    const dateAdjustment = /\b(?:extend|extending|extension|date change|shorten|shortening)\b/i.test(segment) && /\b(?:extra|additional|less|reduction)\b/i.test(segment+text.slice(pos+m[0].length,pos+m[0].length+24));
+    // Classify the amount itself as the date-change delta. Looking ahead from
+    // the proposed total can accidentally borrow "additional" from the next
+    // amount (e.g. £100 total, which is an additional £50) and treat £100 as
+    // the delta as well.
+    const dateAdjustment = /\b(?:extend|extending|extension|date change|shorten|shortening)\b/i.test(segment) &&
+      (moneyRole === "increase" || moneyRole === "reduction") &&
+      /\b(?:extra|additional|less|reduction|increase)\b/i.test(segment);
     // A date-quote comparison is not another equipment price. Accept its
     // delta only when the same sentence names the exact proposed total/date,
     // the Native date proposal matches that quote, and a saved current-order
     // receipt proves the proposal's before-total and unchanged members.
     const dateChangeComparisonTail=text.slice(pos+m[0].length).split(/[;\n]|(?<=[.!?])\s+/)[0]??"";
-    const labelledDateChangeDelta=/^\s*\(?\s*(?:an?\s+)?(increase|reduction|decrease)\s+of\s*$/i.exec(segment)?.[1]?.toLowerCase();
+    const labelledDateChangeDelta=/^\s*,?\s*(?:(?:which|that)\s+is\s+)?\(?\s*(?:an?\s+)?(increase|reduction|decrease)\s+of\s*$/i.exec(segment)?.[1]?.toLowerCase();
+    // Gemini sometimes expresses a date-quote delta as a parenthetical
+    // "(an additional £50)" after the exact quoted total. The shared money
+    // parser already labels that amount as an increase; interpret it as a
+    // date delta only when the exact native before/after quote below proves it.
+    const parentheticalDateChangeIncrease=moneyRole==="increase"&&
+      /^\s*\(\s*(?:an?\s+)?(?:additional|extra)\s*$/i.test(segment);
+    const naturalLanguageDateChangeIncrease=moneyRole==="increase"&&
+      /^\s*,?\s*which\s+is\s+(?:an?\s+)?(?:additional|extra)\s*$/i.test(segment);
     const differenceDateChangeDelta=/^\s*,?\s*which\s+is\s+(?:a\s+)?$/i.test(segment) &&
       /^\s*difference\s+from\s+(?:(?:the|your)\s+)?current\s+(?:(?:one|1|two|2|three|3|four|4)\s*[- ]day\s+)?(?:£\s*\d+(?:,\d{3})*(?:\.\d{1,2})?\s+)?(?:total|booking|order|rental|request|hire)\b/i.test(dateChangeComparisonTail);
     const differenceOfDateChangeDelta=/^\s*\(?\s*(?:a\s+)?difference\s+of\s*$/i.test(segment) &&
       /^\s*from\s+(?:(?:the|your)\s+)?current\b/i.test(dateChangeComparisonTail);
     const labelledCurrentBookingDelta=/^\s*from\s+(?:(?:the|your)\s+)?current\s+(?:(?:one|1|two|2|three|3|four|4)\s*[- ]day\s+)?(?:£\s*\d+(?:,\d{3})*(?:\.\d{1,2})?\s+)?(?:total|booking|order|rental|request|hire)\b/i.test(dateChangeComparisonTail);
-    const dateChangeComparisonRole=labelledDateChangeDelta??(differenceDateChangeDelta||differenceOfDateChangeDelta?"difference":undefined);
-    const dateChangeComparisonShape=!!dateChangeComparisonRole && (differenceDateChangeDelta || differenceOfDateChangeDelta ||
+    const dateChangeComparisonRole=labelledDateChangeDelta??(parentheticalDateChangeIncrease||naturalLanguageDateChangeIncrease?"increase":undefined)??(differenceDateChangeDelta||differenceOfDateChangeDelta?"difference":undefined);
+    const dateChangeComparisonShape=!!dateChangeComparisonRole && (labelledDateChangeDelta !== undefined || parentheticalDateChangeIncrease || naturalLanguageDateChangeIncrease || differenceDateChangeDelta || differenceOfDateChangeDelta ||
       labelledCurrentBookingDelta || /^\s*from\s+(?:(?:the|your)\s+)?(?:current|existing|original)\s+(?:(?:one|1|two|2|three|3|four|4)\s*[- ]day\s+)?total\b/i.test(following));
-    const comparisonSentence=text.slice(0,pos).split(/;|\n|(?<=[.!?])\s+/).at(-1) ?? "";
+    const comparisonClauses=text.slice(0,pos).split(/;|\n|(?<=[.!?])\s+/);
+    const latestComparisonSentence=comparisonClauses.at(-1) ?? "";
+    const previousComparisonSentence=comparisonClauses.at(-2) ?? "";
+    const linkedDateChangeLead=/\b(?:extend\w*|extension|move\w*|change\w*|reschedul\w*)\b/i.test(previousComparisonSentence) &&
+      itemQuoteDateScope(previousComparisonSentence,"",request.start_date).explicit &&
+      itemQuoteDateScope(previousComparisonSentence,"",request.start_date).valid &&
+      /^\s*(?:that|this)\s+(?:would|could)\s+(?:bring|take|make|set)\b/i.test(latestComparisonSentence);
+    // Keep a quote and its immediately following demonstrative price sentence
+    // together only when the first sentence states an explicit date change
+    // and the second directly says "That/This would ...". A distant date or
+    // unrelated sentence can never lend scope to a price claim.
+    const comparisonSentence=linkedDateChangeLead
+      ? `${previousComparisonSentence} ${latestComparisonSentence}`
+      : latestComparisonSentence;
     const proposalComparisonText=comparisonSentence.replace(/\s*\(?\s*(?:an?\s+)?(?:increase|reduction|decrease)\s+of\s*$/i,"");
     const comparisonDateScope=itemQuoteDateScope(proposalComparisonText,"",request.start_date);
     const comparisonDays=claimedRentalDays(proposalComparisonText);
@@ -355,7 +430,7 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
         if(proposal.kind!=="basket"||proposal.source!=="native_lab_date_proposal"||!p||!p.before_context_key.trim()||!p.physical_identity_key?.trim()||
           proposal.total_gbp==null||!Number.isFinite(p.base_total_gbp)||!proposal.start_date||!proposal.end_date||proposal.days==null||
           !comparisonDateScope.explicit||!comparisonDateScope.valid||comparisonDateScope.start_date!==proposal.start_date||comparisonDateScope.end_date!==proposal.end_date||
-          comparisonDays!==proposal.days||inclusiveRentalDays(proposal.start_date,proposal.end_date)!==proposal.days||
+          comparisonDays!==null&&comparisonDays!==proposal.days||inclusiveRentalDays(proposal.start_date,proposal.end_date)!==proposal.days||
           !exactMembers(proposal.items,request.items.map(item=>({name:item.name,quantity:item.quantity}))))return false;
         const base=evidence.some(receipt=>receipt.kind==="basket"&&receipt.source==="lab_order_quote"&&receipt.total_gbp!=null&&
           cents(receipt.total_gbp)===cents(p.base_total_gbp)&&receipt.start_date===p.from_start_date&&receipt.end_date===p.from_end_date&&
@@ -391,12 +466,22 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
       : (!additionPrice || basket ||
       e.source !== "lab_order_quote" && e.quote_role !== "base" && e.quote_role !== "proposed_line") && !unresolvedPair && e.call_id && e.source && (dateAdjustment ? e.kind === "basket" && !!e.date_proposal : basket ?
         e.kind === "basket" && (!proposalTotal || !!e.proposal || !!e.date_proposal) && (groupAddition ? e.quote_role==="addition" : e.quote_role!=="addition") ||
-        currentSingleItemTotal && e.kind==="rental" && e.quote_role!=="base" && e.quote_role!=="proposed_line" && e.quote_role!=="addition" && same(subject,e.names)
+        currentSingleItemTotal && !bookingSubject && e.kind==="rental" && e.quote_role!=="base" && e.quote_role!=="proposed_line" && e.quote_role!=="addition" && same(subject,e.names)
         : e.kind !== "basket" && same(subject,e.names)));
     const deliveryProven = purpose === "delivery" && !daily && !explicitBookingTotal && !/\b(?:one[ -]way|each way|per trip)\b/i.test(local) &&
       typeof verifiedDeliveryFeeGbp === "number" && Number.isFinite(verifiedDeliveryFeeGbp) &&
       Math.round(verifiedDeliveryFeeGbp * 100) === Math.round(amount * 100);
-    const proven = deliveryProven || candidates.some(e => {
+    const deliveryMentionedWithTotal = /\b(?:delivery|courier|collection)\b/i.test(sentenceBeforeAmount) &&
+      /\b(?:total|overall|altogether)\b/i.test(sentenceBeforeAmount);
+    const deliveryAllInTotalProven = renterAskedDeliveryTotal && deliveryMentionedWithTotal &&
+      (purpose === "rental" || purpose === "delivery") && typeof verifiedDeliveryFeeGbp === "number" &&
+      deliveryBaseTotals.some(base => cents(base + verifiedDeliveryFeeGbp) === cents(amount));
+    const deliveryRentalSubtotalProven = renterAskedDeliveryTotal && deliveryMentionedWithTotal &&
+      purpose === "rental" && /\b(?:rental|hire)\b/i.test(local) &&
+      deliveryBaseTotals.some(base => cents(base) === cents(amount));
+    const proven = deliveryProven || deliveryAllInTotalProven || deliveryRentalSubtotalProven || candidates.some(e => {
+      const inquiryEvidence=e.quote_role==="inquiry" || e.source==="native_inquiry_basket";
+      if(inquiryEvidence && (!newInquiry || bookingSubject || currentBookingTotalClaim || proposalTotal || replacementAdjustment || groupAddition))return false;
       if(retainedTravelAdjustment){
         const adjustment=e.travel_adjustment;
         if(adjustment && e.source === "lab_order_transaction") {
@@ -500,7 +585,9 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
         }
         // A new inquiry quote proves its explicitly named alternative basket,
         // never the current booking, a confirmed amendment or an implied set.
-        if(e.quote_role==="inquiry" && (bookingSubject || explicitBookingTotal || proposalTotal || replacementAdjustment || groupAddition))return false;
+        // A quote explicitly sourced for this new inquiry may support its
+        // exact current total. The same quote must never be borrowed as a
+        // current booking, a changed basket, or an implied addition.
         const claimed=breakdown ? forwardGroup : pairedItems??(e.quote_role==="inquiry" ? inlineBasket ? inlineGroup : group : groupAddition ? group : e.proposal ? e.items?.map(i=>({names:[i.name],quantity:i.quantity}))??[] : requestedItems);
         if(!claimed.length || !e.items?.length || !membersMatch(claimed,e.items))return false;
       }

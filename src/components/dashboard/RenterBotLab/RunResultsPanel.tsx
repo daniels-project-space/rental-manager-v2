@@ -2,6 +2,7 @@
 
 import { useQuery } from "convex/react";
 import { api } from "../../../../convex/_generated/api";
+import { RunTelemetry } from "./RunTelemetry";
 
 const statusColor = (s: string) =>
   s === "pass"
@@ -60,6 +61,13 @@ export function RunResultsPanel({
                 </button>
               )}
               <p className="text-[#8b8fa3]">{r.model_id}{r.duration_ms != null ? ` · ${(r.duration_ms / 1000).toFixed(1)}s` : ""}{r.cost_usd != null ? ` · $${r.cost_usd.toFixed(4)}` : ""}{r.draft_evidence ? ` · ${r.draft_evidence.stage}` : ""}</p>
+              <details className="rounded border border-white/10 p-2">
+                <summary className="cursor-pointer text-[#b6bac7]">Model usage and tool calls</summary>
+                <div className="mt-2">
+                  <RunTelemetry tokenUsage={r.token_usage} toolStats={r.tool_stats} />
+                </div>
+              </details>
+              {r.failure_reason && <p role="alert" className="rounded bg-red-300/5 p-2 text-red-200">Generation/review failure: {r.failure_reason}</p>}
               {r.generation_error&&<div role="note" aria-label="Generation failure" className="rounded bg-red-300/5 p-2 text-red-200">
                 <p>Reply withheld: {r.generation_error.error_code} (HTTP {r.generation_error.http_status}). No model reply was approved.</p>
                 {r.generation_error.request_id&&<p className="break-all">Request: {r.generation_error.request_id}</p>}
@@ -68,10 +76,34 @@ export function RunResultsPanel({
                 </>}
               </div>}
               {r.draft_evidence?.stock.map((s, i) => <p key={i} className="text-[#8b8fa3]">Stock: {s.item} · {s.quantity} requested · {s.start_date}–{s.end_date} · {s.available === true ? "available" : s.available === false ? "unavailable" : "unknown"} · {s.free_units ?? "unknown"} free</p>)}
-              <p className="text-[#8b8fa3]">Draft:</p>
+              {r.candidate_text && r.candidate_text === r.draft_text && <p className="text-[#8b8fa3]">Model candidate matched the reply accepted into the Lab chat.</p>}
+              {r.candidate_text && r.candidate_text !== r.draft_text && <details className="rounded border border-amber-300/20 bg-amber-300/[0.03] p-2">
+                <summary className="cursor-pointer text-amber-200">Model candidate before production guard</summary>
+                <p className="mb-1 mt-2 text-[#8b8fa3]">Pre-guard model output. The Lab conversation uses the accepted reply below; guard decisions may correct or withhold this candidate.</p>
+                <p className="whitespace-pre-wrap rounded bg-black/30 p-2">{r.candidate_text}</p>
+              </details>}
+              <p className="text-[#8b8fa3]">Reply accepted into the Lab conversation:</p>
               <p className="whitespace-pre-wrap rounded bg-black/30 p-2">
                 {r.draft_text || "(empty)"}
               </p>
+              <details className="rounded border border-amber-300/20 p-2">
+                <summary className="cursor-pointer text-amber-200">Production guard decisions ({r.production_guard_flags?.length ?? 0})</summary>
+                <div className="mt-2 space-y-1">
+                  {(r.production_guard_flags?.length ?? 0) === 0 && <p className="text-[#8b8fa3]">No production guard flags were recorded for this turn.</p>}
+                  {r.production_guard_flags?.map((raw, i: number) => {
+                    const flag = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
+                    const type = typeof flag.type === "string" ? flag.type : "Guard flag";
+                    const severity = typeof flag.severity === "string" ? flag.severity : "";
+                    const action = typeof flag.action === "string" ? flag.action : "";
+                    const detail = typeof flag.detail === "string" ? flag.detail : "";
+                    return <p key={i} className="text-amber-100">{type}{severity ? ` · ${severity}` : ""}{action ? ` · ${action}` : ""}{detail ? ` — ${detail}` : ""}</p>;
+                  })}
+                </div>
+              </details>
+              {(r.source_receipts || r.facts_claimed?.length) && <details className="rounded border border-white/10 p-2">
+                <summary className="cursor-pointer text-[#8b8fa3]">Evidence used for this reply</summary>
+                <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded bg-black/30 p-2 text-[11px] text-[#c6c8d0]">{JSON.stringify({facts_claimed:r.facts_claimed ?? [],source_receipts:r.source_receipts ?? {}},null,2)}</pre>
+              </details>}
               {r.rubric_results.map((res, i: number) => (
                 <p key={i} className={statusColor(res.status)}>
                   {res.category}: {res.status} — {res.detail}

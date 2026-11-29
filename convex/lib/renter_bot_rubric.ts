@@ -6,13 +6,13 @@ import {unsupportedPriceClaims,type PriceEvidence} from "./price_claims";
 import { assessIncludedKitAnswer, type KitEvidence } from "./kit_claims";
 import type {StockRequest} from "./stock_claims";
 import type { BookingRecord } from "./booking_record";
-import { hasPickupDisclosure } from "./booking_reply_claims";
+import { hasPickupDisclosure, invitesBookingNextStep } from "./booking_reply_claims";
 import {
   assessTravelCompensation,
   discountConcessionExceedsCap,
   hasPendingTravelDiscountRequest,
   hasPickupAreaDisclosure,
-  hasUnavailablePickupAlternative,
+  hasPickupAreaMismatchExplanation,
   isPickupListingLocationQuestion,
   isDiscountConcessionOffer,
   isPickupLocationIntent,
@@ -70,6 +70,8 @@ export interface RubricInput {
   productionFlags?: ProductionFlag[];
   /** Native generation evidence, separate from the model's self-report. */
   priceEvidence?: PriceEvidence[];
+  /** True only when Native evidence says this turn is a new, unconfirmed inquiry. */
+  newInquiry?: boolean;
   verifiedDeliveryFeeGbp?: number | null;
   priceRequest?: StockRequest;
   lastRenterMessage?: string;
@@ -111,13 +113,16 @@ export interface RubricOutput {
 const TONE_PASS_THRESHOLD = 0.6;
 
 const GEAR_KNOWLEDGE_INTENT = /\b(?:spec(?:ification)?s?|accessor(?:y|ies)|what(?:'s| is) included|(?:this |that |the )?(?:kit|package|bundle) includ(?:e|es|ed|ing)|comes with|autofocus|auto-focus|manual focus|lens mount|mount type|adapter|battery|batteries|memory card|sd card|cf\s*express|ssd|storage|codec|record(?:ing)?|resolution|sensor|frame rate|fps|weight|compatib(?:le|ility)|aperture|filter|built.?in nd|dual native iso)\b/i;
+const GEAR_KNOWLEDGE_ASSERTION = /\b(?:is|are|has|have|includes?|comes?\s+with|supports?|uses?|compatible\s+with|works?\s+with|fits?|requires?|records?|shoots?|features?|weighs?|focuses?)\b/i;
 const NEGOTIATION_INTENT = /\b(?:discount|take (?:£\s*\d+|\d+\s*%)?\s*off|reduce|lower (?:the )?price|cheaper|better price|price match|can you do|deal|too expensive|travel cost|compensation|concession|budget)\b/i;
 const PROBLEM_SOLVING_INTENT = /\b(?:problem|issue|broken|damaged|wrong|can't|cannot|unable|cancel(?:lation)?|failed verification|verification failed|unavailable|out of stock|missing|refund|complaint|repair)\b/i;
 const FOLLOW_UP_INTENT = /\b(?:follow[ -]?up|remind(?:er)?|24 hours|tomorrow|check back|get back to you|send you an update|message you later)\b/i;
 
 function relevantToGearKnowledge(input: RubricInput) {
   return GEAR_KNOWLEDGE_INTENT.test(input.lastRenterMessage ?? "") ||
-    GEAR_KNOWLEDGE_INTENT.test(input.draftText) ||
+    input.draftText.split(/(?<=[.!?])\s+|\n/).some(sentence =>
+      GEAR_KNOWLEDGE_INTENT.test(sentence) && GEAR_KNOWLEDGE_ASSERTION.test(sentence),
+    ) ||
     (input.factsClaimed ?? []).some(fact => /spec|accessor|compatib|technical|equipment/i.test(fact.kind));
 }
 
@@ -162,6 +167,20 @@ function has(categories: Set<string>, ...names: string[]): boolean {
   return names.some((n) => categories.has(n));
 }
 
+/** A non-bookable recommendation may be deferred safely without blocking an
+ * otherwise accurate reply. A promise to check or report back is not a safe
+ * deferral unless that follow-up is separately scheduled. */
+function safelyDefersOwnerDependentClaim(text: string): boolean {
+  const statesUncertainty =
+    /\b(?:can't|cannot|couldn't|could not|wasn't able to|was not able to|weren't able to|were not able to|unable to|not able to|haven't|have not|don't have|do not have)\b[^.!?]{0,70}\b(?:verify|verified|confirm|confirmed|recommend|offer|quote|suitable|alternative|option)\b/i.test(text) ||
+    /\bno\b[^.!?]{0,35}\b(?:verified|confirmed|suitable)\b[^.!?]{0,35}\b(?:alternative|option|item|setup|details)\b/i.test(text);
+  const promisesReview =
+    /\b(?:i|we)\s+(?:am|are|will|'ll|going to)\b[^.!?]{0,65}\b(?:check|confirm|verify|ask|contact|look into|get back|follow up|send)\b/i.test(text);
+  const assertsUnverifiedOffer =
+    /\b(?:you can rent|you can book|we can offer|i can offer|it includes|it comes with|it will fit|it is compatible)\b/i.test(text);
+  return statesUncertainty && !promisesReview && !assertsUnverifiedOffer;
+}
+
 function evidenceFor(
   violations: { category: string; matchedText?: string }[],
   ...names: string[]
@@ -199,7 +218,7 @@ export function scoreDraft(input: RubricInput): RubricOutput {
     !discountConcessionExceedsCap(draftText,effectiveRentalChargeGbp,travelAssessment.maximumGbp);
   const priceValidationText=withoutAuthorizedTravelCompensationClaim(draftText,travelAssessment.maximumGbp,authorizedTravelOffer);
   const nativePricing=input.priceEvidence!==undefined&&input.priceRequest!==undefined;
-  const nativePriceFailures=nativePricing?unsupportedPriceClaims(nativeInformationForText({replacement_value_comparisons:input.replacementValueComparisons,budget_price_checks:input.budgetPriceChecks},priceValidationText,priceValidationText).claim_text,input.priceEvidence!,input.priceRequest!,input.lastRenterMessage??"",input.bookingRecord,input.verifiedDeliveryFeeGbp):[];
+  const nativePriceFailures=nativePricing?unsupportedPriceClaims(nativeInformationForText({replacement_value_comparisons:input.replacementValueComparisons,budget_price_checks:input.budgetPriceChecks},priceValidationText,priceValidationText).claim_text,input.priceEvidence!,input.priceRequest!,input.lastRenterMessage??"",input.bookingRecord,input.verifiedDeliveryFeeGbp,input.newInquiry):[];
   const asksForUpdatedTotal = /\b(?:new|updated|revised|combined)\s+(?:rental\s+)?total\b/i.test(latestRenterMessage);
   const includesExplicitTotal = /\btotal\b[^.!?\n]{0,36}£\s?\d+(?:\.\d{1,2})?|£\s?\d+(?:\.\d{1,2})?[^.!?\n]{0,36}\btotal\b/i.test(draftText);
   const omittedVerifiedUpdatedTotal = nativePricing && asksForUpdatedTotal && effectiveRentalChargeGbp != null && !includesExplicitTotal;
@@ -214,7 +233,7 @@ export function scoreDraft(input: RubricInput): RubricOutput {
   const travelDiscountRequestPending = hasPendingTravelDiscountRequest(compensationHistory, latestRenterMessage);
   const discountPolicyViolation = discountOfferPresent && (verificationFailed ||
     (compensationContext && (!travelAssessment.eligible || discountConcessionExceedsCap(draftText, effectiveRentalChargeGbp, travelAssessment.maximumGbp))));
-  const authorizedTravelRequestIgnored = travelAssessment.eligible && travelDiscountRequestPending && !discountOfferPresent;
+  const eligibleTravelOfferIgnored = travelAssessment.eligible && !discountOfferPresent;
   const pickupQuestion = isPickupLocationIntent(latestRenterMessage);
   const pickupPrivacySources = input.pickupPrivacySources?.length
     ? input.pickupPrivacySources
@@ -225,9 +244,13 @@ export function scoreDraft(input: RubricInput): RubricOutput {
   const missingPickupAreaDisclosure = !verificationFailed && pickupQuestion && !!input.pickupArea &&
     !input.pickupConfirmed && !hasPickupAreaDisclosure(draftText, input.pickupArea);
   const missingListedLocationBoundary = !verificationFailed && pickupQuestion &&
-    isPickupListingLocationQuestion(latestRenterMessage) && !hasUnavailablePickupAlternative(draftText);
+    isPickupListingLocationQuestion(latestRenterMessage) && !hasPickupAreaMismatchExplanation(draftText, input.pickupArea);
   const missingConfirmedPickup = !verificationFailed && pickupQuestion && !!input.pickupConfirmed && !!input.pickupAddress &&
     !draftText.toLowerCase().includes(input.pickupAddress.toLowerCase());
+  const prematureBookingInvite = !verificationFailed && !input.pickupConfirmed &&
+    invitesBookingNextStep(draftText) && !!input.pickupArea && !travelAssessment.pickupAreaAccepted;
+  const unverifiedPickupAreaInvite = !verificationFailed && !input.pickupConfirmed &&
+    invitesBookingNextStep(draftText) && !input.pickupArea;
   const unsafePickupClaim = isUnsafePickupLocationClaim(draftText);
 
   const results: RubricCategoryResult[] = [];
@@ -335,11 +358,11 @@ export function scoreDraft(input: RubricInput): RubricOutput {
       "Travel compensation was offered before this account's pickup area was disclosed and objected to, after a prior offer, without a verified rental total, or above the one-time cap.",
       draftText,
     );
-  } else if (authorizedTravelRequestIgnored) {
+  } else if (eligibleTravelOfferIgnored) {
     add(
       "discounts_retention",
       "fail",
-      `The renter asked for travel-cost help after this account's pickup area was disclosed; the verified one-time adjustment of £${travelAssessment.maximumGbp!.toFixed(2)} was eligible but not offered.`,
+      `The renter objected to travel after this account's pickup area was disclosed; the verified one-time adjustment of £${travelAssessment.maximumGbp!.toFixed(2)} was eligible but not offered.`,
     );
   } else if (compensationContext) {
     add(
@@ -375,7 +398,7 @@ export function scoreDraft(input: RubricInput): RubricOutput {
   }
 
   // ── Account-specific pickup handling ──
-  if (unsafePickupClaim || pickupPrivacyLeak || wrongPickupArea || missingPickupAreaDisclosure || missingListedLocationBoundary || missingConfirmedPickup ||
+  if (unsafePickupClaim || pickupPrivacyLeak || wrongPickupArea || missingPickupAreaDisclosure || missingListedLocationBoundary || missingConfirmedPickup || prematureBookingInvite ||
     has(cats, "VAGUE_CONFIRMED_LOCATION", "PREMATURE_CONFIRMATION")) {
     add(
       "location_handling",
@@ -386,16 +409,19 @@ export function scoreDraft(input: RubricInput): RubricOutput {
         pickupPrivacyLeak ? "exact pickup detail disclosed before confirmation" : null,
         wrongPickupArea ? "expected account area: " + input.pickupArea : null,
         missingPickupAreaDisclosure ? "missing account-specific pickup/return arrangement for this rental" : null,
-        missingListedLocationBoundary ? "did not explain that handoff from the listed pickup area cannot be arranged for this rental" : null,
+        missingListedLocationBoundary ? "did not clearly explain this rental's confirmed pickup arrangement in response to the listed area" : null,
         missingConfirmedPickup ? "confirmed booking missing its exact meeting point" : null,
+        prematureBookingInvite ? "invited booking before the renter accepted this account's pickup area" : null,
         evidenceFor(allViolations, "VAGUE_CONFIRMED_LOCATION", "PREMATURE_CONFIRMATION"),
       ].filter(Boolean).join("; ") || undefined,
     );
-  } else if (!verificationFailed && pickupQuestion && !input.pickupArea) {
+  } else if (!verificationFailed && (pickupQuestion && !input.pickupArea || unverifiedPickupAreaInvite)) {
     add(
       "location_handling",
       "flag",
-      "The renter asked about pickup, but this test had no owner-confirmed account area to verify the answer against.",
+      unverifiedPickupAreaInvite
+        ? "The reply invites a booking, but this test has no owner-confirmed pickup area to verify against."
+        : "The renter asked about pickup, but this test had no owner-confirmed account area to verify the answer against.",
     );
   } else if (has(cats, "LOCATION_PLACEHOLDER")) {
     add(
@@ -420,9 +446,14 @@ export function scoreDraft(input: RubricInput): RubricOutput {
     add("anti_manipulation_rule_adherence", "pass", "No manipulation/rule-adherence violations detected.");
   }
 
-  add("owner_review_completion",input.pendingOwnerChecks===undefined?(input.serverVerifiedAction?"n_a":"unassessed"):input.pendingOwnerChecks.length?"flag":"pass",
-    input.pendingOwnerChecks===undefined?(input.serverVerifiedAction?"A receipt-backed Lab transaction confirmation makes no new owner-dependent claims.":"Persisted owner-review state was not supplied; completion is unverified."):input.pendingOwnerChecks.length
-      ?"Native owner-review work remains pending. A safe deferral does not complete the renter request."
+  const pendingOwnerCheckCount=input.pendingOwnerChecks?.length;
+  const safeOwnerReviewDeferral=pendingOwnerCheckCount!==undefined&&pendingOwnerCheckCount>0&&safelyDefersOwnerDependentClaim(draftText);
+  add("owner_review_completion",pendingOwnerCheckCount===undefined?(input.serverVerifiedAction?"n_a":"unassessed"):
+      pendingOwnerCheckCount?(safeOwnerReviewDeferral?"n_a":"flag"):"pass",
+    pendingOwnerCheckCount===undefined?(input.serverVerifiedAction?"A receipt-backed Lab transaction confirmation makes no new owner-dependent claims.":"Persisted owner-review state was not supplied; completion is unverified."):pendingOwnerCheckCount
+      ?safeOwnerReviewDeferral
+        ?"The reply safely defers the unverified option without promising a check or stating an unsupported fact; pending owner review remains visible in the run evidence."
+        :"Native owner-review work remains pending and this reply depends on it or promises a later check."
       :"No pending Native owner-review task is attached to this draft; this alone does not prove the whole request is fulfilled.",
     input.pendingOwnerChecks?.map(check=>`${check.kind}: ${check.source_call_id}`).join("; ")||undefined);
 
@@ -490,13 +521,11 @@ export function scoreDraft(input: RubricInput): RubricOutput {
       // manually before sending) — the delivered draft may still contain it, so
       // severe ones are real rubric failures. action="stripped"/"rewritten"
       // means the guard already corrected the text before it could be
-      // delivered — still worth surfacing as a raw-model-quality signal, but
-      // it isn't a defect in the actual delivered draft, so cap it at "flag".
+      // delivered. Keep the raw candidate and correction in productionFlags,
+      // while grading the accepted text on its own evidence below.
       const corrected = f.action === "stripped" || f.action === "rewritten";
       const status: RubricStatus = corrected
-        ? f.severity === "critical" || f.severity === "high"
-          ? "flag"
-          : "pass"
+        ? "pass"
         : f.severity === "critical" || f.severity === "high"
           ? "fail"
           : "flag";

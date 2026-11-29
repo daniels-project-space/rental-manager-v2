@@ -2,8 +2,9 @@ import calendarRateFixture from "../../src/lib/fixtures/renter-calendar-rate-pri
 import swapPriceFixture from "../../src/lib/fixtures/renter-swap-price-evidence.json";
 import swapComparison from "../../src/lib/fixtures/renter-swap-comparison.json";
 import {describe,it,expect} from "vitest";
-import {unsupportedPriceClaims,type PriceEvidence} from "./price_claims";
+import {hasVerifiedNewInquiryContext,unsupportedPriceClaims,type PriceEvidence} from "./price_claims";
 import {guardDraft} from "./draft_guard";
+import {scoreDraft} from "./renter_bot_rubric";
 import type {StockRequest} from "./stock_claims";
 const request:StockRequest={start_date:"2026-10-02",end_date:"2026-10-04",items:[{name:"BMPCC 6K Full Frame",quantity:1}]};
 const prices:PriceEvidence[]=[{names:["BMPCC 6K Pro"],kind:"rental",days:3,quantity:1,daily_rate_gbp:30,base_rate_gbp:35,total_gbp:90,start_date:"2026-10-02",end_date:"2026-10-04",call_id:"real-alt",source:"hygglo_tier"},
@@ -103,6 +104,78 @@ describe("a quoted date change with a parenthesized comparison", () => {
   for(const changed of [actual.replace("£100","£101"),actual.replace("increase of £50","increase of £49"),actual.replace("current £50 booking","current £51 booking")])
    expect(check(changed,[base,baseLine,proposal],proposedScope),changed).not.toEqual([]);
   expect(check(actual,[baseLine,proposal],proposedScope)).not.toEqual([]);
+ });
+ it("treats an additional amount after the exact quoted total as the date-change delta",()=>{
+  const actual="For the 2-day hire from 12 to 13 December, that would bring the total to £100 (an additional £50). Would you like me to update the dates on the request?";
+  const proposedScope={...scope,start_date:"2026-12-12",end_date:"2026-12-13"};
+  const evidence=[base,baseLine,proposal];
+  expect(check(actual,evidence,proposedScope)).toEqual([]);
+  expect(guardDraft(actual,{history:[],lastRenterMessage:"Could you extend the rental through 13 December and return it then?",priceRequest:proposedScope,priceEvidence:evidence}).flags.filter(flag=>flag.type==="PRICE_HALLUCINATION")).toEqual([]);
+  for(const changed of [actual.replace("£100","£101"),actual.replace("additional £50","additional £49")])
+   expect(check(changed,[base,baseLine,proposal],proposedScope),changed).not.toEqual([]);
+  expect(guardDraft(actual.replace("additional £50","additional £49"),{history:[],lastRenterMessage:"Could you extend the rental through 13 December and return it then?",priceRequest:proposedScope,priceEvidence:evidence}).flags.some(flag=>flag.type==="PRICE_HALLUCINATION")).toBe(true);
+  expect(check(actual,[baseLine,proposal],proposedScope)).not.toEqual([]);
+ });
+ it("keeps the proposed total separate from a natural-language additional delta",()=>{
+  const current:StockRequest={start_date:"2026-12-12",end_date:"2026-12-12",items:[{name:"BMPCC 6K Full Frame",quantity:1}]};
+  const proposedScope:StockRequest={...current,end_date:"2026-12-13"};
+  const currentReceipt:PriceEvidence={names:[],kind:"basket",days:1,total_gbp:50,start_date:current.start_date!,end_date:current.end_date!,
+   items:current.items,call_id:"current-basket",source:"lab_order_quote"};
+  const currentLine:PriceEvidence={names:["BMPCC 6K Full Frame"],kind:"rental",days:1,quantity:1,total_gbp:50,start_date:current.start_date!,end_date:current.end_date!,
+   call_id:"current-basket:line",source:"lab_order_quote"};
+  const proposed:PriceEvidence={names:[],kind:"basket",days:2,total_gbp:100,start_date:"2026-12-12",end_date:"2026-12-13",
+   items:current.items,call_id:"date-proposal",source:"native_lab_date_proposal",
+   date_proposal:{before_context_key:"current-booking",from_start_date:current.start_date!,from_end_date:current.end_date!,base_total_gbp:50,physical_identity_key:"same-basket"}};
+  const evidence=[currentReceipt,currentLine,proposed];
+  const actual="Extending the rental of the BMPCC 6K Full Frame to 12–13 December (2 days) would bring the total to £100, which is an additional £50. Please let me know if you would like me to go ahead and update the booking.";
+  const actualLab="Extending the rental to 13 December (12–13 December, 2 days) is available and would bring the total to £100 (an increase of £50). Let me know if you would like me to go ahead and update the booking for you.";
+  const geminiNaturalLanguage="Yes, extending the rental through 13 December (12–13 December, 2 days) is available. That would bring the total to £100, which is an increase of £50 over your current booking.";
+  expect(check(actual,evidence,proposedScope)).toEqual([]);
+  expect(check(actualLab,evidence,proposedScope)).toEqual([]);
+  expect(check(geminiNaturalLanguage,evidence,proposedScope)).toEqual([]);
+  expect(check(geminiNaturalLanguage.replace("available. That would", "available. There are several options. That would"),evidence,proposedScope)).not.toEqual([]);
+  expect(guardDraft(actual,{history:[],lastRenterMessage:"I'd like to extend this rental to 13 December. Can you confirm the revised total and update the booking?",priceRequest:proposedScope,priceEvidence:evidence})
+   .flags.filter(flag=>flag.type==="PRICE_HALLUCINATION")).toEqual([]);
+  expect(guardDraft(actualLab,{history:[],lastRenterMessage:"I'd like to extend this rental to 13 December. Can you confirm the revised total and update the booking?",priceRequest:proposedScope,priceEvidence:evidence})
+   .flags.filter(flag=>flag.type==="PRICE_HALLUCINATION")).toEqual([]);
+  expect(guardDraft(geminiNaturalLanguage,{history:[],lastRenterMessage:"Could I extend this rental through 13 December? What would the new total be?",priceRequest:proposedScope,priceEvidence:evidence})
+   .flags.filter(flag=>flag.type==="PRICE_HALLUCINATION")).toEqual([]);
+  for(const changed of [actual.replace("£100","£101"),actual.replace("additional £50","additional £51"),actual.replace("12–13 December","12–14 December"),actualLab.replace("£100","£101"),actualLab.replace("increase of £50","increase of £49"),geminiNaturalLanguage.replace("£100","£101"),geminiNaturalLanguage.replace("increase of £50","increase of £49"),geminiNaturalLanguage.replace("12–13 December","12–14 December")])
+   expect(check(changed,evidence,proposedScope),changed).not.toEqual([]);
+ });
+});
+describe("a verified basket total for a new inquiry",()=>{
+ const scope:StockRequest={start_date:"2026-12-12",end_date:"2026-12-12",items:[{name:"BMPCC 6K Full Frame",quantity:1}]};
+ const candidate="I've added the BMPCC 6K Full Frame from the referral reference to your inquiry for 12 December 2026:\n\nFor 1 day (12 December 2026):\n- 1 × BMPCC 6K Full Frame: £50\nTotal: £50\n\nLet me know if you'd like to go ahead and book. This is your own new request; your friend's approval does not transfer.";
+ const evidence:PriceEvidence[]=[
+  {names:["BMPCC 6K Full Frame"],kind:"rental",days:1,quantity:1,daily_rate_gbp:50,total_gbp:50,start_date:scope.start_date!,end_date:scope.end_date!,call_id:"fresh-inquiry:line",source:"native_inquiry_basket"},
+  {names:[],kind:"basket",days:1,total_gbp:50,start_date:scope.start_date!,end_date:scope.end_date!,items:[{name:"BMPCC 6K Full Frame",quantity:1}],call_id:"fresh-inquiry",source:"native_inquiry_basket",quote_role:"inquiry"},
+ ];
+ it("derives inquiry context from the validated native quote receipt shared by all paths",()=>{
+  expect(hasVerifiedNewInquiryContext({prices:evidence})).toBe(true);
+  expect(hasVerifiedNewInquiryContext({prices:[evidence[0]]})).toBe(false);
+  expect(hasVerifiedNewInquiryContext({prices:[{...evidence[1],source:"lab_order_quote"}]})).toBe(false);
+  expect(hasVerifiedNewInquiryContext({rental_request:{kind:"inquiry"}})).toBe(true);
+  expect(hasVerifiedNewInquiryContext({stock_quotes:[{new_inquiry:true}]})).toBe(true);
+  expect(hasVerifiedNewInquiryContext({stock:[{new_inquiry:true}]})).toBe(true);
+ });
+ it("accepts the exact explicit inquiry total in the production guard and Lab rubric",()=>{
+  const newInquiry=hasVerifiedNewInquiryContext({prices:evidence});
+  expect(unsupportedPriceClaims(candidate,evidence,scope,"",undefined,undefined,newInquiry)).toEqual([]);
+  const guard=guardDraft(candidate,{history:[],lastRenterMessage:"My friend sent me with the referral basket.",stage:"INQUIRY",newInquiry,priceRequest:scope,priceEvidence:evidence});
+  expect(guard.flags.filter(flag=>flag.type==="PRICE_HALLUCINATION")).toEqual([]);
+  const rubric=scoreDraft({accountSlug:"dbcinema",draftText:candidate,lastRenterMessage:"My friend sent me with the referral basket.",rentalStage:"INQUIRY",newInquiry,priceRequest:scope,priceEvidence:evidence});
+  expect(rubric.results.find(row=>row.category==="pricing_quoting")?.status).toBe("pass");
+ });
+ it("does not lend an inquiry quote to a current booking or accept a changed basket, date, or total",()=>{
+  for(const changed of [
+   candidate.replace("Total: £50","Total: £51"),
+   candidate.replace("For 1 day (12 December 2026)","For 1 day (13 December 2026)"),
+   candidate.replace("Total: £50","Your current booking total remains £50"),
+  ])expect(unsupportedPriceClaims(changed,evidence,scope,"",undefined,undefined,true),changed).not.toEqual([]);
+  expect(unsupportedPriceClaims(candidate,evidence,scope)).not.toEqual([]);
+  expect(unsupportedPriceClaims(candidate,evidence,scope,"",undefined,undefined,false)).not.toEqual([]);
+  expect(scoreDraft({accountSlug:"dbcinema",draftText:candidate,lastRenterMessage:"My friend sent me with the referral basket.",rentalStage:"INQUIRY",priceRequest:scope,priceEvidence:evidence}).results.find(row=>row.category==="pricing_quoting")?.status).toBe("fail");
  });
 });
 describe("separate item prices after a parenthesized daily rate",()=>{
@@ -337,7 +410,7 @@ it("checks your updated total against the amended native basket without borrowin
 
 it("rejects an incomplete required-adapter quote while allowing grounded component or complete prices", async () => {
  const { incompleteSetupQuotes } = await import("./price_claims");
- const evidence: any[] = [{ names: ["Blazar Remus 100mm"], kind: "rental", total_gbp: 50, required_accessory_names: ["PL to L mount"], call_id: "lens", source: "hygglo_tier" },
+ const evidence: PriceEvidence[] = [{ names: ["Blazar Remus 100mm"], kind: "rental", total_gbp: 50, required_accessory_names: ["PL to L mount"], call_id: "lens", source: "hygglo_tier" },
   { names: ["PL to L mount"], kind: "rental", daily_rate_gbp: 10, total_gbp: 20, call_id: "adapter", source: "hygglo_tier" },
   { names: [], kind: "basket", total_gbp: 70, proposal: { base_items: [], added_items: [{ name: "Blazar Remus 100mm", quantity: 1 }, { name: "PL to L mount", quantity: 1 }] }, call_id: "whole", source: "native_lab_proposal" }];
  expect(incompleteSetupQuotes("Blazar Remus 100mm is £50 for your dates. You need my PL to L mount adapter, which is available.", evidence)).toHaveLength(1);

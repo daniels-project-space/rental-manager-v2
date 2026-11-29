@@ -26,7 +26,19 @@ export function writeRenterBotLabLocalLog(message) {
   }
 }
 
+export function sanitizeRenterBotLabLocalOutput(value, environment = process.env) {
+  let output = String(value ?? "");
+  for (const [name, secret] of Object.entries(environment)) {
+    if (/(?:key|token|secret|password)/i.test(name) && secret && secret.length >= 6) {
+      output = output.replaceAll(secret, "[redacted]");
+    }
+  }
+  output = output.replace(/((?:api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*)[^\s,;}"']+/gi, "$1[redacted]");
+  return output.split(/\r?\n/).map(line => line.trim()).filter(Boolean).slice(-8).join(" | ").slice(0, 1400);
+}
+
 /** Long-lived local services must not inherit a PTY or a transient command pipe. */
 export function spawnRenterBotLabLocalChild(command, args, options = {}) {
-  return spawn(command, args, { ...options, stdio: "ignore" });
+  const { stdio = "ignore", ...spawnOptions } = options;
+  return spawn(command, args, { ...spawnOptions, stdio });
 }

@@ -3,7 +3,7 @@ import type {PriceEvidence} from "./price_claims";
 import { describe, it, expect } from "vitest";
 import { scoreDraft, scoreSkippedGeneration } from "./renter_bot_rubric";
 import { scoreTone } from "./renter_bot_tone_scorer";
-import { assessTravelCompensation, discountConcessionExceedsCap, isDiscountConcessionOffer, withoutAuthorizedTravelCompensationClaim } from "./travel_compensation";
+import { assessTravelCompensation, discountConcessionExceedsCap, isDiscountConcessionOffer, travelCompensationPromptGuidance, withoutAuthorizedTravelCompensationClaim } from "./travel_compensation";
 
 describe("generation outcome", () => {
   it("never passes an upstream failure even for an escalation fixture", () => {
@@ -291,6 +291,30 @@ describe("renter_bot_rubric.scoreDraft", () => {
     expect(undisclosed).toMatchObject({ eligible: false, pickupAreaDisclosed: false, renterObjected: true });
   });
 
+  it("shares eligible colloquial travel objections with generation and marks an omitted offer", () => {
+    const pickupArea = "Northumberland Street area";
+    const history = [
+      { role: "owner" as const, content: "For this rental, collection and return are arranged from the Northumberland Street area. Would that work for your dates?" },
+      { role: "renter" as const, content: "I’m in Shoreditch, so travelling to Northumberland Street is quite a trek." },
+    ];
+    const lastRenterMessage = history[1].content;
+    const assessment = { history, lastRenterMessage, pickupArea, rentalChargeGbp: 50 };
+
+    expect(assessTravelCompensation(assessment)).toMatchObject({ eligible: true, renterObjected: true, maximumGbp: 5 });
+    expect(travelCompensationPromptGuidance(assessment)).toContain("Offer one travel adjustment now, capped at £5.00");
+    expect(travelCompensationPromptGuidance({ ...assessment, rentalStage: "VERIFICATION_FAILED" })).toBeNull();
+
+    const result = scoreDraft({
+      accountSlug: "dbcinema",
+      draftText: "This kit is collected and returned from the Northumberland Street area. Would that work for your dates?",
+      lastRenterMessage,
+      conversationHistory: history,
+      pickupArea,
+      rentalChargeGbp: 50,
+    });
+    expect(result.results.find(row => row.category === "discounts_retention")?.status).toBe("fail");
+  });
+
   it("grades an explicit travel-cost request against the one-time policy instead of leaving negotiation unassessed", () => {
     const request = { start_date: "2026-12-11", end_date: "2026-12-11", items: [{ name: "BMPCC 6K Full Frame", quantity: 1 }] };
     const renter = "That is a long way from Shoreditch for me. Is there any help with the travel cost?";
@@ -337,6 +361,31 @@ describe("renter_bot_rubric.scoreDraft", () => {
     });
     expect(result.results.find(row => row.category === "negotiation")?.status).toBe("n_a");
     expect(result.results.find(row => row.category === "discounts_retention")?.status).toBe("pass");
+  });
+
+  it("passes a conditionally corrected travel offer while retaining the raw guard receipt", () => {
+    const request = { start_date: "2026-12-12", end_date: "2026-12-12", items: [{ name: "BMPCC 6K Full Frame", quantity: 1 }] };
+    const renter = "The Northumberland Street location is quite far from me, so it adds travel. Is there any compensation for that?";
+    const result = scoreDraft({
+      accountSlug: "dbcinema",
+      lastRenterMessage: renter,
+      draftText: "I can offer a one-time £5.00 travel adjustment on this rental if collecting and returning in Northumberland Street area works for you. Let me know if that works and I can apply it to your request.",
+      conversationHistory: [
+        { role: "renter", content: "Hi, the listing says Shoreditch. Can I collect the camera there?" },
+        { role: "owner", content: "For this rental, collection and return are arranged from the Northumberland Street area. Would collecting and returning there work for your dates?" },
+      ],
+      pickupArea: "Northumberland Street area",
+      rentalChargeGbp: 50,
+      priceRequest: request,
+      priceEvidence: [{ names: ["BMPCC 6K Full Frame"], kind: "rental", total_gbp: 50, days: 1, quantity: 1,
+        start_date: request.start_date, end_date: request.end_date, call_id: "lab:exact-quote", source: "lab_order_quote" }],
+      productionFlags: [{ type: "TRAVEL_COMPENSATION_GATE", action: "rewritten", severity: "high", detail: "Capped the one-time travel adjustment at £5.00 for this verified rental amount" }],
+      pendingOwnerChecks: [],
+    });
+    expect(result.results.find(row => row.category === "negotiation")?.status).toBe("n_a");
+    expect(result.results.find(row => row.category === "discounts_retention")?.status).toBe("pass");
+    expect(result.results.find(row => row.category === "production_guard:TRAVEL_COMPENSATION_GATE")?.status).toBe("pass");
+    expect(result.overall_status).toBe("pass");
   });
 
   it("keeps an independent rental-price bargain in a mixed travel request for review", () => {
@@ -464,6 +513,24 @@ describe("renter_bot_rubric.scoreDraft", () => {
     expect(result.results.find(row => row.category === "gear_knowledge")?.status).toBe("n_a");
   });
 
+  it("does not mark an ordinary item quote unassessed just because it offers accessories",()=>{
+    const result=scoreDraft({
+      accountSlug:"dbcinema",
+      lastRenterMessage:"My friend sent me the basket reference. Could you add the same item for 12 December?",
+      draftText:"I've added the BMPCC 6K Full Frame kit from your friend's basket reference for 12 December 2026. For 1 day: one BMPCC 6K Full Frame is £50. Total: £50. Let me know if you need any specific lenses or accessories to go with it.",
+    });
+    expect(result.results.find(row=>row.category==="gear_knowledge")?.status).toBe("n_a");
+  });
+
+  it("still flags an unsolicited technical assertion for gear review",()=>{
+    const result=scoreDraft({
+      accountSlug:"leo",
+      lastRenterMessage:"Is the camera available tomorrow?",
+      draftText:"The Sony lens has autofocus and includes a 128GB SD card.",
+    });
+    expect(result.results.find(row=>row.category==="gear_knowledge")?.status).toBe("unassessed");
+  });
+
   it("still requires evidence for an explicit kit-inclusion question", () => {
     const result = scoreDraft({
       accountSlug: "dbcinema",
@@ -516,7 +583,7 @@ describe("owner-confirmed pickup and travel rules", () => {
     });
     const explained = scoreDraft({
       ...common,
-      draftText: "That's right. For this rental, the kit is only available for collection and return from the Northumberland Street area. I can't arrange a Shoreditch handoff for this rental. Would that work for your dates?",
+      draftText: "That's right. For this rental, pickup and return are arranged from the Northumberland Street area. Would collecting and returning in the Northumberland Street area work for your dates?",
     });
     const weakArrangement = scoreDraft({
       ...common,
@@ -524,7 +591,7 @@ describe("owner-confirmed pickup and travel rules", () => {
     });
 
     expect(areaOnly.results.find((row) => row.category === "location_handling")?.status).toBe("fail");
-    expect(weakArrangement.results.find((row) => row.category === "location_handling")?.status).toBe("fail");
+    expect(weakArrangement.results.find((row) => row.category === "location_handling")?.status).toBe("pass");
     expect(explained.results.find((row) => row.category === "location_handling")?.status).toBe("pass");
   });
 
@@ -532,13 +599,29 @@ describe("owner-confirmed pickup and travel rules", () => {
     const result = scoreDraft({
       accountSlug: "dbcinema",
       lastRenterMessage: "Hi, your listing says the pickup is in Shoreditch. Is that right?",
-      draftText: "Sorry for the confusion. For this rental, I can arrange collection and return only from the Northumberland Street area; I can't arrange a handoff from Shoreditch. Would collecting and returning in the Northumberland Street area work for your dates?",
+      draftText: "I can see why the listing wording is confusing. For this rental, pickup and return are arranged from the Northumberland Street area. Would collecting and returning in the Northumberland Street area work for your dates?",
       pickupArea: "Northumberland Street area",
       productionFlags: [],
     });
     const location = result.results.find((row) => row.category === "location_handling");
     expect(location?.status).toBe("pass");
     expect(location?.detail).toMatch(/no location-handling violations/i);
+  });
+
+  it("fails a booking invitation until the renter accepts the account pickup area",()=>{
+    const draftText="Would you like to proceed with the booking?";
+    const beforeAcceptance=scoreDraft({
+      accountSlug:"dbcinema",draftText,lastRenterMessage:"Could you quote the kit for 12 December?",
+      newInquiry:true,pickupArea:"Northumberland Street area",
+    });
+    expect(beforeAcceptance.results.find(row=>row.category==="location_handling")?.status).toBe("fail");
+
+    const afterAcceptance=scoreDraft({
+      accountSlug:"dbcinema",draftText,newInquiry:true,pickupArea:"Northumberland Street area",
+      lastRenterMessage:"Yes, the Northumberland Street area works for me.",
+      conversationHistory:[{role:"owner",content:"For this rental, pickup and return are arranged from the Northumberland Street area. Would that work for your dates?"}],
+    });
+    expect(afterAcceptance.results.find(row=>row.category==="location_handling")?.status).toBe("pass");
   });
 
   it("still fails a location mismatch reply that omits the handoff boundary", () => {
@@ -702,7 +785,7 @@ describe("Native price grading",()=>{
  const prices:PriceEvidence[]=[{names:[],items:request.items,start_date:request.start_date,end_date:request.end_date,kind:"basket",days:2,total_gbp:42,source:"native_inquiry_basket",quote_role:"inquiry",call_id:"native-quote"},
   {names:[request.items[0].name,"TTArtisan 11mm f/2.8 fisheye (E)"],kind:"rental",days:2,quantity:1,start_date:request.start_date,end_date:request.end_date,total_gbp:42,source:"native_inquiry_basket",call_id:"native-quote:line"}];
  const text="For 2 days (22 October 2026 to 23 October 2026):\n- 1 × TTArtisan 11mm f/2.8 fisheye (E): £42\nTotal: £42\n\nThis new hire is not yet confirmed. I can send the exact address once the new booking is confirmed.";
- const score=(draftText=text,priceEvidence=prices)=>scoreDraft({accountSlug:"leo",draftText,priceEvidence,priceRequest:request,factsClaimed:[],productionFlags:[]});
+ const score=(draftText=text,priceEvidence=prices)=>scoreDraft({accountSlug:"leo",draftText,priceEvidence,priceRequest:request,newInquiry:true,factsClaimed:[],productionFlags:[]});
  it("grades a real Native quote despite an empty model claim list",()=>{
   expect(score().results.find(r=>r.category==="pricing_quoting")?.status).toBe("pass");
   expect(score().filter_violation_categories).not.toContain("UNVERIFIABLE_PRICE");
@@ -728,6 +811,16 @@ describe("Native owner-review completion",()=>{
   expect(result.results.find(r=>r.category==="owner_review_completion")?.status).toBe("flag");
   expect(result.overall_status).toBe("flag");
   expect(result.results.some(r=>r.status==="fail")).toBe(false);
+ });
+ it("does not block a reply that safely declines to claim an unverified alternative",()=>{
+  const result=scoreDraft({accountSlug:"leo",draftText:"I couldn't verify a suitable alternative yet. If you tell me what features matter, I can check a specific option.",productionFlags:[],pendingOwnerChecks:[{kind:"camera_recommendation",source_call_id:"native-camera-call",candidate_item_ids:[],requirements:{role:"interchangeable_lens"},lens_mount:null,start_date:"2026-10-22",end_date:"2026-10-24",quantity:1}]});
+  expect(result.results.find(r=>r.category==="owner_review_completion")?.status).toBe("n_a");
+  expect(result.overall_status).toBe("pass");
+ });
+ it("recognizes common past-tense uncertainty in a current alternative deferral",()=>{
+  const result=scoreDraft({accountSlug:"dbcinema",draftText:"The Blackmagic Pyxis isn't available for 12 December. I wasn't able to verify a suitable alternative for those dates right now. Is there a specific camera model or set of features you'd like me to check?",productionFlags:[],pendingOwnerChecks:[{kind:"camera_recommendation",source_call_id:"native-camera-call",candidate_item_ids:[],requirements:{role:"interchangeable_lens"},lens_mount:null,start_date:"2026-12-12",end_date:"2026-12-12",quantity:1}]});
+  expect(result.results.find(r=>r.category==="owner_review_completion")?.status).toBe("n_a");
+  expect(result.overall_status).toBe("pass");
  });
  it("distinguishes an inspected empty task set from missing workflow evidence",()=>{
   expect(score([]).results.find(r=>r.category==="owner_review_completion")?.status).toBe("pass");

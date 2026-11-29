@@ -22,6 +22,24 @@ export type StockRequest = {
   /** User-facing priced lines, separate from the full physical kit components checked for stock. */
   quoted_items?: Array<{ name: string; quantity: number; aliases?: string[] }>;
 };
+/** Split conversational clauses without treating punctuation inside a
+ * parenthetical date/duration as a new claim. */
+function splitStockClaimClauses(text:string):string[]{
+  const separator=/(?<=[.!?])\s+|\n+|;\s*|,\s+|\s+(?:but|however|whereas|while)\s+/gi;
+  const clauses:string[]=[];
+  let start=0,scan=0,depth=0;
+  for(let match;(match=separator.exec(text));){
+    while(scan<match.index){
+      if(text[scan]==="(")depth++;
+      else if(text[scan]===")")depth=Math.max(0,depth-1);
+      scan++;
+    }
+    if(depth===0){clauses.push(text.slice(start,match.index));start=separator.lastIndex;}
+    scan=separator.lastIndex;
+  }
+  clauses.push(text.slice(start));
+  return clauses;
+}
 /** A rendered single Native offer is the subject of an otherwise empty inquiry.
  * Unselected tool results and multiple alternatives cannot define that subject.
  * This is display/guard scope, never a basket write or a booking promise. */
@@ -283,7 +301,7 @@ export function unsupportedStockClaims(text: string, receipts: StockReceipt[], r
   const scopedText=setSafeText.replace(/’/g, "'");
   const quoteGroups=itemQuoteGroups(scopedText);
   let clauseEnd=0;
-  const clauses=scopedText.split(/(?<=[.!?])\s+|\n+|;\s*|,\s+|\s+(?:but|however|whereas|while)\s+/i);
+  const clauses=splitStockClaimClauses(scopedText);
   for (const [clauseIndex,rawClause] of clauses.entries()) {
     const clauseStart=scopedText.indexOf(rawClause,clauseEnd);
     clauseEnd=clauseStart+rawClause.length;
@@ -402,14 +420,21 @@ export function unsupportedStockClaims(text: string, receipts: StockReceipt[], r
     const proposedDateScope = itemQuoteDateScope(clause, quoteHeader, request.start_date);
     const dateChangePrefix = prefix.trim().replace(/^(?:yes|yeah)[, ]+/i, "");
     const dateChangeItem = !negative && proposedDateScope.explicit && proposedDateScope.valid
-      ? /^\s*(?:moving|changing|rescheduling|extending)\s+(?:(?:your|the)\s+)?(.+?)\s+(?:rental|booking|request)\s+(?:to|for)\s+/i.exec(dateChangePrefix)?.[1]
+      ? /^\s*(?:moving|changing|rescheduling|extending)\s+(?:(?:your|the)\s+)?(.+?)\s+(?:rental|booking|request)\s+(?:to|for|through|until)\s+/i.exec(dateChangePrefix)?.[1]
       : undefined;
     // Renters often refer to their one active booking as “the rental” and
     // leave the item name implicit. Bind that phrase only to a single current
     // request; its exact proposed date quote and every physical component
     // receipt still have to match below.
     const genericDateChange = !negative && proposedDateScope.explicit && proposedDateScope.valid && request.items.length === 1 &&
-      /^\s*(?:moving|changing|rescheduling|extending)\s+(?:(?:your|the)\s+)?(?:rental|booking|request)\s+(?:to|for)\s+/i.test(dateChangePrefix);
+      /^\s*(?:moving|changing|rescheduling|extending)\s+(?:(?:your|the)\s+)?(?:rental|booking|request)\s+(?:to|for|through|until)\s+/i.test(dateChangePrefix);
+    // Short natural replies often omit the object entirely: "Extending through
+    // 13 December is available." Bind this only to a single active rental and
+    // an explicit renter date-change request; exact proposed dates and every
+    // physical component receipt are still verified below.
+    const implicitSingleDateChange = !negative && proposedDateScope.explicit && proposedDateScope.valid && request.items.length === 1 &&
+      /\b(?:extend|extension|move|change|reschedul|shorten)\w*\b/i.test(latestRenterMessage) &&
+      /^\s*(?:moving|changing|rescheduling|extending)\s+(?:to|for|through|until)\s+/i.test(dateChangePrefix);
     const namedDateChangeMatches = dateChangeItem
       ? request.items.filter(item => [item.name, ...(item.aliases ?? [])].some(name => sameItem(dateChangeItem, name)))
       : [];
@@ -420,12 +445,13 @@ export function unsupportedStockClaims(text: string, receipts: StockReceipt[], r
     const dateChangeMatches = namedDateChangeMatches.length === 1
       ? namedDateChangeMatches
       : genericDateChange ? request.items : [];
-    const dateChangeBooking = dateChangeMatches.length === 1;
+    const dateChangeTarget = dateChangeMatches[0] ?? (implicitSingleDateChange ? request.items[0] : undefined);
+    const dateChangeBooking = dateChangeTarget !== undefined;
     const subjectPrefix = dateScope.matched_text
       ? prefix.replace(dateScope.matched_text, "").replace(/\s+(?:for|on|from|through|until|to|between)\s*$/i, "")
       : prefix;
     const subject = subjectOf(dateChangeBooking
-      ? dateChangeMatches[0].name
+      ? dateChangeTarget!.name
       : descriptiveIt ? "it" : extensionSubject?.[1] ?? subjectPrefix.replace(/\s+(?:is|are)\s*$/i, ""));
     // Parenthetical kit components are still part of the exact claimed
     // physical basket, not part of the camera's model name.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyAcceptedTravelCompensation, applyChange, applyAdditionBasket, quoteAdditionBasket, applyReplacementBasket, applyAcceptedCompleteBasketOffer, __service_acceptedAdditionCandidate } from "./renter_bot_lab_order";
+import { applyAcceptedTravelCompensation, applyChange, applyAdditionBasket, quoteAdditionBasket, applyReplacementBasket, applyAcceptedCompleteBasketOffer, __service_acceptedAdditionCandidate, quoteDateChange, __service_acceptedDateChangeCandidate } from "./renter_bot_lab_order";
 import { clearlyAcceptsTravelCompensation } from "./lib/travel_compensation";
 import { amendedDraftContext, draftContextKey } from "./lib/draft_review";
 import { getBotBooking, getLabOrder } from "./lib/renter_booking";
@@ -213,6 +213,56 @@ describe("accepted addition quote dispatch",()=>{
    if(priorSecret===undefined)delete process.env.RENTER_BOT_LAB_API_SECRET;
    else process.env.RENTER_BOT_LAB_API_SECRET=priorSecret;
   }
+ });
+});
+
+describe("accepted date quote dispatch",()=>{
+ it("applies a natural acceptance of the current date offer once and replays deterministically",async()=>{
+  const {tables,ctx}=fixture(),thread_id="__probe__atomic";
+  const quote=await (quoteDateChange as any)._handler(ctx,{thread_id,start_date:"2026-10-06",end_date:"2026-10-08"});
+  expect(quote).toMatchObject({ok:true,base_quote:{total_gbp:80},quote:{total_gbp:120}});
+  const proposal={context_key:quote.before_context_key,epoch:0,quoted_for_message_id:"date-request",
+    physical_identity_key:quote.physical_identity_key,from_start_date:"2026-10-06",from_end_date:"2026-10-07",
+    start_date:"2026-10-06",end_date:"2026-10-08",total_gbp:120,base_total_gbp:80,items:[{name:"Sony FX3",quantity:1}]};
+  tables.hygglo_messages=[
+   {thread_id,message_id:"date-request",sender:"renter",account_slug:"leo",body_text:"Could you price extending the return by one day?",fetched_at:1,_creationTime:1},
+   {thread_id,message_id:"date-offer",sender:"owner",account_slug:"leo",body_text:"I can extend your rental to 6–8 October for £120 total (£40 extra). Shall I update the dates?",quoted_dates:[proposal],fetched_at:2,_creationTime:2},
+   {thread_id,message_id:"accept",sender:"renter",account_slug:"leo",body_text:"Yes, please go ahead and update the booking to those dates.",fetched_at:3,_creationTime:3},
+  ];
+  tables.renter_bot_lab_turns=[{_id:"turn-row",thread_id,account_slug:"leo",turn_id:"turn",renter_message_id:"accept",lease_token:"lease",status:"running"}];
+  const priorSecret=process.env.RENTER_BOT_LAB_API_SECRET;
+  process.env.RENTER_BOT_LAB_API_SECRET="unit-test-lab-secret";
+  try{
+   const args={thread_id,request_message_id:"accept",lab_turn_id:"turn",lab_lease_token:"lease"};
+   const candidate=await (__service_acceptedDateChangeCandidate as any)._handler(ctx,args);
+   expect(candidate).toEqual({...args,action:"set_dates",start_date:"2026-10-06",end_date:"2026-10-08"});
+   const applied=await (applyChange as any)._handler(ctx,candidate);
+   expect(applied).toMatchObject({ok:true,action_performed:true,order:{start_date:"2026-10-06",end_date:"2026-10-08",total_gbp:120}});
+   expect(tables.renter_bot_lab_orders[0].changes).toHaveLength(1);
+   const replay=await (__service_acceptedDateChangeCandidate as any)._handler(ctx,args);
+   expect(replay).toEqual(candidate);
+   expect(await (applyChange as any)._handler(ctx,replay)).toMatchObject({ok:true,already_applied:true,action_performed:false,
+    order:{start_date:"2026-10-06",end_date:"2026-10-08",total_gbp:120}});
+   expect(tables.renter_bot_lab_orders[0].changes).toHaveLength(1);
+  }finally{
+   if(priorSecret===undefined)delete process.env.RENTER_BOT_LAB_API_SECRET;
+   else process.env.RENTER_BOT_LAB_API_SECRET=priorSecret;
+  }
+ });
+
+ it("does not auto-apply if the latest owner message contains multiple date offers",async()=>{
+  const {tables,ctx}=fixture(),thread_id="__probe__atomic";
+  const quote=await (quoteDateChange as any)._handler(ctx,{thread_id,start_date:"2026-10-06",end_date:"2026-10-08"});
+  const proposal={context_key:quote.before_context_key,epoch:0,quoted_for_message_id:"date-request",
+    physical_identity_key:quote.physical_identity_key,from_start_date:"2026-10-06",from_end_date:"2026-10-07",
+    start_date:"2026-10-06",end_date:"2026-10-08",total_gbp:120,base_total_gbp:80,items:[{name:"Sony FX3",quantity:1}]};
+  tables.hygglo_messages=[
+   {thread_id,message_id:"date-request",sender:"renter",body_text:"Price a date extension",fetched_at:1,_creationTime:1},
+   {thread_id,message_id:"date-offer",sender:"owner",body_text:"I can extend to 6–8 October for £120 or 6–9 October for £160. Which works?",quoted_dates:[proposal,{...proposal,end_date:"2026-10-09",total_gbp:160}],fetched_at:2,_creationTime:2},
+   {thread_id,message_id:"accept",sender:"renter",account_slug:"leo",body_text:"Yes, update it to those dates.",fetched_at:3,_creationTime:3},
+  ];
+  expect(await (__service_acceptedDateChangeCandidate as any)._handler(ctx,{thread_id,request_message_id:"accept"})).toBeNull();
+  expect(tables.renter_bot_lab_orders[0].changes).toHaveLength(0);
  });
 });
 

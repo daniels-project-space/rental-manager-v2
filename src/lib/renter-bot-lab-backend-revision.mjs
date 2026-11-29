@@ -3,7 +3,10 @@ import { existsSync, readFileSync, readdirSync, statSync, watch, writeFileSync }
 import { join } from "node:path";
 
 const revisionPath = "convex/lib/renter_bot_lab_build_revision.ts";
-const roots = ["convex"];
+// Convex bundles also import domain/runtime modules from src. Include those
+// roots so readiness cannot report a matching backend after one of those
+// shared modules changes without the deployed bundle being refreshed.
+const roots = ["convex", "src/lib", "src/hygglo-core", "src/mastra/lib"];
 const rootConfig = ["package.json", "pnpm-lock.yaml", "convex.config.ts"];
 
 /** Hash the exact local Convex source and runtime dependency inputs, excluding this generated stamp. */
@@ -46,7 +49,10 @@ export function syncRenterBotLabBackendRevision(root = process.cwd()) {
   return fingerprint;
 }
 
-/** Keep the generated backend revision synchronized while the isolated local Lab is running. */
+/**
+ * Keep the generated backend revision synchronized while the isolated local Lab is running.
+ * @param {(revision: string | null, error?: Error) => void} [onRevision]
+ */
 export function watchRenterBotLabBackendRevision(root = process.cwd(), onRevision = () => {}) {
   let fingerprint = syncRenterBotLabBackendRevision(root);
   let timer;
@@ -64,10 +70,23 @@ export function watchRenterBotLabBackendRevision(root = process.cwd(), onRevisio
       }
     }, 180);
   };
-  const watchers = [
-    watch(join(root, "convex"), { recursive: true }, refresh),
-    watch(root, refresh),
-  ];
+  // The backend fingerprint includes shared runtime sources outside `convex`.
+  // Watching only convex plus the repository root misses edits such as
+  // src/lib/booking-schedule-evidence.ts, leaving the local Convex bundle on an
+  // old stamp while the web readiness endpoint computes the new fingerprint.
+  const watchers = [];
+  try {
+    for (const relative of [...roots, ...rootConfig]) {
+      const absolute = join(root, relative);
+      if (!existsSync(absolute)) continue;
+      watchers.push(watch(absolute, { recursive: statSync(absolute).isDirectory() }, refresh));
+    }
+  } catch (error) {
+    clearTimeout(timer);
+    for (const watcher of watchers) watcher.close();
+    onRevision(null, error);
+    throw error;
+  }
   return () => {
     clearTimeout(timer);
     for (const watcher of watchers) watcher.close();

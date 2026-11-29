@@ -120,8 +120,8 @@ describe("Quick Reply qualified replacement search limit", () => {
   }
   const args={account_slug:"leo",item_name:"Manfrotto 055",exclude_name:"Manfrotto 055",start_date:"2026-10-20",end_date:"2026-10-21",quantity:1,booking_use:"standalone"};
   const publicResult=await invoke(find_owned_alternatives,f.ctx,args);
-  expect(publicResult.alternatives).toHaveLength(6);
-  expect(publicResult.alternatives.every((a:any)=>!a.mapping_complete)).toBe(true);
+  expect(publicResult.alternatives.length).toBeGreaterThan(0);
+  expect(publicResult.alternatives.every((a:any)=>a.renter_safe===true&&a.mapping_complete)).toBe(true);
   const before=JSON.stringify([...f.rows]);
   const result=await invoke(__service_basket_replacement_candidates,f.ctx,args);
   expect(result.alternatives.map((a:any)=>a.product_id)).toEqual([700,701]);
@@ -390,6 +390,85 @@ describe("open inquiry basket tool intent", () => {
     });
     expect(JSON.stringify(result)).not.toContain("Blazar Remus");
   });
+
+  it("checks alternatives read-only when the renter explicitly says not to add them", async () => {
+    const f = database();
+    const thread_id = "__probe__open-basket-read-only-alternative";
+    const currentItems = [{ name: "BMPCC 6K Full Frame", qty: 1, product_id: 1103089 }];
+    await f.ctx.db.insert("renter_bot_lab_orders", {
+      thread_id,
+      account_slug: "dbcinema",
+      items: currentItems,
+      start_date: "2026-12-12",
+      end_date: "2026-12-12",
+      changes: [],
+      updated_at: 1,
+    });
+    await f.ctx.db.insert("hygglo_messages", {
+      thread_id,
+      message_id: "renter-no-add",
+      sender: "renter",
+      body_text: "Please check whether a Blackmagic Pyxis is available and suggest an alternative, but do not add anything to my request yet.",
+      fetched_at: 1,
+      hygglo_sent_at: 1,
+    });
+
+    const result = await invoke(find_owned_alternatives, f.ctx, {
+      account_slug: "dbcinema",
+      thread_id,
+      booking_use: "standalone",
+      kind: "camera",
+      item_name: "Blackmagic Pyxis",
+      start_date: "2026-12-12",
+      end_date: "2026-12-12",
+      quantity: 1,
+    });
+
+    expect(result).toMatchObject({
+      booking_context_required: false,
+      read_only_candidate_search: true,
+      booking_use: "standalone",
+      message_booking_use: null,
+      current_booking_listings: currentItems,
+    });
+    expect(result.error).toBeUndefined();
+    expect((await f.ctx.db.query("renter_bot_lab_orders").collect())[0].items).toEqual(currentItems);
+  });
+
+  it("uses the same read-only meaning in the direct availability tool", async () => {
+    const f = database();
+    const thread_id = "__probe__open-basket-no-add-availability";
+    await f.ctx.db.insert("renter_bot_lab_orders", {
+      thread_id,
+      account_slug: "dbcinema",
+      items: [{ name: "BMPCC 6K Full Frame", qty: 1, product_id: 1103089 }],
+      start_date: "2026-12-12",
+      end_date: "2026-12-12",
+      changes: [],
+      updated_at: 1,
+    });
+    await f.ctx.db.insert("hygglo_messages", {
+      thread_id,
+      message_id: "renter-no-add-availability",
+      sender: "renter",
+      body_text: "Do not add a Blackmagic Pyxis to the request; I only want to check whether it is available.",
+      fetched_at: 1,
+      hygglo_sent_at: 1,
+    });
+
+    const result = await invoke(check_availability, f.ctx, {
+      account_slug: "dbcinema",
+      thread_id,
+      booking_use: "standalone",
+      item_name: "Blackmagic Pyxis",
+      start_date: "2026-12-12",
+      end_date: "2026-12-12",
+      quantity: 1,
+    });
+
+    expect(result.booking_use).toBe("standalone");
+    expect(result.reason).not.toBe("recommendation_use_conflicts_with_latest_request");
+  });
 });
 
 describe("current Native budget information at copied-reply approval",()=>{
@@ -512,6 +591,21 @@ describe("copied bot replies use current Native stock before send",()=>{
   return f;
  }
  const recheck=(f:any,text=f.text)=>invoke(recheckCopiedDraftStock,f.ctx,{thread_id:f.args.thread_id,account_slug:"leo",text,draft_approval:f.approval.draft_approval});
+ async function pickupInviteDraft(accepted:boolean){
+  const f=await stockDraft(),accountId=await f.ctx.db.insert("accounts",{slug:"leo"});
+  await f.ctx.db.insert("account_profiles",{account_id:accountId,pickup_area:"Northumberland Street area"});
+  if(accepted)await f.ctx.db.insert("hygglo_messages",{thread_id:f.args.thread_id,account_slug:"leo",message_id:"pickup-disclosure",sender:"owner",body_text:"For this rental, pickup and return are arranged from the Northumberland Street area. Would that work for your dates?",fetched_at:f.now-1,hygglo_sent_at:f.now-1});
+  const renter=[...f.rows.values()].find(row=>row.table==="hygglo_messages")!;
+  await f.ctx.db.patch(renter._id,{account_slug:"leo",sender:"renter",body_text:accepted?"The Northumberland Street area works for me; please proceed with the booking.":"Could we proceed with the booking?"});
+  const text=`${f.text} Let me know if you'd like to proceed with the booking.`;
+  return {...f,text};
+ }
+ it("rejects copied booking invitations before pickup acceptance and accepts them afterward",async()=>{
+  const pending=await pickupInviteDraft(false);
+  expect(await recheck(pending,pending.text)).toMatchObject({ok:false,reason:"pickup_area_confirmation_required"});
+  const accepted=await pickupInviteDraft(true);
+  expect(await recheck(accepted,accepted.text)).toMatchObject({ok:true});
+ });
  async function independentQuestion(){
   const f=await stockDraft();await f.ctx.db.patch(f.bookingId,{status:"confirmed"});
   for(const row of f.rows.values())if(row.table==="hygglo_messages")await f.ctx.db.patch(row._id,{sender:"renter",body_text:"Can I start another separate rental?"});
@@ -634,7 +728,7 @@ describe("copied bot replies use current Native stock before send",()=>{
   await f.ctx.db.insert("hygglo_products",{accountSlug:"leo",productId:123,name:"Sony FX3",masterItemId:f.itemId,prices:[]});
   await f.ctx.db.insert("online_listings",{account_slug:"leo",product_id:123,name:"Sony FX3",daily_price:30});
   await f.ctx.db.insert("listing_resolution_override",{account_slug:"leo",product_id:123,components:[{item_id:f.itemId,qty:1}]});
-  const evidence={model_id:"native-test",stage:"INQUIRY",stock:[],stock_quotes:[{quote_key:"selected-native",start_date:"2026-10-02",end_date:"2026-10-04",listing_quote:{total_gbp:90,lines:[{product_id:123,name:"Sony FX3",quantity:1,total_gbp:90}]},items:[{item_id:f.itemId,name:"Sony FX3",quantity:1}]}]};
+  const evidence={model_id:"native-test",stage:"INQUIRY",stock:[],stock_quotes:[{quote_key:"selected-native",new_inquiry:true,start_date:"2026-10-02",end_date:"2026-10-04",listing_quote:{total_gbp:90,lines:[{product_id:123,name:"Sony FX3",quantity:1,total_gbp:90}]},items:[{item_id:f.itemId,name:"Sony FX3",quantity:1}]}]};
   await invoke(setDraft,f.ctx,{thread_id:f.args.thread_id,message_id:f.args.message_id,epoch:2,context_key:f.args.context_key,draft_text:text,evidence});
   f.approval=await invoke(getDraftApprovalContext,f.ctx,{thread_id:f.args.thread_id});
   expect(await recheck(f,text)).toMatchObject({ok:true});
@@ -652,7 +746,7 @@ describe("copied bot replies use current Native stock before send",()=>{
   const product=await f.ctx.db.insert("hygglo_products",{accountSlug:"leo",productId:123,name:"Sony FX3",masterItemId:f.itemId,prices:[]});
   const listing=await f.ctx.db.insert("online_listings",{account_slug:"leo",product_id:123,name:"Sony FX3",daily_price:30});
   const mapping=await f.ctx.db.insert("listing_resolution_override",{account_slug:"leo",product_id:123,components:[{item_id:f.itemId,qty:1}]});
-  const evidence={model_id:"native-test",stage:"INQUIRY",stock:[],stock_quotes:[{quote_key:"selected-native",start_date:"2026-10-02",end_date:"2026-10-04",
+  const evidence={model_id:"native-test",stage:"INQUIRY",stock:[],stock_quotes:[{quote_key:"selected-native",new_inquiry:true,start_date:"2026-10-02",end_date:"2026-10-04",
     listing_quote:{total_gbp:90,lines:[{product_id:123,name:"Sony FX3",quantity:1,total_gbp:90}]},items:[{item_id:f.itemId,name:"Sony FX3",quantity:1}]}]};
   await invoke(setDraft,f.ctx,{thread_id:f.args.thread_id,message_id:f.args.message_id,epoch:2,context_key:f.args.context_key,draft_text:text,evidence});
   f.approval=await invoke(getDraftApprovalContext,f.ctx,{thread_id:f.args.thread_id});
@@ -695,7 +789,7 @@ describe("copied bot replies use current Native stock before send",()=>{
   }
   const text="For 3 days (2 October 2026 to 4 October 2026):\n- 1 × Sony FX3: £60\n- 1 × Sony FX3: £30\nTotal: £90";
   await invoke(setDraft,f.ctx,{thread_id:f.args.thread_id,message_id:f.args.message_id,epoch:2,context_key:f.args.context_key,draft_text:text,
-   evidence:{model_id:"native-test",stage:"INQUIRY",stock:[],stock_quotes:[{quote_key:"selected-native",start_date:"2026-10-02",end_date:"2026-10-04",
+   evidence:{model_id:"native-test",stage:"INQUIRY",stock:[],stock_quotes:[{quote_key:"selected-native",new_inquiry:true,start_date:"2026-10-02",end_date:"2026-10-04",
      listing_quote:{total_gbp:90,lines:[{product_id:123,name:"Sony FX3",quantity:1,total_gbp:60},{product_id:124,name:"Sony FX3",quantity:1,total_gbp:30}]},items:[{item_id:f.itemId,name:"Sony FX3",quantity:2}]}]}});
   f.approval=await invoke(getDraftApprovalContext,f.ctx,{thread_id:f.args.thread_id});
   expect(await recheck(f,text)).toMatchObject({ok:true});
@@ -1133,10 +1227,8 @@ describe("kit owner checks persist through the real review mutation",()=>{
   const price=await invoke(lookup_pricing,f.ctx,{account_slug:"leo",item_name:"Sony FX3",days:1});
   const alternatives=await invoke(find_owned_alternatives,f.ctx,{account_slug:"leo",kind:"camera"});
   expect(price).toMatchObject({found:true,storage_contents_verification_required:true});
-  const alt=alternatives.alternatives.find((a:any)=>a.product_id===10);expect(alt).toBeDefined();
-  expect(alt.kit_contents).toEqual(context.items[0].kit_contents);
-  expect(alt.kit_contents).toContain("1 × 256GB card");
-  expect(alt).toMatchObject({mapping_complete:true,storage_contents_verification_required:true,unreconciled_kit_contents:["CFexpress Type A card"]});
+  const alt=alternatives.alternatives.find((a:any)=>a.product_id===10);expect(alt).toBeUndefined();
+  expect(alternatives.owner_check).toMatchObject({kind:"kit_recommendation",candidate_product_ids:[10]});
   expect(alternatives.owner_check).toMatchObject({kind:"kit_recommendation",candidate_product_ids:[10]});
   // A reviewed physical identity removes ambiguity on every read path.
   await f.ctx.db.patch(card,{name_canonical:"256GB CFexpress Type A card"});
@@ -1783,7 +1875,7 @@ it("continues the Lab with a final guarded reply when only non-blocking review f
  const f=database(),mutations:string[]=[];
  const binding=labTurnBinding("__probe__pickup-corrected","dbcinema","Hi, it says you are based in Shoreditch. Is that correct?");
  await binding.seed(f.ctx.db);
- const draft="For this rental, pickup and return are arranged from the Northumberland Street area because the kit is only available for collection and return there. I can't arrange a handoff from the location shown on the listing for this rental. Would collecting and returning in the Northumberland Street area work for your dates? I'll share the exact meeting point once the booking is confirmed.";
+ const draft="I can see why the listing wording is confusing. For this rental, pickup and return are arranged from the Northumberland Street area. Would collecting and returning there work for your dates? I'll share the exact meeting point once the booking is confirmed.";
  const context={
   pickup_area:"Northumberland Street area",
   pickup_address:"10 Northumberland Street, London WC2N 5DB, outside the Sherlock Holmes pub.",
@@ -1794,6 +1886,8 @@ it("continues the Lab with a final guarded reply when only non-blocking review f
   runAction:async()=>({status:"ok",draft,flags:[{type:"PICKUP_LOCATION_CORRECTED",severity:"high",action:"rewritten",detail:"Rewrote the area-only model answer with the grounded account pickup explanation"}],facts_claimed:[],model_id:"test-model"}),
   runMutation:async(ref:any,args:any)=>{const name=getFunctionName(ref);mutations.push(name);return name.endsWith("insertRun")?invoke(insertRun,f.ctx,args):null;}};
  const result=await invoke(sendTestMessage,ctx,binding.sendArgs);
- expect(result).toMatchObject({draft,overall_status:"flag",assistantContextAdded:true});
+ expect(result).toMatchObject({draft,overall_status:"pass",assistantContextAdded:true});
+ expect(result.productionGuardFlags).toContainEqual(expect.objectContaining({type:"PICKUP_LOCATION_CORRECTED",action:"rewritten"}));
+ expect(result.rubric_results).toContainEqual(expect.objectContaining({category:"production_guard:PICKUP_LOCATION_CORRECTED",status:"pass"}));
  expect(mutations.some(n=>n.endsWith("appendAssistantMessage"))).toBe(true);
 });

@@ -30,6 +30,7 @@ import { renterBotLabAuthMarkerMatches } from "./lib/renter_bot_lab_contract";
 import { v } from "convex/values";
 import { api, internal } from "./_generated/api";
 import { scoreDraft, scoreSkippedGeneration } from "./lib/renter_bot_rubric";
+import { hasVerifiedNewInquiryContext } from "./lib/price_claims";
 import { draftEvidenceValidator, type DraftEvidence } from "./lib/renter_draft_evidence";
 import { PREFIX } from "./renter_bot_probe";
 import type {ActionCtx, MutationCtx} from "./_generated/server";
@@ -1070,9 +1071,22 @@ export const sendTestMessage = internalAction({
     });
     const acceptedCompleteBasketOrder = completeBasketOutcome?.ok && completeBasketOutcome.order &&
       (completeBasketOutcome.action_performed || completeBasketOutcome.already_applied) ? completeBasketOutcome : null;
+    const acceptedDateChangeCandidate = !acceptedCompleteBasketOrder
+      ? await ctx.runQuery(internal.renter_bot_lab_order.__service_acceptedDateChangeCandidate, {
+          thread_id: args.threadId,
+          request_message_id: args.requestMessageId,
+          lab_turn_id: args.turnId,
+          lab_lease_token: args.leaseToken,
+        })
+      : null;
+    const dateChangeOutcome = acceptedDateChangeCandidate
+      ? await ctx.runMutation((api as any).renter_bot_lab_order.applyChange, acceptedDateChangeCandidate)
+      : null;
+    const acceptedDateChangeOrder = dateChangeOutcome?.ok && dateChangeOutcome.order &&
+      (dateChangeOutcome.action_performed || dateChangeOutcome.already_applied) ? dateChangeOutcome : null;
     // Travel compensation remains a distinct transaction and cannot be
     // combined implicitly with an equipment/date acceptance.
-    const travelCompensationOutcome = !acceptedCompleteBasketOrder && clearlyAcceptsTravelCompensation(args.text)
+    const travelCompensationOutcome = !acceptedCompleteBasketOrder && !acceptedDateChangeOrder && clearlyAcceptsTravelCompensation(args.text)
       ? await ctx.runMutation(api.renter_bot_lab_order.applyAcceptedTravelCompensation, {
           thread_id: args.threadId,
           request_message_id: args.requestMessageId,
@@ -1089,10 +1103,12 @@ export const sendTestMessage = internalAction({
     // The UI chat and fixture harness enter the same path. Ordinary turns use
     // the shared Gemini generator and production guards; an eligible accepted
     // adjustment uses its verified transaction receipt for a short exact reply.
-    const acceptedActionOrder = acceptedCompleteBasketOrder ?? acceptedTravelOrder;
-    const actionName = acceptedCompleteBasketOrder ? "apply_accepted_complete_basket_offer" : "apply_accepted_travel_compensation";
-    const actionOutcome = acceptedCompleteBasketOrder ? completeBasketOutcome : travelCompensationOutcome;
-    const actionCallId = `lab-action:${args.turnId}:${acceptedCompleteBasketOrder ? "complete-basket" : "travel-compensation"}`;
+    const acceptedActionOrder = acceptedCompleteBasketOrder ?? acceptedDateChangeOrder ?? acceptedTravelOrder;
+    const actionName = acceptedCompleteBasketOrder ? "apply_accepted_complete_basket_offer"
+      : acceptedDateChangeOrder ? "apply_accepted_date_change" : "apply_accepted_travel_compensation";
+    const actionOutcome = acceptedCompleteBasketOrder ? completeBasketOutcome
+      : acceptedDateChangeOrder ? dateChangeOutcome : travelCompensationOutcome;
+    const actionCallId = `lab-action:${args.turnId}:${acceptedCompleteBasketOrder ? "complete-basket" : acceptedDateChangeOrder ? "date-change" : "travel-compensation"}`;
     const deterministicActionDraft: CanonicalDraftResult | null = acceptedActionOrder
       ? (() => {
           const order = acceptedActionOrder.order;
@@ -1106,7 +1122,7 @@ export const sendTestMessage = internalAction({
             names: itemNames,
             kind: "basket" as const,
             total_gbp: total,
-            ...(acceptedTravelOrder && order.travel_compensation_gbp > 0 && order.subtotal_gbp != null ? {
+            ...(order.travel_compensation_gbp > 0 && order.subtotal_gbp != null ? {
               travel_adjustment: {
                 base_total_gbp: order.subtotal_gbp,
                 amount_gbp: order.travel_compensation_gbp,
@@ -1133,6 +1149,10 @@ export const sendTestMessage = internalAction({
             ? acceptedCompleteBasketOrder.action_performed
               ? `Done — I've updated the items and rental dates as agreed. The new total is £${total.toFixed(2)}.`
               : `Those items and dates are already updated. The current total is £${total.toFixed(2)}.`
+            : acceptedDateChangeOrder
+              ? acceptedDateChangeOrder.action_performed
+                ? `Done — I've updated the rental dates as agreed. The revised total is £${total.toFixed(2)}.`
+                : `Those rental dates are already set. The current total is £${total.toFixed(2)}.`
             : acceptedTravelOrder?.action_performed
               ? `Done — I've applied the one-time travel adjustment. The updated rental total is £${total.toFixed(2)}.`
               : `The one-time travel adjustment is already applied. The current rental total is £${total.toFixed(2)}.`;
@@ -1240,6 +1260,7 @@ export const sendTestMessage = internalAction({
       serverVerifiedAction: deterministicActionDraft !== null,
       productionFlags: draftResult.flags??draftResult.review?.flags,
       priceEvidence:draftResult.evidence?.prices,
+      newInquiry:hasVerifiedNewInquiryContext(draftResult.evidence),
       verifiedDeliveryFeeGbp:draftResult.verified_delivery_fee_gbp,
         bookingRecord:draftResult.evidence?.booking_record,
       replacementValueComparisons:draftResult.evidence?.replacement_value_comparisons,

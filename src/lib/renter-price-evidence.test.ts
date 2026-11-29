@@ -299,7 +299,7 @@ describe("captured Native inquiry basket quotes",()=>{
  it("proves the actual captured sales response from joint Native quotes without another model or pricing call",()=>{
   const proof=renterPriceEvidence([receipt("check_basket_availability",native,"fx3"),receipt("check_basket_availability",inquiryNativeQuote.a7,"a7")],[],thread);
   expect(proof.filter(e=>e.kind==="basket").map(e=>e.total_gbp)).toEqual([138,124]);
-  expect(unsupportedPriceClaims(inquiryNativeQuote.candidate,proof,inquiryNativeQuote.request,inquiryNativeQuote.renter_message)).toEqual([]);
+  expect(unsupportedPriceClaims(inquiryNativeQuote.candidate,proof,inquiryNativeQuote.request,inquiryNativeQuote.renter_message,undefined,undefined,true)).toEqual([]);
   expect(proof.every(e=>e.days===2&&e.start_date==="2026-10-20"&&e.end_date==="2026-10-21")).toBe(true);
   const fields=draftEvidenceValidator.fields.prices.element.fields;
   for(const p of proof)expect(Object.keys(p).filter(k=>(p as Record<string,unknown>)[k]!==undefined).every(k=>k in fields)).toBe(true);

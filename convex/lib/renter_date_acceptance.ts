@@ -70,6 +70,10 @@ export function acceptsDateChange(text:string,terms:Terms,owner?:{body_text:stri
     if(/\b(?:if|maybe|might|consider|thinking|suppose|said|says|told|example)\b/i.test(clause))continue;
     const action=/(?:^(?:(?:yes|okay|ok|sure|please)[,\s]+)*|\b(?:please|go ahead(?: and)?|(?:can|could|would) you|I(?:'d| would) like (?:you )?to)\s+)(?:move|change|extend|reschedule|shift|set|update)\s+(.+)/i.exec(clause);
     if(!action)continue;
+    if(!dateReferences(action[0],terms.today).length && /\b(?:those|these|that|same|the offered|the quoted)\s+(?:dates?|period|date range|option)\b/i.test(action[0])){
+      requested=true;
+      continue;
+    }
     if(!dateReferences(action[0],terms.today).length && /^(?:it|them|the dates)(?:[.!\s]|$)/i.test(action[1]))continue;
     requested=true;if(!targetMatches(action[0],terms)&&!singleDayDestinationMatches(action[0],terms))return false;
   }
@@ -83,7 +87,7 @@ export function acceptsDateChange(text:string,terms:Terms,owner?:{body_text:stri
   if(!targetMatches(owner.body_text,terms,true)||!priceMatches(owner.body_text,terms).matches)return false;
   const bare=/^(?:yes|yep|yeah|okay|ok|sure)[,!\s]*(?:please)?[.!\s]*$/i.test(message.trim());
   const referencesQuotedPeriod=/\b(?:those|these|that|same|the offered|the quoted)\s+(?:dates?|period|date range|option)\b/i.test(message);
-  const affirmsQuotedPeriod=referencesQuotedPeriod&&(
+  const affirmsQuotedPeriod=referencesQuotedPeriod&&!/\b(?:if|maybe|might|consider|thinking|suppose|unless|later|wait|hold off)\b/i.test(message)&&(
     /^(?:yes|yep|yeah|okay|ok|sure|perfect|great)\b/i.test(message)||
     /\b(?:go ahead|please\s+(?:update|change|move|reschedule|shift|set|book|apply|proceed)|(?:update|change|move|reschedule|shift|set|book|apply|proceed)\b|i accept|that works|works for me|sounds good|looks good)\b/i.test(message)||
     /\b(?:those|these|that|same)\s+(?:dates?|period|date range|option)\s+(?:are|is)\s+(?:fine|good|great|okay)\b/i.test(message));

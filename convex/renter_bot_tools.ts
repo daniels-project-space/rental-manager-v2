@@ -1779,7 +1779,7 @@ export async function performJointStockCheck(
     })),
     guidance: currentBasketQuote
       ? "This is a fresh, read-only quote for the saved inquiry basket exactly as it stands. It excludes any requested addition and does not change the basket. Use its renter_quote only as the current total."
-      : "Read-only joint stock check. available:true proves dated capacity only. technical_qualification separately verifies the submitted requirements and camera/lens setup; a false or unknown setup verdict does not prove the items work together. Select a compatible verified set, or explain the missing proof. For a new inquiry, quote.total_gbp and its exact lines supply the combined price; use these instead of another pricing call or mental arithmetic. quote:null means the combined price is unverified; confirmed amendments use quote_booking_addition/replacement. Explain shared component failures; a failed proposal does not mean every item is independently unavailable. No booking or price changes were made.",
+      : "Read-only availability check; no booking or price changes are made. available:true proves dated capacity only. technical_qualification separately verifies the submitted requirements and camera/lens setup; a false or unknown setup verdict does not prove the items work together. For an open unconfirmed inquiry with no affirmative add/replace request, standalone checks only the candidate and leaves the current basket untouched. For a new inquiry, quote.total_gbp and its exact lines supply the combined price; use these instead of another pricing call or mental arithmetic. quote:null means the combined price is unverified; confirmed amendments use quote_booking_addition/replacement. Explain shared component failures; a failed proposal does not mean every item is independently unavailable.",
   };
 }
 
@@ -2849,7 +2849,13 @@ async function findOwnedAlternatives(
     normKind(kind) === "camera" ||
     normKind(target?.kind) === "camera";
   const requirements: CameraRequirements = { ...camera_requirements };
-  if (cameraQuery && !requirements.role) {
+  // A lower-value recovery search asks for a different, cheaper option. It is
+  // not a request for an equivalent camera, so do not silently inherit the
+  // failed item's inferred role as a hard capability requirement. Explicit
+  // renter constraints (including an explicit role or mount) remain binding.
+  const lowerValueExploration = lower_value_only === true &&
+    !hasCameraRequirements(requirements, lens_mount);
+  if (cameraQuery && !requirements.role && !lowerValueExploration) {
     const exactTarget = allInventory.find(
       (i) => i.name_canonical === target?.name,
     );
@@ -2885,24 +2891,6 @@ async function findOwnedAlternatives(
     (booking?.hygglo_items?.length ?? 0) > 0 ||
     (booking?.items?.length ?? 0) > 0
   );
-  const requiresBookingContext = hasOpenBasket || [
-    "CONFIRMED_UPCOMING",
-    "COLLECTION_DUE",
-    "IN_USE",
-    "RETURN_OVERDUE",
-  ].includes(stage);
-  if (
-    max_rental_total_gbp !== undefined &&
-    booking_use !== "separate" &&
-    (requiresBookingContext || (booking_use && booking_use !== "standalone"))
-  )
-    return {
-      count: 0,
-      alternatives: [],
-      budget_outcome: "joint_quote_required",
-      error:
-        "This total-budget filter applies to an independent candidate hire. A current-booking addition or replacement needs a Native quote for the complete proposed basket; its candidate price is not the basket total.",
-    };
   const existingLines: RecommendationLine[] =
     quickReply && currentBasket
       ? currentBasket
@@ -2929,9 +2917,32 @@ async function findOwnedAlternatives(
       : [];
   const latestRenter =
     recent.filter((m) => m.sender !== "owner").at(-1)?.body_text ?? "";
-  const expectedUse = requiresBookingContext
-    ? explicitRecommendationUse(latestRenter)
-    : undefined;
+  const inferredUse = explicitRecommendationUse(latestRenter);
+  // An unconfirmed inquiry basket must remain intact while the renter is
+  // merely exploring options. Require add/replace semantics only for a
+  // committed booking or when the renter affirmatively asks to change the
+  // open inquiry. A candidate lookup is read-only and can be checked alone.
+  const committedBookingContext = [
+    "CONFIRMED_UPCOMING",
+    "COLLECTION_DUE",
+    "IN_USE",
+    "RETURN_OVERDUE",
+  ].includes(stage);
+  const requiresBookingContext = committedBookingContext ||
+    (hasOpenBasket && inferredUse !== undefined);
+  const expectedUse = requiresBookingContext ? inferredUse : undefined;
+  if (
+    max_rental_total_gbp !== undefined &&
+    booking_use !== "separate" &&
+    (requiresBookingContext || (booking_use && booking_use !== "standalone"))
+  )
+    return {
+      count: 0,
+      alternatives: [],
+      budget_outcome: "joint_quote_required",
+      error:
+        "This total-budget filter applies to an independent candidate hire. A current-booking addition or replacement needs a Native quote for the complete proposed basket; its candidate price is not the basket total.",
+    };
   if (requiresBookingContext && booking_use !== expectedUse) {
     return {
       count: 0,
@@ -2979,11 +2990,13 @@ async function findOwnedAlternatives(
       error: "The replacement basket is closed, in use or ambiguous.",
     };
   const alternatives: Array<Record<string, unknown>> = [];
+  const ownerReviewProductIds: number[] = [];
   const rejected = {
     requirements: 0,
     stock: 0,
     budget_over_limit: 0,
     budget_price_unknown: 0,
+    unverified_candidate: 0,
   };
   const rejectedBudgetOptions: Array<{
     item_id: string;
@@ -3257,16 +3270,22 @@ async function findOwnedAlternatives(
     const kit = kitContext.kit,
       storageNeedsReview = kitContext.contents_review_required;
     const mappingComplete = physical?.complete ?? false;
-    // The complete-basket caller can use only verified account listings.
-    // Review-only candidates must not consume its six-option search limit.
-    if (quickReply && (!mappingComplete || altPid == null || storageNeedsReview))
-      continue;
+    // `alternatives` is renter-presentable output, not a mixed list of usable
+    // and owner-review candidates. Keep the uncertain rows out of the model's
+    // offer set so it cannot quote or describe them as ready to rent.
+    const datedPriceVerified = (!start_date || !end_date) || quote !== null;
+    const renterSafe = mappingComplete && altPid != null && !listing_selection_required &&
+      !storageNeedsReview && !!altListing && datedPriceVerified;
+    if (!renterSafe) rejected.unverified_candidate++;
+    // Complete-basket actions still require a fully resolved physical option.
+    if (quickReply && !renterSafe) continue;
     const includesLens =
       ["camera", "camera_body"].includes(it.kind ?? "") && mappingComplete
         ? physical!.components.some((c) => c.kind === "lens")
         : null;
     const verified = verifiedItemSpec(spec, it.name_canonical);
-    alternatives.push({
+    const recommendation = {
+      renter_safe: renterSafe,
       item_id: String(it._id),
       image_url: it.image_url ?? null,
       product_id: altPid ?? null,
@@ -3314,7 +3333,9 @@ async function findOwnedAlternatives(
       spec_verification: verified
         ? { model: verified.model, source_url: verified.source_url }
         : null,
-    });
+    };
+    if (renterSafe) alternatives.push(recommendation);
+    else if (storageNeedsReview && mappingComplete && altPid != null) ownerReviewProductIds.push(altPid);
     // 6, not 8. The route only ever shows the top 5 and the craft rules say
     // to offer ONE (at most two) — the tail was never used, but was re-sent
     // on every subsequent agent step.
@@ -3327,7 +3348,8 @@ async function findOwnedAlternatives(
         a.mapping_complete &&
         typeof a.product_id === "number",
     )
-    .map((a) => a.product_id as number);
+    .map((a) => a.product_id as number)
+    .concat(ownerReviewProductIds);
   const ownerCheck = kitReviewProducts.length
     ? {
         kind: "kit_recommendation" as const,
@@ -3367,6 +3389,7 @@ async function findOwnedAlternatives(
     rental_stage: stage,
     booking_context_required:
       requiresBookingContext && booking_use !== "separate",
+    read_only_candidate_search: hasOpenBasket && !requiresBookingContext,
     current_booking_listings: existingLines,
     booking_use:
       booking_use ??
@@ -3375,7 +3398,10 @@ async function findOwnedAlternatives(
     message_booking_use: expectedUse ?? null,
     rejected_stock_options: rejectedStockOptions,
     stock_guidance:
-      "A current open inquiry basket is a booking context even before Hygglo confirms it. Additions or replacements must use the renter's explicit current-basket intent; never fall back to standalone after a no-match result. Availability applies only to the returned booking_use. For a separate hire choose separate, which checks the new gear while keeping the existing reservation occupied. After selecting an option, use check_basket_availability with separate and its exact listing ID for a Native combined quote. For an amendment, choose additional or replacement with the exact current replace_product_id. Replacement removes that entire listing's specified units, including its kit contents; explain what changes. In-use replacements require return confirmation. Unknown context or missing dates cannot prove availability. Prices are for each suggested offering, not a combined booking total. No booking was changed.",
+      "This search is read-only and never changes the basket. With an open unconfirmed inquiry and no affirmative add/replace request, check candidate alternatives as standalone options and leave current_booking_listings unchanged. Recommend only entries in alternatives with renter_safe:true; if none are true, say no suitable option is verified and do not use an existing basket item or an owner-review candidate as a substitute. For an explicit addition or replacement, use the matching booking_use and check the complete proposed basket. For an independent hire alongside a confirmed booking use separate. Replacement requires the exact listing ID and explains which kit contents change. Unknown context or missing dates cannot prove availability. Prices are for each suggested offering, not a combined booking total. No booking was changed." +
+      (lower_value_only
+        ? " These are lower replacement-value options, not verified equivalents; name the model and explain any known limitation, ask whether the renter would consider it, and never imply that it guarantees approval."
+        : ""),
     kind: kind ?? null,
     matched_by: matchedBy,
     kind_fell_back: kindFellBack,
@@ -3406,13 +3432,18 @@ async function findOwnedAlternatives(
     camera_search_outcome: !cameraQuery
       ? null
       : alternatives.length
-        ? "verified_matches"
+        ? lower_value_only
+          ? "lower_value_options"
+          : "verified_matches"
         : cameraReviewNeeded.length
           ? "needs_spec_review"
           : "no_verified_match",
     camera_inventory_absence_established: false,
     camera_guidance:
-      "Missing mode proof is not camera absence or dated unavailability. camera_review_needed identifies owned candidates requiring exact-model specification review, not verified alternatives. Explain the missing proof and proceed with the owner review. Reviewed modes are positive evidence, not an exhaustive list of unsupported modes. A handled task is not specification, stock or price proof.",
+      (lowerValueExploration
+        ? "This is an exploration of lower replacement-value cameras, not an equivalence search. Do not inherit the original camera's inferred role. Recommend only alternatives marked renter_safe:true, identify the exact model and any verified differences, and ask whether the renter would consider it. Never imply that a lower-value item guarantees approval."
+        : "Missing mode proof is not camera absence or dated unavailability. camera_review_needed identifies candidates that need owner verification; it does not mean a check is already in progress. Recommend only alternatives marked renter_safe:true. If none qualify, say that no suitable option is verified yet and ask what features or model the renter would accept. Do not state that you are checking or will report back unless a specific follow-up is scheduled.") +
+      " Reviewed modes are positive evidence, not an exhaustive list of unsupported modes. A handled task is not specification, stock or price proof.",
     lens_search_outcome: !lensQuery
       ? null
       : !lensRequirementsSpecified
