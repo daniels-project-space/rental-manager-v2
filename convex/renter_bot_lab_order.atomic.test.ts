@@ -21,6 +21,7 @@ function fixture() {
       const q = { eq: (key: string, value: any) => { filters.push([key, value]); return q; } };
       const result: any = { withIndex: (_name: string, select: any) => { select(q); return result; },
         collect: async () => (tables[table] ?? []).filter(row => filters.every(([key, value]) => row[key] === value)),
+        take: async (count: number) => (await result.collect()).slice(0, count),
         first: async () => (await result.collect())[0] ?? null, unique: async () => (await result.collect())[0] ?? null };
       return result;
     },

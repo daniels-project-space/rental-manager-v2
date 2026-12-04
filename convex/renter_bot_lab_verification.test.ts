@@ -24,6 +24,7 @@ function fixture() {
           yield* rows;
         },
         collect: async () => (tables[table] ?? []).filter(row => filters.every(([key, value]) => row[key] === value)),
+        take: async (count: number) => (await result.collect()).slice(0, count),
         first: async () => (await result.collect())[0] ?? null, unique: async () => (await result.collect())[0] ?? null };
       return result;
     },
