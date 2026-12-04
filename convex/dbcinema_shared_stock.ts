@@ -185,6 +185,7 @@ export async function acquireStockClaim(ctx: MutationCtx, args: { requestId: str
   const previous = await findClaim(ctx, args.requestId);
   if (previous) {
     if (previous.operation === "acquirePaidBooking" && args.requestId === `booking_${previous.booking_id}` &&
+        (args.bookingId === undefined || args.bookingId === previous.booking_id) &&
         previous.fingerprint === fingerprint && previous.holds_stock && previous.status === "execution_started") {
       return { status: "confirmed" as const, result: result("execution_started", true, { requestId: args.requestId, fingerprint }) };
     }
