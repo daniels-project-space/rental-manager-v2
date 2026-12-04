@@ -358,3 +358,29 @@ http.route({path:"/dbcinema/stock-holds",method:"POST",handler:httpAction(async(
  try{return Response.json(await ctx.runMutation(internal.storefront_checkout_stock.receive,JSON.parse(raw)));}
  catch{return new Response("Invalid stock snapshot",{status:422});}
 })});
+
+http.route({path:"/dbcinema/shared-stock",method:"POST",handler:httpAction(async(ctx,request)=>{
+ const reply=(status:number,body:unknown)=>new Response(JSON.stringify(body),{status,headers:{"Content-Type":"application/json","Cache-Control":"no-store"}});
+ const secret=process.env.DBCINEMA_SHARED_STOCK_SECRET;
+ if(!secret||secret.length<32)return reply(503,{version:1,operation:"unknown",error:"service_not_configured"});
+ if(request.headers.get("x-shared-stock-token")!==secret)return reply(401,{version:1,operation:"unknown",error:"unauthorized"});
+ let input:any;
+ try{const raw=await request.text();if(new TextEncoder().encode(raw).length>16384)return reply(413,{version:1,operation:"unknown",error:"request_too_large"});input=JSON.parse(raw);}
+ catch{return reply(400,{version:1,operation:"unknown",error:"invalid_request"});}
+ const operations=["acquire","acquirePaidBooking","beginExecution","checkExecution","releasePrepared","releaseBooking"];
+ const operation=input?.operation;
+ if(!input||typeof input!=="object"||Array.isArray(input)||Object.keys(input).sort().join(",")!=="args,operation,version"||input.version!==1||typeof operation!=="string"||!operations.includes(operation)||!input.args||typeof input.args!=="object"||Array.isArray(input.args))
+  return reply(400,{version:1,operation:typeof operation==="string"&&operations.includes(operation)?operation:"unknown",error:"invalid_request"});
+ if(process.env.DBCINEMA_SHARED_STOCK_ENABLED!=="true"||process.env.SHARED_STOCK_AUTHORITY_EXPERIMENTAL!=="true")
+  return reply(503,{version:1,operation,error:"shared_stock_authority_not_ready"});
+ try{
+  const result:any=await ctx.runMutation((internal as any).dbcinema_shared_stock.dispatch,{request:{operation,args:input.args}});
+  if(result?.status==="capacity_conflict"&&["acquire","acquirePaidBooking","beginExecution","checkExecution"].includes(operation))return reply(409,{version:1,operation,error:"capacity_conflict"});
+  if(operation==="acquirePaidBooking"&&result?.status==="confirmed"&&result.result?.operation===operation&&result.result.bookingId===input.args.bookingId&&result.result.requestId===input.args.requestId&&typeof result.result.fingerprint==="string"&&typeof result.result.replayed==="boolean"&&typeof result.result.executionKey==="string"&&((result.result.outcome==="execution_started"&&result.result.holdsStock===true)||(result.result.outcome==="converted"&&result.result.holdsStock===false)))
+   return reply(200,{version:1,ok:true,...result.result});
+  if(operation==="releaseBooking"&&result?.status==="confirmed"&&result.result?.operation===operation&&result.result.bookingId===input.args.bookingId&&result.result.outcome==="released"&&Number.isSafeInteger(result.result.releasedClaims)&&result.result.releasedClaims>=0&&typeof result.result.idempotent==="boolean")
+   return reply(200,{version:1,ok:true,...result.result});
+  if(result?.status!=="confirmed")return reply(result?.status==="request_conflict"?409:result?.status==="invalid_request"?400:503,{version:1,operation,error:result?.status==="request_conflict"?"request_conflict":result?.status??"unknown"});
+  return reply(200,{version:1,operation,request:{source:"website",...input.args},result:result.result});
+ }catch{return reply(503,{version:1,operation,error:"unknown"});}
+})});
