@@ -66,7 +66,7 @@ function fixture() {
     return next;
   };
   const send = (request: any) => transact(() => handler(dispatch)(newContext(), { request }));
-  return { tables, db, ctx, scheduled, send, transact };
+  return { tables, db, ctx, scheduled, send, transact, newContext };
 }
 
 afterEach(() => vi.unstubAllEnvs());
@@ -123,6 +123,52 @@ describe("Manager shared stock claim authority", () => {
     expect(await f.send(release)).toMatchObject({ status: "confirmed", result: { releasedClaims: 1, idempotent: false } });
     expect(await f.send(release)).toMatchObject({ status: "confirmed", result: { releasedClaims: 1, idempotent: true } });
     expect(f.tables.dbcinema_shared_stock_claims[0]).toMatchObject({ status: "released", holds_stock: false, booking_id: bookingId });
+  });
+
+  it("persists route booking IDs and rejects a paid-booking replay bound to a different booking", async () => {
+    const f = fixture();
+    f.tables.items[0].qty = 2;
+    const route = http.lookup("/dbcinema/shared-stock", "POST")?.[0] as unknown as {
+      _handler: (
+        ctx: { runMutation: (reference: unknown, args: { request: { operation: string; args: Record<string, unknown> } }) => Promise<unknown> },
+        request: Request,
+      ) => Promise<Response>;
+    };
+    expect(route).toBeTruthy();
+    const secret = "synthetic-manager-secret-123456789012345";
+    vi.stubEnv("DBCINEMA_SHARED_STOCK_SECRET", secret);
+    vi.stubEnv("DBCINEMA_SHARED_STOCK_ENABLED", "true");
+    vi.stubEnv("SHARED_STOCK_AUTHORITY_EXPERIMENTAL", "true");
+    const runMutation = vi.fn(async (_reference: unknown, { request }: { request: { operation: string; args: Record<string, unknown> } }) =>
+      f.transact(() => handler(dispatch)(f.newContext(), { request })));
+    const post = (operation: string, args: Record<string, unknown>) => route._handler(
+      { runMutation },
+      new Request("https://manager.convex.site/dbcinema/shared-stock", {
+        method: "POST",
+        headers: { "x-shared-stock-token": secret, "content-type": "application/json" },
+        body: JSON.stringify({ version: 1, operation, args }),
+      }),
+    );
+
+    const ordinaryBookingId = "route-booking-123";
+    const ordinaryResponse = await post("acquire", { requestId: "route-acquire-123", bookingId: ordinaryBookingId, items: lines });
+    expect(ordinaryResponse.status).toBe(200);
+    expect(f.tables.dbcinema_shared_stock_claims[0]).toMatchObject({ request_id: "route-acquire-123", booking_id: ordinaryBookingId });
+
+    const paidBookingId = "paid-booking-456";
+    const paidArgs = {
+      requestId: `booking_${paidBookingId}`, bookingId: paidBookingId, bookingRevision: 7, verificationState: "pending",
+      paymentEvidence: { status: "succeeded", paymentIntentId: "pi_test_only", paidAt: start - 1000 }, items: lines,
+    };
+    expect(await f.send({ operation: "acquirePaidBooking", args: paidArgs })).toMatchObject({ status: "confirmed" });
+    expect(f.tables.dbcinema_shared_stock_claims[1]).toMatchObject({ booking_id: paidBookingId, operation: "acquirePaidBooking" });
+
+    const matchingReplay = await post("acquire", { requestId: paidArgs.requestId, bookingId: paidBookingId, items: lines });
+    expect(matchingReplay.status).toBe(200);
+    const mismatchedReplay = await post("acquire", { requestId: paidArgs.requestId, bookingId: "different-booking-789", items: lines });
+    expect(mismatchedReplay.status).toBe(409);
+    expect(await mismatchedReplay.json()).toMatchObject({ error: "request_conflict" });
+    expect(f.tables.dbcinema_shared_stock_claims[1]).toMatchObject({ booking_id: paidBookingId, operation: "acquirePaidBooking", status: "execution_started", holds_stock: true });
   });
 
   it("counts a paid claim once when its exact pending-verification reservation is mirrored", async () => {
