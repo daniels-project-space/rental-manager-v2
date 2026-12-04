@@ -244,13 +244,14 @@ type StockSources = { items:Doc<"items">[]; reservations:Doc<"reservations">[]; 
   productContextCache?: ProductContextCache;
   claims:Doc<"insurance_claims">[];blackouts:Doc<"owner_unavailability">[];vacations:Doc<"vacation_periods">[];
   checkoutHolds?:Doc<"storefront_checkout_stock">["rows"];reservationUnits?:Map<string,Map<string,number>>;
+  sharedStockClaims?:Doc<"dbcinema_shared_stock_claims">[];
   defaultAdapterIndex?:DefaultAdapterIndex;
   occupancyCache?:{signature?:unknown[];byItem:Map<string,Occupancy[]>} };
 export async function loadStockSources(ctx: QueryCtx, window?: StockDateWindow):Promise<StockSources> {
   const snapshot = await loadStockInputCache(ctx);
   const cachedWebsite = snapshot?.reservations.filter((row) => row.account_slug === "dbcinema_web" && row.status === "pending_review").sort((a, b) => a._creationTime - b._creationTime);
   const websiteHasTies = cachedWebsite?.some((row, i) => !Number.isFinite(row._creationTime) || i > 0 && row._creationTime === cachedWebsite[i - 1]._creationTime);
-  const [items, confirmed, ongoing, websitePending, index, overrides, claims, blackouts, vacations, checkoutStock] = await Promise.all([
+  const [items, confirmed, ongoing, websitePending, index, overrides, claims, blackouts, vacations, checkoutStock, sharedStockClaims] = await Promise.all([
     snapshot ? cloneCacheValue(snapshot.items) : ctx.db.query("items").collect(),
     loadReservationsForStockWindow(ctx, "confirmed", window),
     loadReservationsForStockWindow(ctx, "ongoing", window),
@@ -261,7 +262,9 @@ export async function loadStockSources(ctx: QueryCtx, window?: StockDateWindow):
     snapshot ? cloneCacheValue(snapshot.owner_unavailability) : ctx.db.query("owner_unavailability").collect(),
     snapshot ? cloneCacheValue(snapshot.vacation_periods) : ctx.db.query("vacation_periods").withIndex("by_active_start", (q) => q.eq("is_active", true)).collect(),
     ctx.db.query("storefront_checkout_stock").withIndex("by_key",q=>q.eq("key","website")).first(),
+    ctx.db.query("dbcinema_shared_stock_claims").withIndex("by_holds_stock",q=>q.eq("holds_stock",true)).take(2001),
   ]);
+  if(sharedStockClaims.length>2000)throw Error("Shared stock claim limit exceeded; authoritative inventory cannot be confirmed.");
   if(process.env.REQUIRE_WEBSITE_STOCK_HOLDS_SYNC==="true" && (!checkoutStock || Date.now()-checkoutStock.receivedAt>180000))throw Error("Website checkout stock snapshot needs refresh; availability cannot be confirmed.");
   const reservations=dedupByLogicalRental([...confirmed,...ongoing,...websitePending.filter(r=>r.order_step==="VERIFIED")].filter(r=>!r.is_obsolete&&!r.hygglo_order_id?.startsWith("__probe__")));
   const productContextCache: ProductContextCache=new Map();
@@ -272,7 +275,7 @@ export async function loadStockSources(ctx: QueryCtx, window?: StockDateWindow):
     reservationUnits.set(String(r._id),reservationItemUnits(r,productIndex,allocation,items,undefined,defaultAdapterIndex));
   const paidWebsite=new Set(reservations.filter(r=>r.account_slug==="dbcinema_web").map(r=>r.hygglo_order_id?.replace(/^dbcinema[_:-]/,"")));
   const checkoutHolds=(checkoutStock?.rows??[]).filter(h=>h.expiresAt>Date.now()&&!paidWebsite.has(h.bookingId));
-  return {checkoutHolds,items,reservations,productIndex,overrides:allocation,rawOverrides:overrides,productContextCache,claims,blackouts,vacations,reservationUnits,defaultAdapterIndex,occupancyCache:{byItem:new Map()}};
+  return {checkoutHolds,sharedStockClaims,items,reservations,productIndex,overrides:allocation,rawOverrides:overrides,productContextCache,claims,blackouts,vacations,reservationUnits,defaultAdapterIndex,occupancyCache:{byItem:new Map()}};
 }
 
 export function resolveStockItem(name: string, items: Doc<"items">[]) {
@@ -353,6 +356,27 @@ export function stockOccupancyForItem(sources: Awaited<ReturnType<typeof loadSto
     if(end<=start){start=start.slice(0,10)+"T00:00";end=shiftStockDate(end.slice(0,10),1)+"T00:00";}
     occupancy.push({start,end,startInstant:h.start,endInstant,qty:h.qty,order_id:"checkout:"+h.bookingId});
   }
+  for(const claim of sources.sharedStockClaims??[]) {
+    if(!claim.holds_stock||request.thread_id!==undefined&&(request.thread_id===claim.request_id||claim.booking_id!==undefined&&request.thread_id===claim.booking_id))continue;
+    const mirrored = claim.booking_id !== undefined && sources.reservations.some(reservation => {
+      if (reservation.account_slug !== "dbcinema_web" || reservation.hygglo_order_id !== claim.booking_id ||
+          reservation.is_obsolete || reservation.status === "cancelled" || reservation.status === "completed" ||
+          reservation.order_step === "REVIEWED" || !reservation.site_item_windows?.length) return false;
+      const windows = new Map<string, number>();
+      for (const window of reservation.site_item_windows) {
+        const key = JSON.stringify([String(window.item_id), window.start, window.end]);
+        windows.set(key, (windows.get(key) ?? 0) + window.qty);
+      }
+      return claim.items.every(held => (windows.get(JSON.stringify([String(held.item_id), held.start, held.end])) ?? 0) >= held.qty);
+    });
+    if (mirrored) continue;
+    for(const held of claim.items) {
+      if(held.item_id!==item._id)continue;
+      let start=londonStockLabel(held.start),end=londonStockLabel(held.end);
+      if(end<=start){start=start.slice(0,10)+"T00:00";end=shiftStockDate(end.slice(0,10),1)+"T00:00";}
+      occupancy.push({start,end,startInstant:held.start,endInstant:held.end,qty:held.qty,order_id:"shared_claim:"+claim.request_id});
+    }
+  }
   return occupancy;
 }
 
@@ -363,7 +387,7 @@ export function stockForItem(sources: Awaited<ReturnType<typeof loadStockSources
   const cache=sources.occupancyCache;
   let occupancy:Occupancy[];
   if(cache){
-    const signature=[sources.reservations,sources.items,sources.productIndex,sources.overrides,sources.reservationUnits,sources.checkoutHolds];
+    const signature=[sources.reservations,sources.items,sources.productIndex,sources.overrides,sources.reservationUnits,sources.checkoutHolds,sources.sharedStockClaims];
     if(!cache.signature||signature.some((value,index)=>value!==cache.signature![index])){cache.byItem.clear();cache.signature=signature;}
     const id=String(item._id);
     let all=cache.byItem.get(id);

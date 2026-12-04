@@ -3182,6 +3182,19 @@ export default defineSchema({
   reservation_read_gate: defineTable({key:v.literal("full:v1"),version:v.literal(1),enabled:v.boolean(),ready:v.boolean(),activity_enabled:v.optional(v.boolean())}).index("by_key",["key"]),
   reservation_read_progress: defineTable({key:v.literal("full:v1"),revision:v.number(),stage:v.union(v.literal("backfill"),v.literal("prune"),v.literal("prunePresence"),v.literal("audit"),v.literal("prepared")),cursor:v.union(v.string(),v.null()),audited_revision:v.optional(v.number()),audited_count:v.number(),audited_fallback_count:v.number(),copied_count:v.number(),pruned_count:v.number(),activity_stage:v.optional(v.union(v.literal("backfill"),v.literal("prune"),v.literal("prepared"))),activity_cursor:v.optional(v.union(v.string(),v.null()))}).index("by_key",["key"]),
   quick_reply_swaps: defineTable({thread_id:v.string(),request_id:v.string(),snapshot:v.string(),state:v.union(v.literal("running"),v.literal("applied"),v.literal("failed"),v.literal("attention")),at:v.number()}).index("by_thread",["thread_id"]).index("by_request",["request_id"]),
+  dbcinema_shared_stock_authority_state: defineTable({key:v.literal("shared-stock:v1"),revision:v.number()}).index("by_key",["key"]),
+  dbcinema_shared_stock_claims: defineTable({
+    request_id:v.string(), source:v.literal("website"), operation:v.union(v.literal("acquire"),v.literal("acquirePaidBooking")),
+    fingerprint:v.string(), canonical_request:v.string(), status:v.union(v.literal("prepared"),v.literal("execution_started"),v.literal("released"),v.literal("converted")),
+    holds_stock:v.boolean(), items:v.array(v.object({item_id:v.id("items"),start:v.number(),end:v.number(),qty:v.number()})),
+    booking_id:v.optional(v.string()), booking_revision:v.optional(v.number()), execution_key:v.optional(v.string()),
+    release_reason:v.optional(v.union(v.literal("withdrawn_before_execution"),v.literal("renter_declined_before_execution"),v.literal("abandoned_before_execution"),v.literal("booking_cancelled"),v.literal("booking_returned"))),
+    conversion_evidence:v.optional(v.string()), created_at:v.number(), updated_at:v.number(),
+  }).index("by_request_id",["request_id"]).index("by_holds_stock",["holds_stock"]).index("by_booking_id",["booking_id"]),
+  dbcinema_shared_stock_booking_releases: defineTable({
+    booking_id:v.string(), event_id:v.string(), booking_revision:v.number(), reason:v.union(v.literal("booking_cancelled"),v.literal("booking_returned")),
+    request_fingerprint:v.string(), released_claims:v.number(), created_at:v.number(),
+  }).index("by_event_id",["event_id"]).index("by_booking_id",["booking_id"]),
 
   ...operationalSchema.tables,
   renter_bot_lab_bookings: defineTable(operationalSchema.tables.reservations.validator)

@@ -416,6 +416,7 @@
       "convex/dashboard_invariants.ts",
       "convex/dbcinema_chat.ts",
       "convex/dbcinema_notifications.ts",
+      "convex/dbcinema_shared_stock.ts",
       "convex/demand.ts",
       "convex/demand_loss.ts",
       "convex/denial_canonicalizer_queries.ts",
