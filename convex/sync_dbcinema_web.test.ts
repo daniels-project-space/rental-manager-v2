@@ -60,6 +60,25 @@ describe('real website reservation sync handlers',()=>{
   await invoke(upsertSiteBookingsBatch,ctx,{bookings:[booking({revision:2,status:'cancelled'})],reconcile:false});
   expect([...rows.values()].find(r=>r.hygglo_order_id==='web-rental-1')).toMatchObject({status:'cancelled',is_obsolete:true,order_step:undefined});expect([...rows.values()].find(r=>r.hygglo_order_id==='other').status).toBe('confirmed');
  });
+ it('isolates a legacy verification row from valid siblings without changing its mirror', async () => {
+  const { ctx, rows } = database();
+  const itemId = await ctx.db.insert('items', { name_canonical: 'Sony FX3' });
+  const original = booking({ physicalReservations: [{ rmv2ItemId: itemId, qty: 1, start: Date.UTC(2035, 0, 1), end: Date.UTC(2035, 0, 2) }] });
+  await invoke(upsertSiteBookingsBatch, ctx, { bookings: [original] });
+  const saved = [...rows.values()].find(row => row.hygglo_order_id === original.id);
+  const unproven = { ...original, revision: 2, status: 'pending_verification', checkoutPaidAt: null, physicalReservations: [] };
+  const sibling = booking({ id: 'valid-sibling' });
+  const result = await invoke(upsertSiteBookingsBatch, ctx, {
+   bookings: [unproven, { ...unproven, id: 'no-prior-mirror' }, sibling],
+  });
+  expect(result).toMatchObject({ upserted: 1, skipped: 2, cancelled: 0, receipts: [
+   { bookingId: original.id, receivedRevision: 2, appliedRevision: null, outcome: 'ignored', reason: 'stock_reconciliation_needs_review' },
+   { bookingId: 'no-prior-mirror', receivedRevision: 2, appliedRevision: null, outcome: 'ignored', reason: 'stock_reconciliation_needs_review' },
+   { bookingId: sibling.id, outcome: 'applied' },
+  ] });
+  expect(rows.get(saved._id)).toEqual(saved);
+  expect([...rows.values()].filter(row => row.table === 'reservations').map(row => row.hygglo_order_id)).toEqual([original.id, sibling.id]);
+ });
  it('clears obsolete image hints instead of retaining unrelated equipment photos',async()=>{
   const {ctx,rows}=database();await invoke(upsertSiteBookingsBatch,ctx,{bookings:[booking()],reconcile:false});const row=[...rows.values()].find(r=>r.table==='reservations');await ctx.db.patch(row._id,{image_hints:[{url:'wrong'}],photos_urls:['wrong'],order_step:'DELIVERED'});
   await invoke(upsertSiteBookingsBatch,ctx,{bookings:[booking({revision:2})],reconcile:false});expect(rows.get(row._id)).toMatchObject({image_hints:[],photos_urls:[],order_step:'BOOKED_AFTER_VERIFIED'});
