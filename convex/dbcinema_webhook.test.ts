@@ -34,6 +34,16 @@ describe('actual booking-sync HTTP receipts',()=>{
   expect(await(await invoke(ctx,request(booking({status:'pending_payment'})))).json()).toEqual({ok:true,version:1,bookingId:'web-receipt',receivedRevision:4,appliedRevision:null,outcome:'ignored',reason:'unpaid'});
   expect([...rows.values()].some(r=>r.table==='reservations')).toBe(false);expect((await invoke(ctx,request(booking({status:'unknown'})))).status).toBe(422);
  });
+ it('returns an exact reconciliation receipt for legacy pending verification without payment proof', async () => {
+  vi.stubEnv('DBCINEMA_WEBHOOK_SECRET', 'receipt-fixture');
+  const { ctx, rows } = fixture();
+  const source = booking({ status: 'pending_verification', checkoutPaidAt: null });
+  const response = await invoke(ctx, request(source));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ ok: true, version: 1, bookingId: source.id, receivedRevision: 4, appliedRevision: null, outcome: 'ignored', reason: 'stock_reconciliation_needs_review' });
+  expect([...rows.values()].some(row => row.table === 'reservations')).toBe(false);
+  expect((await invoke(ctx, request({ ...source, paidPendingTimestampInvalid: true }))).status).toBe(500);
+ });
  it('rejects auth, config and malformed requests before mutation',async()=>{
   const{ctx}=fixture();vi.stubEnv('DBCINEMA_WEBHOOK_SECRET','receipt-fixture');expect((await invoke(ctx,request(booking(),'foreign'))).status).toBe(401);
   vi.stubEnv('DBCINEMA_WEBHOOK_SECRET','');expect((await invoke(ctx,request(booking()))).status).toBe(503);
@@ -63,7 +73,7 @@ describe('actual website producer -> authenticated receiver -> native stock inqu
   const itemId=await ctx.db.insert('items',{name_canonical:'Sony FX3',qty:1,status:'active',is_marketing_only:false});
   const lookup=async()=>stockForItem(await loadStockSources(ctx),rows.get(itemId),{item_name:'Sony FX3',start_date:'2035-01-01',end_date:'2035-01-01',pickup_time:'10:00',return_time:'11:00'} as any);
   const pending={...pipeline.paid,status:'pending_verification',checkoutPaidAt:1000,verification:{...pipeline.paid.verification,provider:'didit'}};
-  for(const bad of [{...pending,checkoutPaidAt:null},{...pending,physicalReservations:undefined},{...pending,physicalReservations:[]},{...pending,verification:{...pending.verification,provider:'stripe'}}]){
+  for(const bad of [{...pending,checkoutPaidAt:null,paymentEvidence:{status:'succeeded',paymentIntentId:'pi_fixture',paidAt:1000}},{...pending,physicalReservations:undefined},{...pending,physicalReservations:[]},{...pending,verification:{...pending.verification,provider:'stripe'}}]){
    expect((await invoke(ctx,request(bad))).status).toBe(500);expect((await lookup()).free_units).toBe(1);
   }
   expect(await(await invoke(ctx,request(pending))).json()).toMatchObject({outcome:'applied',appliedRevision:1});

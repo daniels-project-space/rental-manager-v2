@@ -61,6 +61,8 @@ type SiteBooking = {
   verification?: WebsiteVerification;
   status: string;
   checkoutPaidAt?: number | null;
+  paidPendingTimestampInvalid?: boolean;
+  paymentEvidence?: unknown;
   customerName: string | null;
   customerEmail: string | null;
   fulfilment: string;
@@ -229,6 +231,21 @@ export const upsertSiteBookingsBatch = internalMutation({
       if (!sourceStatus) {
         skipped++;
         if (b.status === "pending_payment") receipts.push({ bookingId: b.id, receivedRevision: b.revision ?? 0, appliedRevision: null, outcome: "ignored", reason: "unpaid" });
+        continue;
+      }
+      // Older pending rows can predate the authoritative checkout timestamp.
+      // Report only that booking for reconciliation and keep its existing stock
+      // and reservation intact, including when a full feed is reconciled.
+      if (b.status === "pending_verification" && b.checkoutPaidAt == null &&
+          b.paymentEvidence === undefined && b.paidPendingTimestampInvalid !== true) {
+        skipped++;
+        receipts.push({
+          bookingId: b.id,
+          receivedRevision: b.revision ?? 0,
+          appliedRevision: null,
+          outcome: "ignored",
+          reason: "stock_reconciliation_needs_review",
+        });
         continue;
       }
       const verification = parseWebsiteVerification(b.verification);

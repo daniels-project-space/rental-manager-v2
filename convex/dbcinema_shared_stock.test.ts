@@ -125,6 +125,42 @@ describe("Manager shared stock claim authority", () => {
     expect(f.tables.dbcinema_shared_stock_claims[0]).toMatchObject({ status: "released", holds_stock: false, booking_id: bookingId });
   });
 
+  it("advances the same paid stock hold without accepting a changed receipt, window or stale release", async () => {
+    const f = fixture();
+    const bookingId = "paid-booking-advance";
+    const args = { requestId: `booking_${bookingId}`, bookingId, bookingRevision: 7, verificationState: "pending", paymentEvidence: { status: "succeeded", paymentIntentId: "pi_test_only", paidAt: start - 1000 }, items: lines };
+    const paid = (changes: Partial<typeof args> = {}) => ({ operation: "acquirePaidBooking", args: { ...args, ...changes } });
+    const first = await f.send(paid());
+    const release = (revision: number) => ({ operation: "releaseBooking", args: { bookingId, bookingRevision: revision, eventId: `release-${revision}`, reason: "booking_returned" } });
+    const [advance, staleRelease] = await Promise.all([f.send(paid({ bookingRevision: 9 })), f.send(release(8))]);
+    expect(advance).toMatchObject({ status: "confirmed", result: { outcome: "execution_started", holdsStock: true, replayed: true, fingerprint: first.result.fingerprint } });
+    expect(staleRelease).toMatchObject({ status: "request_conflict" });
+    expect(f.tables.dbcinema_shared_stock_claims).toHaveLength(1);
+    expect(f.tables.dbcinema_shared_stock_claims[0]).toMatchObject({ booking_revision: 9, holds_stock: true });
+    expect(await f.send(paid({ bookingRevision: 9 }))).toEqual(advance);
+    expect(await f.send(paid())).toMatchObject({ status: "request_conflict" });
+    expect(await f.send(paid({ bookingRevision: 10, paymentEvidence: { ...args.paymentEvidence, paidAt: start - 2000 } }))).toMatchObject({ status: "request_conflict" });
+    expect(await f.send(paid({ bookingRevision: 10, paymentEvidence: { ...args.paymentEvidence, paymentIntentId: "pi_changed" } }))).toMatchObject({ status: "request_conflict" });
+    expect(await f.send(paid({ bookingRevision: 10, items: [{ ...lines[0], returnAt: returnAt + 3600000 }] }))).toMatchObject({ status: "request_conflict" });
+    expect(f.tables.dbcinema_shared_stock_claims[0]).toMatchObject({ booking_revision: 9, holds_stock: true });
+    expect(await f.send(release(10))).toMatchObject({ status: "confirmed", result: { releasedClaims: 1 } });
+    expect(await f.send(paid({ bookingRevision: 11 }))).toMatchObject({ status: "request_conflict" });
+    expect(f.tables.dbcinema_shared_stock_claims[0]).toMatchObject({ status: "released", holds_stock: false });
+  });
+
+  it("does not create a delayed paid stock claim after a terminal release found no existing claim", async () => {
+    const f = fixture();
+    const bookingId = "paid-after-terminal";
+    const [release, paid] = await Promise.all([
+      f.send({ operation: "releaseBooking", args: { bookingId, bookingRevision: 9, eventId: "terminal-release", reason: "booking_cancelled" } }),
+      f.send({ operation: "acquirePaidBooking", args: { requestId: `booking_${bookingId}`, bookingId, bookingRevision: 8, verificationState: "pending", paymentEvidence: { status: "succeeded", paymentIntentId: "pi_test_only", paidAt: start - 1000 }, items: lines } }),
+    ]);
+    expect(release).toMatchObject({ status: "confirmed", result: { releasedClaims: 0 } });
+    expect(paid).toMatchObject({ status: "request_conflict" });
+    expect(await f.send(acquire("linked-after-release", lines, bookingId))).toMatchObject({ status: "request_conflict" });
+    expect(f.tables.dbcinema_shared_stock_claims).toHaveLength(0);
+  });
+
   it("persists route booking IDs and rejects a paid-booking replay bound to a different booking", async () => {
     const f = fixture();
     f.tables.items[0].qty = 2;
@@ -162,6 +198,13 @@ describe("Manager shared stock claim authority", () => {
     };
     expect(await f.send({ operation: "acquirePaidBooking", args: paidArgs })).toMatchObject({ status: "confirmed" });
     expect(f.tables.dbcinema_shared_stock_claims[1]).toMatchObject({ booking_id: paidBookingId, operation: "acquirePaidBooking" });
+
+    const advancedPaidReplay = await post("acquirePaidBooking", { ...paidArgs, bookingRevision: 8 });
+    expect(advancedPaidReplay.status).toBe(200);
+    expect(await advancedPaidReplay.json()).toMatchObject({
+      version: 1, ok: true, operation: "acquirePaidBooking", bookingId: paidBookingId, requestId: paidArgs.requestId,
+      outcome: "execution_started", holdsStock: true, replayed: true, executionKey: `booking_execution_${paidBookingId}`,
+    });
 
     const matchingReplay = await post("acquire", { requestId: paidArgs.requestId, bookingId: paidBookingId, items: lines });
     expect(matchingReplay.status).toBe(200);

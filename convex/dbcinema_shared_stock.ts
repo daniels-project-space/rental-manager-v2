@@ -159,6 +159,13 @@ async function findClaim(ctx: MutationCtx, requestId: string): Promise<ClaimDoc 
   return await ctx.db.query("dbcinema_shared_stock_claims").withIndex("by_request_id", q => q.eq("request_id", requestId)).unique();
 }
 
+async function bookingWasReleased(ctx: MutationCtx, bookingId: string): Promise<boolean> {
+  const release = await ctx.db.query("dbcinema_shared_stock_booking_releases")
+    .withIndex("by_booking_id", q => q.eq("booking_id", bookingId))
+    .first();
+  return release !== null;
+}
+
 function sameRequest(claim: ClaimDoc, fingerprint: string, canonicalRequest: string): boolean {
   return claim.fingerprint === fingerprint && claim.canonical_request === canonicalRequest;
 }
@@ -182,6 +189,7 @@ export async function acquireStockClaim(ctx: MutationCtx, args: { requestId: str
   const canonicalRequest = canonicalJson(request);
   if (canonicalRequest.length > 16384) return { status: "invalid_request" as const };
   await serializeWriters(ctx);
+  if (args.bookingId && await bookingWasReleased(ctx, args.bookingId)) return { status: "request_conflict" as const };
   const previous = await findClaim(ctx, args.requestId);
   if (previous) {
     if (previous.operation === "acquirePaidBooking" && args.requestId === `booking_${previous.booking_id}` &&
@@ -220,11 +228,28 @@ async function acquirePaidBooking(ctx: MutationCtx, args: {
   const canonicalRequest = canonicalJson(request);
   if (canonicalRequest.length > 16384) return { status: "invalid_request" as const };
   await serializeWriters(ctx);
+  if (await bookingWasReleased(ctx, args.bookingId)) return { status: "request_conflict" as const };
   const previous = await findClaim(ctx, args.requestId);
   if (previous) {
-    if (previous.operation !== "acquirePaidBooking" || previous.booking_id !== args.bookingId || !sameRequest(previous, fingerprint, canonicalRequest)) return { status: "request_conflict" as const };
-    if (previous.status === "released" || !previous.holds_stock) return { status: "request_conflict" as const };
-    return { status: "confirmed" as const, result: paidBookingResult(args.bookingId, args.requestId, fingerprint, previous.status === "converted" ? "converted" : "execution_started", true) };
+    const previousRevision = previous.booking_revision;
+    if (previous.operation !== "acquirePaidBooking" || previous.booking_id !== args.bookingId ||
+        previous.status !== "execution_started" || !previous.holds_stock ||
+        previous.execution_key !== `booking_execution_${args.bookingId}` ||
+        previousRevision === undefined || !Number.isSafeInteger(previousRevision) ||
+        previousRevision < 1 || args.bookingRevision < previousRevision) return { status: "request_conflict" as const };
+
+    // The website mirror may advance while the same payment and allocation
+    // still back this claim. Retain the single hold and fence older releases.
+    const previousRequest = canonicalJson({ ...request, args: { ...args, bookingRevision: previousRevision } });
+    if (!sameRequest(previous, fingerprint, previousRequest)) return { status: "request_conflict" as const };
+    if (args.bookingRevision > previousRevision) {
+      await ctx.db.patch(previous._id, {
+        booking_revision: args.bookingRevision,
+        canonical_request: canonicalRequest,
+        updated_at: Date.now(),
+      });
+    }
+    return { status: "confirmed" as const, result: paidBookingResult(args.bookingId, args.requestId, fingerprint, "execution_started", true) };
   }
   let items: ClaimItem[];
   try { items = normalizeItems(ctx, args.items); } catch { return { status: "invalid_item" as const }; }
