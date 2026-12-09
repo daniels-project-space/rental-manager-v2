@@ -18,6 +18,7 @@ import { httpRouter } from "convex/server";
 import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { authComponent, createAuth } from "./auth";
+import { hmStockRead } from "./hm_stock_read";
 
 const http = httpRouter();
 authComponent.registerRoutes(http, createAuth);
@@ -159,6 +160,9 @@ export const storefrontRead = httpAction(async (ctx, request) => {
   } catch { return reply(503, { status: "error", error: "source_read_failed" }); }
 });
 http.route({ path: "/dbcinema/storefront-read", method: "POST", handler: storefrontRead });
+
+/** Hygglo Manager private read-only stock transport; see convex/hm_stock_read.ts. */
+http.route({ path: "/hygglo-manager/stock-read", method: "POST", handler: hmStockRead });
 
 export const storefrontMarketingWrite = httpAction(async (ctx, request) => {
   const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), {
