@@ -1,8 +1,15 @@
 import { action, internalQuery, requireOwner } from "./owner_functions";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
+import { websiteReturnClaimFields } from "./lib/website_return_claim_fields";
 
 const inspectionItem = v.object({key:v.string(),condition:v.union(v.literal("good"),v.literal("issue")),details:v.string(),openCase:v.boolean()});
+const returnDecisionArgs = {
+ reservationId:v.id("reservations"), actualReturnedAt:v.number(), damageKept:v.number(),
+ depositKept:v.optional(v.number()), damageNote:v.optional(v.string()), chargeLate:v.boolean(),
+ lateWaiverReason:v.optional(v.string()), inspection:v.optional(v.array(inspectionItem)),
+ ...websiteReturnClaimFields,
+};
 export const link = internalQuery({args:{reservationId:v.id("reservations")},handler:async(ctx,args)=>{
  const row=await ctx.db.get(args.reservationId);
  if(!row || row.account_slug!=="dbcinema_web" || !row.hygglo_order_id)throw Error("Select a DB Cinema website rental");
@@ -14,7 +21,11 @@ async function websiteCall(type:"query"|"action"|"mutation",path:string,args:Rec
  if(!url || !token)throw Error("The website return connection is not configured");
  const response=await fetch(`${url.replace(/\/$/,"")}/api/${type}`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({path,args:{...args,token},format:"json"}),signal:AbortSignal.timeout(type==="action"?90000:20000)});
  let body:any;try{body=await response.json()}catch{throw Error("The website returned an unreadable response. Reload the saved inspection before retrying.")}
- if(!response.ok || body.status!=="success")throw Error(typeof body.errorMessage==="string"?body.errorMessage.split(token).join("[redacted]").slice(0,500):"Website return request failed. Reload the saved inspection before retrying.");
+ if(!response.ok || body.status!=="success"){
+  const message=typeof body.errorMessage==="string"?body.errorMessage.split(token).join("[redacted]"):"Website return request failed. Reload the saved inspection before retrying.";
+  const secret=args.ownerClaimToken;
+  throw Error((typeof secret==="string"&&secret?message.split(secret).join("[redacted]"):message).slice(0,500));
+ }
  return body.value;
 }
 export const preview = action({args:{reservationId:v.id("reservations"),actualReturnedAt:v.optional(v.number())},handler:async(ctx,args):Promise<any>=>{
@@ -23,22 +34,34 @@ export const preview = action({args:{reservationId:v.id("reservations"),actualRe
  const data=await websiteCall("query","returnInspections:context",{bookingId,...(args.actualReturnedAt!==undefined?{actualReturnedAt:args.actualReturnedAt}:{})});
  return {...data,executionEnabled:process.env.ALLOW_WEBSITE_RETURN_WRITES==="true"};
 } });
+export const claimEvidence = action({args:{reservationId:v.id("reservations")},handler:async(ctx,{reservationId}):Promise<any>=>{
+ await requireOwner(ctx,true);
+ const {bookingId}=await ctx.runQuery(internal.websiteReturns.link,{reservationId});
+ return websiteCall("query","securityChargeState:evidenceOptions",{bookingId});
+}});
 /** Read current provider balances and render a draft statement; no settlement writes. */
-export const review = action({args:{reservationId:v.id("reservations"),actualReturnedAt:v.number(),damageKept:v.number(),damageNote:v.optional(v.string()),chargeLate:v.boolean(),lateWaiverReason:v.optional(v.string()),inspection:v.optional(v.array(inspectionItem))},handler:async(ctx,args):Promise<any>=>{
+export const review = action({args:returnDecisionArgs,handler:async(ctx,args):Promise<any>=>{
  await requireOwner(ctx,true);
  const {reservationId,...decision}=args;
  const {bookingId}=await ctx.runQuery(internal.websiteReturns.link,{reservationId});
- return websiteCall("action","checkout:previewReturned",{bookingId,...decision});
+ // Deliberately bind the preview to the reviewed fields and exclude credentials.
+ const {actualReturnedAt,damageKept,depositKept,damageNote,chargeLate,lateWaiverReason,inspection,claimBasis,claimItemKey,claimEvidenceIds,lateClaimReason,sendReviewRequest}=decision;
+ return websiteCall("action","checkout:previewReturned",{bookingId,actualReturnedAt,damageKept,depositKept,damageNote,chargeLate,lateWaiverReason,inspection,claimBasis,claimItemKey,claimEvidenceIds,lateClaimReason,sendReviewRequest});
 } });
-export const settle = action({args:{reservationId:v.id("reservations"),actualReturnedAt:v.number(),damageKept:v.number(),damageNote:v.optional(v.string()),chargeLate:v.boolean(),lateWaiverReason:v.optional(v.string()),inspection:v.optional(v.array(inspectionItem))},handler:async(ctx,args):Promise<any>=>{
+export const settle = action({args:{...returnDecisionArgs,expectedSnapshot:v.optional(v.string()),ownerClaimToken:v.optional(v.string())},handler:async(ctx,args):Promise<any>=>{
  await requireOwner(ctx,true);
  if(process.env.ALLOW_WEBSITE_RETURN_WRITES!=="true")throw Error("Website return settlement is not enabled yet");
- const {reservationId,...decision}=args;
+ const {reservationId,ownerClaimToken,...decision}=args;
  const {bookingId}=await ctx.runQuery(internal.websiteReturns.link,{reservationId});
- const context=await websiteCall("query","returnInspections:context",{bookingId});
+ const context=await websiteCall("query","returnInspections:context",{bookingId,actualReturnedAt:decision.actualReturnedAt});
  if(!["confirmed","active","returned"].includes(context.status))throw Error("The website rental is not available for return");
  if(!args.inspection && !context.returnDecision)throw Error("Inspect every item before settlement");
- const result=await websiteCall("action","checkout:markReturned",{bookingId,...decision});
+ const hasClaim=decision.damageKept>0||(decision.depositKept??0)>0||decision.chargeLate&&(context.lateQuote?.amount??0)>0;
+ const savedAuthorization=Number.isSafeInteger(context.returnDecision?.ownerClaimAuthorizedAt)&&context.returnDecision.ownerClaimAuthorizedAt>0;
+ const code=ownerClaimToken?.trim();
+ if(hasClaim&&!decision.expectedSnapshot)throw Error("Review the claim before confirming this return.");
+ if(hasClaim&&!savedAuthorization&&!code)throw Error("Enter the Website owner claim code to confirm this claim.");
+ const result=await websiteCall("action","checkout:markReturned",{bookingId,...decision,...(hasClaim&&!savedAuthorization?{ownerClaimToken:code}:{})});
  if(result?.ok!==true)throw Error("The website has not confirmed settlement; the rental remains open");
  let syncPending=false;
  try {

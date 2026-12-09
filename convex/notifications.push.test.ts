@@ -140,6 +140,35 @@ describe("real timing event queue, bell and delivery claims",()=>{
    expect(f.writes).toEqual([]); // No reservation writes, nor any real transport.
   }finally{vi.restoreAllMocks()}
  });
+ it("claims the Website final equipment reminder once and retires it if its signed return changes", async () => {
+  const finalDue = Date.parse("2035-07-01T19:45Z");
+  vi.spyOn(Date, "now").mockReturnValue(finalDue);
+  try {
+    const websiteRental = {
+      ...rental, account_slug: "dbcinema_web", booking_status: "active", return_time: "12:00",
+      site_item_windows: ["12:00", "21:00"].map((returnTime, index) => ({
+        item_id: String(index), qty: 1, start: Date.parse("2035-07-01"), end: Date.parse("2035-07-01"), pickupTime: "09:00", returnTime,
+      })),
+    };
+    const f = fixture();
+    Object.assign(f.rows[0], websiteRental);
+    const event = rentalReminderEvent(websiteRental, finalDue, "return")!;
+    expect(await queueNotificationEvents(f.ctx as any, [event])).toBe(1);
+    expect(await queueNotificationEvents(f.ctx as any, [event])).toBe(0);
+    expect((await invoke(listRecent, f.ctx, { mode: "all" })).events).toEqual([
+      expect.objectContaining({ type: "return_reminder", thread_id: "dbcinema:fixture", body: expect.stringContaining("2035-07-01 · 21:00") }),
+    ]);
+    vi.mocked(Date.now).mockReturnValue(finalDue + 120_000);
+    expect(await invoke(claimPending, f.ctx, {})).toEqual([
+      expect.objectContaining({ event_key: "return15:dbcinema_web:fixture:2035-07-01T21:00", title: "You have a return in 13 minutes" }),
+    ]);
+    const g = fixture();
+    Object.assign(g.rows[0], websiteRental, { site_item_windows: [websiteRental.site_item_windows[0], { ...websiteRental.site_item_windows[1], returnTime: "22:00" }] });
+    await queueNotificationEvents(g.ctx as any, [event]);
+    expect(await invoke(claimPending, g.ctx, {})).toEqual([]);
+    expect(g.writes.every(write => write.id !== "rental")).toBe(true);
+  } finally { vi.restoreAllMocks(); }
+ });
  it("refreshes both reminder countdowns on a delayed claim and drops cancelled, rescheduled and expired claims",async()=>{
   vi.spyOn(Date,"now").mockReturnValue(now);
   try{

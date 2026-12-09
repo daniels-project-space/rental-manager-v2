@@ -20,6 +20,33 @@ function row(status: string, fields: Record<string, unknown> = {}) {
 }
 
 describe("incremental earnings buckets", () => {
+  it("uses recorded Website payment dates and includes only verified cash across a cancellation", () => {
+    const paid = row("pending_review", {
+      account_slug: "dbcinema_web", booking_status: "pending_verification",
+      start_date: "2026-11-10", end_date: "2026-11-13", pickup_date: "2026-11-10",
+      revenue_date: "2026-10-12", net_to_owner_gbp: 100,
+      site_rental_revenue: { complete: true, cashPence: 10000, creditPence: 5000 },
+    });
+    const retained = { ...paid, status: "cancelled", is_obsolete: true, booking_status: "cancelled", net_to_owner_gbp: 10,
+      site_rental_revenue: { complete: true, cashPence: 1000, creditPence: 5000 } };
+    const review = { ...paid, revenue_date: "2026-10-13", net_to_owner_gbp: 700,
+      site_rental_revenue: { complete: false } };
+    const undated = { ...paid, revenue_date: undefined };
+    expect(getEarningsContribution(paid)).toMatchObject({ date: "2026-10-12", revenue: 100 });
+    expect(getEarningsContribution(review)).toBeNull();
+    expect(getEarningsContribution(undated)).toBeNull();
+    const scope = (periods: ReturnType<typeof computeEarningsByPeriod> | null) =>
+      periods?.find(entry => entry.account === "dbcinema_web" && entry.granularity === "monthly")?.buckets;
+    const initial = computeEarningsByPeriod({ reservations: [paid, review, undated], generatedAt: GENERATED_AT });
+    expect(scope(initial)).toEqual([{ period: "2026-10", revenue: 100, bookings: 1 }]);
+    const refreshed = computeEarningsByPeriod({ reservations: [retained, review, undated], generatedAt: GENERATED_AT + 1 });
+    const updated = applyEarningsContributionChanges(initial, [{
+      before: getEarningsContribution(paid), after: getEarningsContribution(retained),
+    }], GENERATED_AT + 1);
+    expect(scope(updated)).toEqual([{ period: "2026-10", revenue: 10, bookings: 1 }]);
+    expect(scope(updated)).toEqual(scope(refreshed));
+  });
+
   it("matches a full rebuild after inserts, booking edits, account moves and cancellation", () => {
     const before = [
       row("confirmed", { net_to_owner_gbp: 64 }),

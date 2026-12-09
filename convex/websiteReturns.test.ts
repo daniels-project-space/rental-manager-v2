@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("./auth",()=>({authComponent:{safeGetAuthUser:vi.fn(async()=>({_id:'owner'}))}}));
 import { getFunctionName } from "convex/server";
-import { preview,review,settle,link,caseLink,closeDamageCase } from "./websiteReturns";
+import { preview,review,settle,claimEvidence,link,caseLink,closeDamageCase } from "./websiteReturns";
 import { markReturned } from "./reservations";
 const invoke=(f:any,ctx:any,args:any)=>f._handler(ctx,args);
 const args={reservationId:'reservation-1',actualReturnedAt:Date.now(),damageKept:0,chargeLate:true,inspection:[{key:'camera:1',condition:'good',details:'',openCase:false}]};
@@ -47,6 +47,54 @@ describe('real website return bridge actions',()=>{
  it('settles the linked website booking then reconciles its actual returned revision',async()=>{
   const {ctx}=context();vi.stubGlobal('fetch',transport());expect(await invoke(settle,ctx,args)).toMatchObject({ok:true,released:40,syncPending:false});
   expect(ctx.runMutation).toHaveBeenCalledWith(expect.anything(),{bookings:[{id:'website-booking',status:'returned',revision:2}],reconcile:false});
+ });
+ it('loads published claim evidence only for the owner and linked rental',async()=>{
+  const {ctx}=context();
+  const fetch=vi.fn(async()=>({ok:true,json:async()=>({status:"success",value:[{id:"file-1",name:"Inspection.jpg",size:420}]})}));
+  vi.stubGlobal("fetch",fetch);
+  expect(await invoke(claimEvidence,ctx,{reservationId:args.reservationId})).toHaveLength(1);
+  expect(JSON.parse((fetch.mock.calls as any)[0][1].body)).toMatchObject({path:"securityChargeState:evidenceOptions",args:{bookingId:"website-booking"}});
+  ctx.auth.getUserIdentity.mockResolvedValue(null);
+  await expect(invoke(claimEvidence,ctx,{reservationId:args.reservationId})).rejects.toThrow("OWNER_AUTH_REQUIRED");
+  expect(fetch).toHaveBeenCalledTimes(1);
+ });
+ it('sends evidence and claim basis for review but only sends the code with the reviewed confirmation',async()=>{
+  const {ctx}=context();
+  const fetch=transport();
+  vi.stubGlobal('fetch',fetch);
+  const selection={...args,damageKept:40,claimBasis:"loss",claimItemKey:"camera:1",claimEvidenceIds:["file-1"],lateClaimReason:"Owner reviewed the late claim.",sendReviewRequest:false};
+  await invoke(review,ctx,{...selection,ownerClaimToken:"secret-owner-fixture"});
+  const draft=JSON.parse(fetch.mock.calls[0][1].body);
+  expect(draft.args).toMatchObject({damageKept:40,claimBasis:"loss",claimItemKey:"camera:1",claimEvidenceIds:["file-1"],sendReviewRequest:false});
+  expect(draft.args).not.toHaveProperty("ownerClaimToken");
+  await expect(invoke(settle,ctx,selection)).rejects.toThrow("Review the claim");
+  await expect(invoke(settle,ctx,{...selection,expectedSnapshot:"reviewed"})).rejects.toThrow("owner claim code");
+  expect(fetch.mock.calls.map(row=>JSON.parse(row[1].body).path)).not.toContain("checkout:markReturned");
+  await invoke(settle,ctx,{...selection,expectedSnapshot:"reviewed",ownerClaimToken:"secret-owner-fixture"});
+  const final=fetch.mock.calls.map(row=>JSON.parse(row[1].body)).find(request=>request.path==="checkout:markReturned");
+  expect(final.args).toMatchObject({expectedSnapshot:"reviewed",ownerClaimToken:"secret-owner-fixture",claimEvidenceIds:["file-1"],claimBasis:"loss",sendReviewRequest:false});
+ });
+ it('resumes a Website-authorized decision without requesting or sending a second code',async()=>{
+  const {ctx}=context();
+  const downstream=transport();
+  const fetch=vi.fn(async(url:any,options:any)=>JSON.parse(options.body).path==="returnInspections:context"
+   ? {ok:true,json:async()=>({status:"success",value:{status:"returned",returnDecision:{ownerClaimAuthorizedAt:1},lateQuote:{amount:45}}})}
+   : downstream(url,options));
+  vi.stubGlobal("fetch",fetch);
+  await invoke(settle,ctx,{...args,damageKept:45,expectedSnapshot:"saved-review",ownerClaimToken:"unused"});
+  const final=JSON.parse(downstream.mock.calls[0][1].body);
+  expect(final.path).toBe("checkout:markReturned");
+  expect(final.args).not.toHaveProperty("ownerClaimToken");
+ });
+ it('redacts a rejected owner code and leaves the Manager booking open',async()=>{
+  const {ctx}=context();
+  const downstream=transport();
+  vi.stubGlobal("fetch",vi.fn(async(url:any,options:any)=>JSON.parse(options.body).path==="checkout:markReturned"
+   ? {ok:false,json:async()=>({status:"error",errorMessage:"Rejected private-server-token and ephemeral-test-code"})}
+   : downstream(url,options)));
+  await expect(invoke(settle,ctx,{...args,damageKept:45,expectedSnapshot:"reviewed",ownerClaimToken:"ephemeral-test-code"}))
+   .rejects.toThrow("Rejected [redacted] and [redacted]");
+  expect(ctx.runMutation).not.toHaveBeenCalled();
  });
  it('leaves Rental Manager open after a rejected settlement',async()=>{
   const {ctx}=context();vi.stubGlobal('fetch',transport('settlement'));await expect(invoke(settle,ctx,args)).rejects.toThrow('Saved decision conflicts');expect(ctx.runMutation).not.toHaveBeenCalled();

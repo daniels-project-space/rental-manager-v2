@@ -1,5 +1,25 @@
 import { expect, it } from "vitest";
-import { groupByReservation } from "./CalendarGantt";
+import { groupByReservation, websiteCalendarTiming } from "./CalendarGantt";
+
+it("tracks the actual London handover window during British Summer Time", () => {
+  const day = "2026-10-05";
+  const block = { start_date: day, end_date: day, return_date: day, pickup_time: "09:00", return_time: "12:00" };
+  const before = Date.parse(`${day}T07:59:00Z`);
+  const after = Date.parse(`${day}T11:00:00Z`);
+  expect(websiteCalendarTiming(block, Date.parse(`${day}T08:30:00Z`))).toEqual({
+    pickupMs: Date.parse(`${day}T08:00:00Z`), returnMs: after, progress: 17,
+  });
+  expect(websiteCalendarTiming(block, before).progress).toBeNull();
+  expect(websiteCalendarTiming(block, after).progress).toBeNull();
+});
+
+it("does not invent a Website handover instant for an absent or ambiguous clock", () => {
+  const day = "2026-10-25";
+  const block = { start_date: day, end_date: day, return_date: day, pickup_time: "01:30", return_time: null };
+  expect(websiteCalendarTiming(block, Date.parse(`${day}T01:45:00Z`))).toEqual({
+    pickupMs: null, returnMs: null, progress: null,
+  });
+});
 
 it("keeps exact equipment quantities and source IDs for disjoint website periods", () => {
   const reservationId = "reservation-1";

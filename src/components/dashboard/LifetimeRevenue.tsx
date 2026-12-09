@@ -8,7 +8,7 @@ import {
   calculateLeoTakeoverPerformance,
   LEO_TAKEOVER_MONTH,
 } from "@/lib/revenue/leo-takeover";
-import { applyCurrentAccountRevenue } from "@/lib/revenue/account-breakdown";
+import { applyCurrentAccountRevenue, reportForMonth } from "@/lib/revenue/account-breakdown";
 import { accountAccent, accountLabel } from "@/lib/account-theme";
 import { useMemo, useState } from "react";
 import {
@@ -131,14 +131,11 @@ export function LifetimeRevenue() {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   type RawRow = Record<string, any>;
   const raw = useStableQuery(api.revenue.getLifetimeByMonth, { accountSlug: activeAccountSlug }) as
-    | { months: RawRow[]; forecast: RawRow[]; currentMonth?: string; websiteCash?: WebsiteCashBreakdown | null; [k: string]: unknown }
+    | { months: RawRow[]; forecast: RawRow[]; currentMonth?: string; currentMonthTarget?: number; websiteCash?: WebsiteCashBreakdown | null; [k: string]: unknown }
     | undefined;
-  // Single source of truth for the current-month target: the Expected Monthly
-  // stat card (data.monthly.target_gbp). The lifetime chart mirrors that value
-  // so the two widgets cannot disagree.
+  // The hourly stats and daily chart can be refreshed on different sides of
+  // midnight. Only overlay figures for the chart's own reporting month.
   const stats = useStableQuery(api.dashboard.getStatsDrawerData, { accountSlug: activeAccountSlug });
-  const expectedMonthlyTarget = (stats as { monthly?: { target_gbp?: number } } | undefined)
-    ?.monthly?.target_gbp ?? 0;
   // ai_active_from: months earlier than this are PRE-AI; defensively zero out
   // their aiBoost contribution client-side regardless of what backend returns.
   const settingsQ = useStableQuery(api.settings.get);
@@ -147,11 +144,12 @@ export function LifetimeRevenue() {
 
   const toggle = (key: string) => setHidden((h) => ({ ...h, [key]: !h[key] }));
 
-  const monthlyStats = (stats as { monthly?: {
-    projected?: number; confirmed_revenue?: number; booked_by_account?: Record<string, number>;
-    baseline_gbp?: number;
-  } } | undefined)?.monthly;
   const rawCurrentMonth = raw?.currentMonth;
+  const monthlyStats = reportForMonth(rawCurrentMonth, (stats as { monthly?: {
+    month?: string; projected?: number; confirmed_revenue?: number; booked_by_account?: Record<string, number>;
+    target_gbp?: number;
+  } } | undefined)?.monthly);
+  const expectedMonthlyTarget = monthlyStats?.target_gbp ?? raw?.currentMonthTarget ?? 0;
   const forecast = raw?.forecast.map((entry: RawRow) => entry.month === rawCurrentMonth && monthlyStats?.projected !== undefined
     ? { ...entry, value: monthlyStats.projected, committed: monthlyStats.confirmed_revenue,
         low: Math.min(entry.low ?? entry.value, monthlyStats.projected),

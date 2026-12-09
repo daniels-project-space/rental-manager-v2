@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 vi.mock("./auth",()=>({authComponent:{safeGetAuthUser:vi.fn(async()=>({_id:'owner'}))}}));
 import { getFunctionName } from "convex/server";
-import { binding, context, refresh } from "./websiteVerification";
+import { binding, context, deliveryDetails, refresh } from "./websiteVerification";
 import { adminPatchRichFieldsByHyggloId, adminSetStatus, adminMarkUnreturned, getByHygglo, listPendingWithoutDecision } from "./reservations";
 const invoke=(f:any,ctx:any,args:any)=>f._handler(ctx,args);
 const args={reservationId:'reservation-1'};
@@ -60,4 +60,46 @@ it('legacy raw getters retain rental data but omit private verification and cred
  const rental=await invoke(getByHygglo,ctx,{hygglo_order_id:row.hygglo_order_id});expect(rental).toMatchObject({_id:row._id,items:row.items,net_to_owner_gbp:30});expect(rental).not.toHaveProperty('site_verification');expect(rental).not.toHaveProperty('site_rental_revenue');
  const pending=await invoke(listPendingWithoutDecision,ctx,{});expect(pending).toHaveLength(1);expect(pending[0]).not.toHaveProperty('site_verification');expect(pending[0]).not.toHaveProperty('site_rental_revenue');expect(row.site_verification.sessionId).toBe('private-provider-session');
  expect((await invoke(context,ctx,args)).verification).toEqual(row.site_verification);
+});
+
+function sourceBooking(value: Record<string, unknown>, ok = true) {
+  const fetcher = vi.fn(async (_url: string, options: { body: string }) => {
+    expect(JSON.parse(options.body)).toEqual({ path: "rmv2_sync:forRmv2SyncBooking", args: { token: "private-server-token", bookingId: "website-booking" }, format: "json" });
+    return { ok, json: async () => ({ status: ok ? "success" : "error", value }) };
+  });
+  vi.stubGlobal("fetch", fetcher);
+  return fetcher;
+}
+
+it("reads private delivery details for the exact linked Website booking without persisting or exposing other source data", async () => {
+  const { ctx } = fixture();
+  const fetcher = sourceBooking({ id: "website-booking", status: "active", fulfilment: "delivery", deliveryLegs: "round_trip",
+    deliveryAddress: " 21 Test Street, London, SW1A 1AA ", deliveryPostcode: "SW1A 1AA", customerEmail: "private@example.invalid", verification: { sessionId: "private-session" } });
+  await expect(invoke(deliveryDetails, ctx, args)).resolves.toEqual({ kind: "delivery", legs: "round_trip", address: "21 Test Street, London, SW1A 1AA", postcode: "SW1A 1AA" });
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(ctx.runMutation).not.toHaveBeenCalled();
+  expect(ctx.db.patch).not.toHaveBeenCalled();
+});
+
+it("requires the real owner and a Website reservation before reading delivery details", async () => {
+  const { ctx, row } = fixture();
+  vi.stubEnv("RENTAL_MANAGER_ACCESS", "open");
+  const fetcher = sourceBooking({});
+  ctx.auth.getUserIdentity.mockResolvedValueOnce(null);
+  await expect(invoke(deliveryDetails, ctx, args)).rejects.toThrow("OWNER_AUTH_REQUIRED");
+  row.account_slug = "dbcinema";
+  await expect(invoke(deliveryDetails, ctx, args)).rejects.toThrow("Select a DB Cinema");
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it("does not reveal a different or cancelled rental, or guess legacy courier legs", async () => {
+  const { ctx } = fixture();
+  sourceBooking({ id: "not-the-booking", status: "active", fulfilment: "delivery", deliveryAddress: "private" });
+  await expect(invoke(deliveryDetails, ctx, args)).rejects.toThrow("Could not load website delivery details");
+  sourceBooking({ id: "website-booking", status: "cancelled", fulfilment: "delivery", deliveryAddress: "private" });
+  await expect(invoke(deliveryDetails, ctx, args)).resolves.toEqual({ kind: "unavailable" });
+  sourceBooking({ id: "website-booking", status: "confirmed", fulfilment: "pickup", deliveryAddress: "private" });
+  await expect(invoke(deliveryDetails, ctx, args)).resolves.toEqual({ kind: "pickup" });
+  sourceBooking({ id: "website-booking", status: "pending_verification", fulfilment: "delivery", deliveryAddress: "Test Place" });
+  await expect(invoke(deliveryDetails, ctx, args)).resolves.toEqual({ kind: "delivery", legs: null, address: "Test Place", postcode: null });
 });

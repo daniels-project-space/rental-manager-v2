@@ -31,7 +31,7 @@ import { internal } from "../_generated/api";
 import { anyApi } from "convex/server";
 import { ACCOUNTS, ACCOUNT_ALL } from "./constants";
 import { infoPoolEnabledAccounts } from "../lib/feature_flags_helper";
-import { nearbyCalendarDates, type ImminentHandoffCandidate } from "../lib/imminent_handoffs";
+import { HANDOFF_SCHEDULE_VERSION, loadImminentHandoffCandidates, nearbyCalendarDates } from "../lib/imminent_handoffs";
 import {
   OOS_CANONICAL_LOOKAHEAD_DAYS,
   type OosPanelRow,
@@ -249,8 +249,6 @@ export const get = internalQuery({
 const HANDOFFS_KEY = "handoffs";
 const HANDOFFS_BACKSTOP_MS = 30 * 60 * 1000;
 
-export type HandoffCandidate = ImminentHandoffCandidate;
-
 /**
  * Dirty probe for the handoffs row: any reservation genuinely changed
  * (last_polled_at only advances on real change post-47205b6), any booking
@@ -286,38 +284,10 @@ export const handoffsDirtySince = internalQuery({
  */
 export const computeHandoffCandidates = internalQuery({
   args: {},
-  handler: async (
-    ctx,
-  ): Promise<{ date: string; candidates: HandoffCandidate[] }> => {
-    const nowDate = new Date().toLocaleDateString("en-CA", { timeZone: "Europe/London" });
-    const relevantDates = nearbyCalendarDates(nowDate);
-    const candidates: HandoffCandidate[] = [];
-    for (const st of ["confirmed", "ongoing"]) {
-      const rows = await ctx.db
-        .query("reservations")
-        .withIndex("by_status", (qq) => qq.eq("status", st))
-        .collect();
-      for (const r of rows) {
-        const a = r as Record<string, unknown>;
-        if (a.is_obsolete) continue;
-        const items = ((a.hygglo_items as Array<{ name: string }> | undefined) ?? [])
-          .map((h) => h.name)
-          .slice(0, 2);
-        const base = {
-          thread_id: (a.hygglo_order_id as string) ?? null,
-          account_slug: (a.account_slug as string) ?? null,
-          renter_name: (a.renter_name as string) ?? "renter",
-          items,
-        };
-        const pd = (a.pickup_date as string) ?? (a.start_date as string);
-        const pt = a.pickup_time as string | undefined;
-        if (pd && relevantDates.has(pd) && pt) candidates.push({ ...base, kind: "pickup", date: pd, time: pt });
-        const rd = (a.return_date as string) ?? (a.end_date as string);
-        const rt = a.return_time as string | undefined;
-        if (rd && relevantDates.has(rd) && rt) candidates.push({ ...base, kind: "return", date: rd, time: rt });
-      }
-    }
-    return { date: nowDate, candidates };
+  handler: async (ctx) => {
+    const date = new Date().toLocaleDateString("en-CA", { timeZone: "Europe/London" });
+    const candidates = await loadImminentHandoffCandidates(ctx, nearbyCalendarDates(date));
+    return { version: HANDOFF_SCHEDULE_VERSION, date, candidates };
   },
 });
 
@@ -341,8 +311,8 @@ export async function refreshHandoffsWidget(
   const nowDate = new Date().toLocaleDateString("en-CA", { timeZone: "Europe/London" });
   if (row) {
     const age = now - (row.generatedAt ?? 0);
-    const sameDay = (row.payload as { date?: string } | null)?.date === nowDate;
-    if (sameDay && age < HANDOFFS_BACKSTOP_MS) {
+    const payload = row.payload as { version?: number; date?: string } | null;
+    if (payload?.version === HANDOFF_SCHEDULE_VERSION && payload.date === nowDate && age < HANDOFFS_BACKSTOP_MS) {
       const dirty: boolean = await ctx.runQuery(anyApi.mv.widgets.handoffsDirtySince, {
         sinceMs: row.generatedAt ?? 0,
       });

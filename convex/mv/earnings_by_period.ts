@@ -12,11 +12,12 @@
  */
 import { v } from "convex/values";
 import { query, internalMutation } from "../owner_functions";
-import type { MutationCtx } from "../_generated/server";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
 import { internal } from "../_generated/api";
 import { ACCOUNTS, ACCOUNT_ALL } from "./constants";
-import { effectiveDate, isLive } from "../lib/reservations/predicates";
+import { effectiveDate, isLive, netOf, revenueDate, type ReservationRow } from "../lib/reservations/predicates";
+import { isRealisedMonthRow } from "../lib/reservations/monthRevenue";
 import { OWNER_SHARE } from "../lib/missed_revenue";
 
 export const GRANULARITIES = ["monthly", "weekly"] as const;
@@ -24,15 +25,13 @@ export type Granularity = (typeof GRANULARITIES)[number];
 
 /** Months of history to keep in the MV. Caller slices the tail. */
 export const RETENTION_MONTHS = 24;
+export const EARNINGS_BASIS_VERSION = 2;
 
-type ReservationLike = {
-  status?: string;
-  is_obsolete?: boolean;
-  account_slug?: string;
-  start_date?: string;
-  pickup_date?: string;
+type ReservationLike = Partial<Pick<ReservationRow,
+  "status" | "is_obsolete" | "account_slug" | "start_date" | "end_date" |
+  "pickup_date" | "revenue_date" | "booking_status" | "site_rental_revenue" | "net_to_owner_gbp"
+>> & {
   gross_paid_gbp?: number;
-  net_to_owner_gbp?: number;
 };
 
 export type EarningsContribution = {
@@ -52,6 +51,7 @@ export type EarningsRow = {
   account: string;
   granularity: Granularity;
   generatedAt: number;
+  basisVersion?: number;
   buckets: Bucket[];
 };
 
@@ -72,10 +72,57 @@ function isoWeeklyKey(dateStr: string): string {
   return thursday.getFullYear() + "-W" + String(weekNum).padStart(2, "0");
 }
 
+function earningsPeriodKey(date: string, granularity: Granularity) {
+  return granularity === "monthly" ? isoMonthlyKey(date) : isoWeeklyKey(date);
+}
+
+function earningsCutoff(now: Date, months: number) {
+  const cutoff = new Date(now);
+  const monthsBack = Number.isFinite(months) ? Math.max(0, Math.min(RETENTION_MONTHS, Math.trunc(months))) : RETENTION_MONTHS;
+  cutoff.setUTCMonth(cutoff.getUTCMonth() - monthsBack);
+  return cutoff.toISOString().slice(0, 10);
+}
+
+export async function readEarningsSource(ctx: QueryCtx, account: string | null, now: Date, months: number) {
+  const cutoff = earningsCutoff(now, months);
+  const nextMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).toISOString().slice(0, 10);
+  const start = account
+    ? ctx.db.query("reservations").withIndex("by_account_start", q =>
+        q.eq("account_slug", account).gte("start_date", cutoff).lt("start_date", nextMonth))
+    : ctx.db.query("reservations").withIndex("by_start_date", q =>
+        q.gte("start_date", cutoff).lt("start_date", nextMonth));
+  const pickup = account
+    ? ctx.db.query("reservations").withIndex("by_account_pickup_date", q =>
+        q.eq("account_slug", account).gte("pickup_date", cutoff).lt("pickup_date", nextMonth))
+    : ctx.db.query("reservations").withIndex("by_pickup_date", q =>
+        q.gte("pickup_date", cutoff).lt("pickup_date", nextMonth));
+  const payments = !account || account === "dbcinema_web"
+    ? ctx.db.query("reservations").withIndex("by_account_revenue_date", q =>
+        q.eq("account_slug", "dbcinema_web").gte("revenue_date", cutoff).lt("revenue_date", nextMonth)).collect()
+    : Promise.resolve([]);
+  const batches = await Promise.all([start.collect(), pickup.collect(), payments]);
+  return [...new Map(batches.flat().map(row => [row._id, row])).values()];
+}
+
+export async function readCachedEarnings(ctx: QueryCtx, account: string, granularity: Granularity, months: number) {
+  const row = await ctx.db.query("mv_earnings_by_period")
+    .withIndex("by_account_granularity", q => q.eq("account", account).eq("granularity", granularity))
+    .first();
+  if (row?.basisVersion !== EARNINGS_BASIS_VERSION) return null;
+  const cutoffKey = earningsPeriodKey(earningsCutoff(new Date(), months), granularity);
+  return row.buckets.filter(bucket => bucket.period >= cutoffKey);
+}
+
 /** Preserve the exact inclusion and value rules used by the full MV rebuild. */
 export function getEarningsContribution(
   reservation: ReservationLike,
 ): EarningsContribution | null {
+  if (reservation.account_slug === "dbcinema_web") {
+    const row = reservation as ReservationRow;
+    if (!isRealisedMonthRow(row)) return null;
+    const date = revenueDate(row);
+    return date ? { accountSlug: "dbcinema_web", date, revenue: netOf(row) } : null;
+  }
   if (!isLive(reservation as Parameters<typeof isLive>[0])) return null;
   const date = effectiveDate(reservation);
   if (!date) return null;
@@ -100,13 +147,11 @@ export function applyEarningsContributionChanges(
   const rowsByKey = new Map(currentRows.map((row) => [`${row.account}:${row.granularity}`, row]));
   for (const account of expectedAccounts) {
     for (const granularity of GRANULARITIES) {
-      if (!rowsByKey.has(`${account}:${granularity}`)) return null;
+      if (rowsByKey.get(`${account}:${granularity}`)?.basisVersion !== EARNINGS_BASIS_VERSION) return null;
     }
   }
 
-  const cutoffDate = new Date(generatedAt);
-  cutoffDate.setMonth(cutoffDate.getMonth() - RETENTION_MONTHS);
-  const cutoffISO = cutoffDate.toISOString().slice(0, 10);
+  const cutoffISO = earningsCutoff(new Date(generatedAt), RETENTION_MONTHS);
   const currentMonth = new Date(generatedAt).toISOString().slice(0, 7);
   const deltas = new Map<string, Map<string, { revenue: number; bookings: number }>>();
 
@@ -119,9 +164,7 @@ export function applyEarningsContributionChanges(
     for (const account of accountScopes) {
       for (const granularity of GRANULARITIES) {
         const rowKey = `${account}:${granularity}`;
-        const period = granularity === "monthly"
-          ? isoMonthlyKey(contribution.date)
-          : isoWeeklyKey(contribution.date);
+        const period = earningsPeriodKey(contribution.date, granularity);
         const buckets = deltas.get(rowKey) ?? new Map<string, { revenue: number; bookings: number }>();
         const delta = buckets.get(period) ?? { revenue: 0, bookings: 0 };
         delta.revenue += sign * contribution.revenue;
@@ -189,10 +232,11 @@ export async function applyReservationEarningsChanges(
       if (row) storedRows.push(row);
     }
   }
-  const currentRows = storedRows.map(({ account, granularity, generatedAt: rowAt, buckets }) => ({
+  const currentRows = storedRows.map(({ account, granularity, generatedAt: rowAt, basisVersion, buckets }) => ({
     account,
     granularity,
     generatedAt: rowAt,
+    basisVersion,
     buckets,
   })) as EarningsRow[];
   const nextRows = applyEarningsContributionChanges(currentRows, changes, generatedAt);
@@ -229,51 +273,34 @@ export function computeEarningsByPeriod(args: {
   const generatedAt = args.generatedAt;
 
   const now = new Date(generatedAt);
-  const cutoffDate = new Date(now);
-  cutoffDate.setMonth(cutoffDate.getMonth() - RETENTION_MONTHS);
-  const cutoffISO = cutoffDate.toISOString().slice(0, 10);
+  const cutoffISO = earningsCutoff(now, RETENTION_MONTHS);
   const currentMonth = now.toISOString().slice(0, 7);
 
-  // isLive is typed against the full ReservationRow shape; cast through the
-  // minimal ReservationLike for the pure compute. Same fields it actually
-  // reads (status / is_obsolete) are present on both.
-  const liveScoped = reservations.filter((r) =>
-    isLive(r as unknown as Parameters<typeof isLive>[0]),
-  );
+  const contributions = reservations.flatMap(row => {
+    const contribution = getEarningsContribution(row);
+    return contribution && contribution.date >= cutoffISO && contribution.date.slice(0, 7) <= currentMonth
+      ? [contribution] : [];
+  });
 
   const rows: EarningsRow[] = [];
   const slugs = [ACCOUNT_ALL, ...ACCOUNTS];
 
   for (const account of slugs) {
-    const scoped = account === ACCOUNT_ALL
-      ? liveScoped
-      : liveScoped.filter((r) => r.account_slug === account);
+    const scoped = account === ACCOUNT_ALL ? contributions : contributions.filter(row => row.accountSlug === account);
 
     for (const granularity of GRANULARITIES) {
       const buckets = new Map<string, Bucket>();
-      for (const r of scoped) {
-        const dateStr = effectiveDate(r);
-        if (!dateStr) continue;
-        if (dateStr < cutoffISO) continue;
-        // Don't include future months in the earnings chart (matches the
-        // live query's current-month cap).
-        const effectiveMo = dateStr.slice(0, 7);
-        if (effectiveMo > currentMonth) continue;
-        const key = granularity === "monthly"
-          ? isoMonthlyKey(dateStr)
-          : isoWeeklyKey(dateStr);
+      for (const contribution of scoped) {
+        const key = earningsPeriodKey(contribution.date, granularity);
         const existing = buckets.get(key) ?? { period: key, revenue: 0, bookings: 0 };
-        // Earnings = owner take-home (net after ~36% platform fees), matching
-        // every other revenue widget + Daniel's "earnings = take-home" rule.
-        // Was summing GROSS, inflating the chart ~1.5x.
-        existing.revenue += r.net_to_owner_gbp ?? (r.gross_paid_gbp ?? 0) * OWNER_SHARE;
+        existing.revenue += contribution.revenue;
         existing.bookings += 1;
         buckets.set(key, existing);
       }
       const sorted = Array.from(buckets.values()).sort((a, b) =>
         a.period.localeCompare(b.period),
       );
-      rows.push({ account, granularity, generatedAt, buckets: sorted });
+      rows.push({ account, granularity, generatedAt, basisVersion: EARNINGS_BASIS_VERSION, buckets: sorted });
     }
   }
 
@@ -300,31 +327,7 @@ export const get = query({
     months: v.number(),
   },
   handler: async (ctx, { account, granularity, months }) => {
-    const key = account ?? ACCOUNT_ALL;
-    const row = await ctx.db
-      .query("mv_earnings_by_period")
-      .withIndex("by_account_granularity", (q) =>
-        q.eq("account", key).eq("granularity", granularity),
-      )
-      .first();
-    if (!row) return null;
-    const cutoff = new Date();
-    cutoff.setMonth(cutoff.getMonth() - months);
-    if (granularity === "monthly") {
-      const cutoffMonth = cutoff.toISOString().slice(0, 7);
-      return row.buckets.filter((b) => b.period >= cutoffMonth);
-    }
-    // Weekly: derive ISO-week key for the cutoff date, then filter.
-    const cutoffWeekKey = (() => {
-      const d = new Date(cutoff);
-      const dayOfWeek = (d.getDay() + 6) % 7;
-      const thursday = new Date(d);
-      thursday.setDate(d.getDate() - dayOfWeek + 3);
-      const jan1 = new Date(thursday.getFullYear(), 0, 1);
-      const weekNum = 1 + Math.round((thursday.getTime() - jan1.getTime()) / 604_800_000);
-      return thursday.getFullYear() + "-W" + String(weekNum).padStart(2, "0");
-    })();
-    return row.buckets.filter((b) => b.period >= cutoffWeekKey);
+    return readCachedEarnings(ctx, account ?? ACCOUNT_ALL, granularity, months);
   },
 });
 
@@ -340,31 +343,8 @@ export const refresh = internalMutation({
   args: {},
   handler: async (ctx) => {
     const generatedAt = Date.now();
-    const cutoff = new Date(generatedAt);
-    cutoff.setMonth(cutoff.getMonth() - RETENTION_MONTHS);
-    const cutoffISO = cutoff.toISOString().slice(0, 10);
-    const now = new Date(generatedAt);
-    const nextMonthISO = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))
-      .toISOString()
-      .slice(0, 10);
-
-    // `computeEarningsByPeriod` retains only effective dates in the trailing
-    // 24 months through the current month. Collect the indexed start/pickup
-    // windows that can contribute, then dedupe reservations with both dates.
-    // A reservation with an older start but a recent pickup is included by the
-    // pickup index; the inverse is included by the start index and filtered by
-    // effectiveDate in the shared compute function.
-    const [byStartDate, byPickupDate] = await Promise.all([
-      ctx.db.query("reservations")
-        .withIndex("by_start_date", (q) => q.gte("start_date", cutoffISO).lt("start_date", nextMonthISO))
-        .collect(),
-      ctx.db.query("reservations")
-        .withIndex("by_pickup_date", (q) => q.gte("pickup_date", cutoffISO).lt("pickup_date", nextMonthISO))
-        .collect(),
-    ]);
-    const byId = new Map(byStartDate.map((reservation) => [reservation._id, reservation]));
-    for (const reservation of byPickupDate) byId.set(reservation._id, reservation);
-    const rows = computeEarningsByPeriod({ reservations: [...byId.values()], generatedAt });
+    const reservations = await readEarningsSource(ctx, null, new Date(generatedAt), RETENTION_MONTHS);
+    const rows = computeEarningsByPeriod({ reservations, generatedAt });
     for (const r of rows) {
       const existing = await ctx.db
         .query("mv_earnings_by_period")
@@ -376,6 +356,7 @@ export const refresh = internalMutation({
         await ctx.db.patch(existing._id, {
           generatedAt: r.generatedAt,
           buckets: r.buckets,
+          basisVersion: r.basisVersion,
         });
       } else {
         await ctx.db.insert("mv_earnings_by_period", {
@@ -383,6 +364,7 @@ export const refresh = internalMutation({
           granularity: r.granularity,
           generatedAt: r.generatedAt,
           buckets: r.buckets,
+          basisVersion: r.basisVersion,
         });
       }
     }

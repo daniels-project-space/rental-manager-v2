@@ -1,9 +1,10 @@
-import { v, ConvexError } from "convex/values";
+import { v, ConvexError, type ObjectType } from "convex/values";
 import {
   basketSwapSnapshot,
   websiteSwapSnapshot,
 } from "./lib/quick_reply_swap";
 import { action, requireOwner } from "./owner_functions";
+import { websiteReturnClaimFields } from "./lib/website_return_claim_fields";
 import { internal } from "./_generated/api";
 
 type RenterTrustReview = {
@@ -61,7 +62,7 @@ export async function callDbCinema<T>(
       args: { ...(args as object), token },
       format: "json",
     }),
-    signal: AbortSignal.timeout(path === "checkout:previewReturned" ? 45_000 : 15_000),
+    signal: AbortSignal.timeout(path === "checkout:markReturned" ? 90_000 : path === "checkout:previewReturned" ? 45_000 : 15_000),
   });
   let result: RemoteResult<T>;
   try {
@@ -1159,15 +1160,28 @@ export const removeEquipment = action({
 });
 
 const returnInspectionInput=v.object({key:v.string(),condition:v.union(v.literal("good"),v.literal("issue")),details:v.string(),openCase:v.boolean()});
-const returnSelectionArgs={booking_id:v.string(),actual_returned_at:v.number(),damage_assessed:v.number(),deposit_kept:v.optional(v.number()),reason:v.optional(v.string()),charge_late:v.boolean(),late_waiver_reason:v.optional(v.string()),inspection:v.array(returnInspectionInput)};
-function returnSelection(a:{booking_id:string;actual_returned_at:number;damage_assessed:number;deposit_kept?:number;reason?:string;charge_late:boolean;late_waiver_reason?:string;inspection:unknown[]}){
- return {bookingId:a.booking_id,actualReturnedAt:a.actual_returned_at,damageKept:a.damage_assessed,...(a.deposit_kept!==undefined?{depositKept:a.deposit_kept}:{}),damageNote:a.reason?.trim()||undefined,chargeLate:a.charge_late,lateWaiverReason:a.late_waiver_reason?.trim()||undefined,inspection:a.inspection};
+const returnSelectionArgs={booking_id:v.string(),actual_returned_at:v.number(),damage_assessed:v.number(),deposit_kept:v.optional(v.number()),reason:v.optional(v.string()),charge_late:v.boolean(),late_waiver_reason:v.optional(v.string()),inspection:v.array(returnInspectionInput),...websiteReturnClaimFields};
+function returnSelection(a:ObjectType<typeof returnSelectionArgs>){
+ return {bookingId:a.booking_id,actualReturnedAt:a.actual_returned_at,damageKept:a.damage_assessed,...(a.deposit_kept!==undefined?{depositKept:a.deposit_kept}:{}),damageNote:a.reason?.trim()||undefined,chargeLate:a.charge_late,lateWaiverReason:a.late_waiver_reason?.trim()||undefined,inspection:a.inspection,
+  claimBasis:a.claimBasis,claimItemKey:a.claimItemKey,claimEvidenceIds:a.claimEvidenceIds,lateClaimReason:a.lateClaimReason,sendReviewRequest:a.sendReviewRequest};
 }
-export const returnInspectionContext=action({args:{booking_id:v.string()},handler:async(ctx,a)=>{await requireOwner(ctx);return callDbCinema<any>("query","returnInspections:context",{bookingId:a.booking_id});}});
-export const previewReturn=action({args:returnSelectionArgs,handler:async(ctx,a)=>{await requireOwner(ctx);return callDbCinema<any>("action","checkout:previewReturned",returnSelection(a));}});
-export const completeReturn=action({args:{...returnSelectionArgs,reviewed_snapshot:v.string(),confirmed:v.boolean()},handler:async(ctx,a)=>{
- await requireOwner(ctx);if(!a.confirmed||!a.reviewed_snapshot)throw Error("Review and confirm the return decision before completion.");
- return callDbCinema<any>("action","checkout:markReturned",{...returnSelection(a),expectedSnapshot:a.reviewed_snapshot});
+export const returnInspectionContext=action({args:{booking_id:v.string(),actualReturnedAt:v.optional(v.number())},handler:async(ctx,a)=>{
+ await requireOwner(ctx);
+ const data=await callDbCinema<any>("query","returnInspections:context",{bookingId:a.booking_id,actualReturnedAt:a.actualReturnedAt});
+ return {...data,claimExecutionEnabled:process.env.ALLOW_WEBSITE_RETURN_WRITES==="true"};
+}});
+export const returnClaimEvidence=action({args:{booking_id:v.string()},handler:async(ctx,a)=>{await requireOwner(ctx,true);return callDbCinema<any>("query","securityChargeState:evidenceOptions",{bookingId:a.booking_id});}});
+function hasWebsiteReturnClaim(a:ObjectType<typeof returnSelectionArgs>){
+ return a.damage_assessed>0||(a.deposit_kept??0)>0||a.charge_late;
+}
+export const previewReturn=action({args:returnSelectionArgs,handler:async(ctx,a)=>{await requireOwner(ctx,hasWebsiteReturnClaim(a));return callDbCinema<any>("action","checkout:previewReturned",returnSelection(a));}});
+export const completeReturn=action({args:{...returnSelectionArgs,reviewed_snapshot:v.string(),confirmed:v.boolean(),ownerClaimToken:v.optional(v.string())},handler:async(ctx,a)=>{
+ if(!a.confirmed||!a.reviewed_snapshot)throw Error("Review and confirm the return decision before completion.");
+ const hasClaim=hasWebsiteReturnClaim(a);
+ await requireOwner(ctx,hasClaim);
+ if(hasClaim&&process.env.ALLOW_WEBSITE_RETURN_WRITES!=="true")throw Error("Website claim settlement is not enabled yet.");
+ const code=hasClaim?a.ownerClaimToken?.trim():undefined;
+ return callDbCinema<any>("action","checkout:markReturned",{...returnSelection(a),expectedSnapshot:a.reviewed_snapshot,ownerClaimToken:code});
 }});
 
 export const resumeDepositRefund=action({args:{booking_id:v.string(),confirmed:v.boolean()},handler:async(ctx,a)=>{await requireOwner(ctx);if(!a.confirmed)throw Error("Confirm resuming the saved decision first.");return callDbCinema<any>("action","checkout:resumeDepositRefund",{bookingId:a.booking_id,confirmed:true});}});

@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("./auth", () => ({ authComponent: { safeGetAuthUser: vi.fn() } }));
 
-import { getActiveVerificationStates, getStatsDrawerData, getRentalHeadlineStats } from "./dashboard";
+import { getActiveVerificationStates, getActiveWebsiteBookingGroups, getStatsDrawerData, getRentalHeadlineStats } from "./dashboard";
+import { authComponent } from "./auth";
 import * as headlineOrder from "./lib/confirmed_headline_order";
 import { confirmedForDemandWindow } from "./lib/missed_revenue";
 
@@ -163,6 +164,60 @@ describe("cached verification rows in Active Rentals", () => {
     const overLimit = resolve({}, [...ids, "overflow"]);
     await expect(overLimit.result).rejects.toThrow("Too many Active Rentals verification rows");
     expect(overLimit.get).not.toHaveBeenCalled();
+  });
+});
+
+describe("owner Active Rentals Website booking groups", () => {
+  const day = Date.UTC(2026, 11, 12);
+  const window = (pickupTime: string | null, returnTime: string | null, extra: Record<string, unknown> = {}) => ({
+    item_id: "unit", qty: 1, start: day, end: day, pickupTime, returnTime, ...extra,
+  });
+  const booking = (id: string, windows: unknown[], fields: Record<string, unknown> = {}) => ({
+    _id: id, _creationTime: 1, hygglo_order_id: id, account_slug: "dbcinema_web", status: "confirmed",
+    booking_status: "confirmed", order_step: "BOOKED_AFTER_VERIFIED", renter_name: "Same Name",
+    start_date: "2026-12-12", end_date: "2026-12-12", site_verification: { accountId: "private-account" },
+    site_item_windows: windows, ...fields,
+  });
+  function fixture(rows: Record<string, unknown>[]) {
+    const lookup = vi.fn(async (id: string) => rows.find(row => row._id === id) ?? null);
+    const ctx = { auth: { getUserIdentity: vi.fn(async () => ({ issuer: "https://owner.example.invalid", subject: "owner" })) },
+      db: { get: lookup, query: vi.fn(() => ({ first: async () => ({ auth_user_id: "owner" }) })) } };
+    return { ctx, lookup };
+  }
+  it("groups only overlapping signed periods of the same linked Website account across lifecycle stages", async () => {
+    vi.stubEnv("CONVEX_SITE_URL", "https://owner.example.invalid");
+    vi.mocked(authComponent.safeGetAuthUser).mockResolvedValue({ _id: "owner" } as never);
+    try {
+      const rows = [
+        booking("body", [window("09:00", "11:00"), window("17:00", "18:00")]),
+        booking("lens", [window("10:00", "11:30")], { booking_status: "active", order_step: "DELIVERED" }),
+        booking("pending", [window("11:00", "12:00")], { status: "pending_review", booking_status: "pending_verification", order_step: "VERIFIED" }),
+        booking("gap", [window("14:00", "16:00")]),
+        booking("touching", [window("12:00", "13:00")]),
+        booking("other-account", [window("10:00", "11:00")], { site_verification: { accountId: "other-private-account" } }),
+        booking("guest", [window("10:00", "11:00")], { site_verification: null }),
+        booking("unknown", [window("10:00", null)]),
+        booking("returned", [window("10:00", "11:00")], { status: "completed", booking_status: "returned" }),
+        booking("hygglo", [window("10:00", "11:00")], { account_slug: "dbcinema" }),
+        booking("buffered", [window("19:00", "20:00", { start: day + 19 * 3600000, end: day + 21 * 3600000, endExclusive: true, stockWindowVersion: 2, turnaroundBufferMinutes: 60 })]),
+        booking("after-buffered-return", [window("20:15", "20:45")]),
+      ];
+      const { ctx, lookup } = fixture(rows);
+      const ids = [...rows.map(row => row._id), "body"];
+      const groups = await (getActiveWebsiteBookingGroups as any)._handler(ctx, { reservationIds: ids });
+      expect(groups).toEqual([["body", "lens", "pending"]]);
+      expect(lookup).toHaveBeenCalledTimes(rows.length);
+      expect(JSON.stringify(groups)).not.toContain("private-account");
+    } finally { vi.unstubAllEnvs(); vi.mocked(authComponent.safeGetAuthUser).mockReset(); }
+  });
+  it("rejects anonymous grouping before reading any booking even when general Manager access is open", async () => {
+    vi.stubEnv("RENTAL_MANAGER_ACCESS", "open");
+    try {
+      const { ctx, lookup } = fixture([]);
+      ctx.auth.getUserIdentity = vi.fn(async () => null) as never;
+      await expect((getActiveWebsiteBookingGroups as any)._handler(ctx, { reservationIds: ["rent1", "rent2"] })).rejects.toThrow("OWNER_AUTH_REQUIRED");
+      expect(lookup).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
   });
 });
 
@@ -397,6 +452,47 @@ describe("actual headline handler reuses confirmed pickup rows", () => {
     }
   });
 
+  it("uses Website collection state for active cards and retains an unreturned old Website rental", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-12T12:00:00Z"));
+    try {
+      const booking = (id: string, fields: Record<string, unknown> = {}) => ({
+        _id: id, hygglo_order_id: id, _creationTime: 1, account_slug: "dbcinema_web", status: "confirmed",
+        booking_status: "confirmed", order_step: "BOOKED_AFTER_VERIFIED", start_date: "2026-12-12", end_date: "2026-12-13",
+        pickup_time: "09:00", return_time: "17:00", items: [{ item_name: "Fixture camera", qty: 1 }], ...fields,
+      });
+      const rows = [
+        booking("uncollected"),
+        booking("collected-early", { booking_status: "active", order_step: "DELIVERED", pickup_time: "18:00" }),
+        booking("overdue", { booking_status: "active", order_step: "DELIVERED", start_date: "2026-05-01", end_date: "2026-05-02" }),
+        booking("final-return-not-yet-due", { booking_status: "active", order_step: "DELIVERED", end_date: "2026-12-12", return_time: "09:00",
+          site_item_windows: [{ item_id: "camera", qty: 1, start: Date.UTC(2026, 11, 12), end: Date.UTC(2026, 11, 12), pickupTime: "09:00", returnTime: "21:00" }] }),
+        booking("returned", { booking_status: "returned", order_step: "REVIEWED", status: "completed" }),
+        booking("legacy", { booking_status: undefined }),
+        booking("hygglo", { account_slug: "leo", booking_status: undefined, pickup_time: "18:00" }),
+      ];
+      const { ctx, reservationReads } = makeEmptyContext(rows);
+      const headline = await (getRentalHeadlineStats as any)._handler(ctx, { accountSlug: null });
+      const snapshot = await (getStatsDrawerData as any)._handler(ctx, { accountSlug: null, _bypassMv: true });
+      const scoped = await (getRentalHeadlineStats as any)._handler(ctx, { accountSlug: "dbcinema_web" });
+      const kinds = (result: any) => Object.fromEntries(result.active.rentals.map((row: any) => [row.reservation_id, row.kind]));
+      for (const result of [headline, snapshot]) {
+        expect(kinds(result)).toEqual({ uncollected: "upcoming", "collected-early": "ongoing", overdue: "ongoing",
+          "final-return-not-yet-due": "ongoing", legacy: "ongoing", hygglo: "upcoming" });
+        expect(result.active).toMatchObject({ ongoing_count: 4, upcoming_count: 2 });
+        const shown = Object.fromEntries(result.active.rentals.map((row: any) => [row.reservation_id, row]));
+        expect(shown.uncollected).toMatchObject({ website_handover_attention: "pickup_not_recorded" });
+        expect(shown.overdue).toMatchObject({ website_handover_attention: "return_not_recorded" });
+        expect(shown["final-return-not-yet-due"]).toMatchObject({ return_time: "21:00", website_handover_attention: null });
+      }
+      expect(kinds(scoped)).not.toHaveProperty("hygglo");
+      expect(scoped.active).toMatchObject({ ongoing_count: 4, upcoming_count: 1 });
+      expect(reservationReads.filter(read => read.index === "by_account_order_step_start").slice(0, 3)).toEqual(Array.from({ length: 3 }, () => ({
+        index: "by_account_order_step_start", filters: { account_slug: [{ op: "eq", value: "dbcinema_web" }], order_step: [{ op: "eq", value: "DELIVERED" }] },
+      })));
+    } finally { vi.useRealTimers(); }
+  });
+
   it("uses the physical website kit and handover methods in live and snapshot drawers", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-25T12:00:00Z"));
@@ -463,6 +559,38 @@ describe("actual headline handler reuses confirmed pickup rows", () => {
       expect(context.reservationReads.some(({ index, filters }) => index === "by_account_revenue_date" &&
         filters.account_slug?.some(({ value }) => value === "dbcinema_web") &&
         filters.revenue_date?.some(({ op, value }) => op === "gte" && value === "2026-08-01"))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses the same reporting month in the headline and drawer when the London hire day changes first", async () => {
+    vi.useFakeTimers();
+    try {
+      const website = (id: string, date: string, amount: number, creationTime: number) => ({
+        _id: id, hygglo_order_id: id, _creationTime: creationTime,
+        account_slug: "dbcinema_web", status: "confirmed", booking_status: "active", order_step: "DELIVERED",
+        start_date: "2026-10-01", end_date: "2026-10-02", pickup_date: "2026-10-01", pickup_time: "00:00", items: [],
+        revenue_date: date, net_to_owner_gbp: amount, site_rental_revenue: { complete: true, cashPence: amount * 100, creditPence: 0 },
+      });
+      const rows = [website("september", "2026-09-30", 100, 1), website("october", "2026-10-01", 5, 2)];
+      const read = async (now: string) => {
+        vi.setSystemTime(new Date(now));
+        const { ctx } = makeEmptyContext(rows);
+        const accountSlug = "dbcinema_web";
+        const headline = await (getRentalHeadlineStats as any)._handler(ctx, { accountSlug });
+        const drawer = await (getStatsDrawerData as any)._handler(ctx, { accountSlug, _bypassMv: true });
+        return { headline, drawer };
+      };
+      const before = await read("2026-09-30T23:30:00Z");
+      expect(before.drawer.monthly.confirmed_revenue).toBe(100);
+      expect(before.headline.monthly.confirmed_revenue).toBe(100);
+      expect(before.headline.monthly.month).toBe("2026-09");
+      expect(before.drawer.monthly.month).toBe("2026-09");
+      expect(before.headline.active.ongoing_count).toBe(2);
+      const after = await read("2026-10-01T00:01:00Z");
+      expect(after.drawer.monthly).toMatchObject({ month: "2026-10", confirmed_revenue: 5 });
+      expect(after.headline.monthly).toMatchObject({ month: "2026-10", confirmed_revenue: 5 });
     } finally {
       vi.useRealTimers();
     }

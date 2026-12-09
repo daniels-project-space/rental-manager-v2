@@ -2,6 +2,7 @@ import { deleteWebsiteCashTiming, parseWebsiteCashTiming, syncWebsiteCashTiming 
 import { deleteRevenueReservation, insertRevenueReservation, patchRevenueReservation } from "./lib/reservation_revenue";
 import { deleteWeeklyMetric } from "./lib/weekly_input_cache";
 import { parseWebsiteVerification, type WebsiteVerification } from "./lib/websiteVerification";
+import { applyReservationEarningsChanges, getEarningsContribution, type EarningsContributionChange } from "./mv/earnings_by_period";
 /**
  * DB Cinema WEB profile sync (2026-06-25).
  *
@@ -245,6 +246,7 @@ export const upsertSiteBookingsBatch = internalMutation({
     // Units whose listing is deliberately backed by no inventory (RULE 18).
     let marketingUnits = 0;
     let revenueProjectionChanged = false;
+    const earningsChanges: EarningsContributionChange[] = [];
     let handoverMethodsChanged = false;
     const incomingIds = new Set(
       (bookings as SiteBooking[]).map((b) => b?.id).filter(Boolean),
@@ -610,6 +612,11 @@ export const upsertSiteBookingsBatch = internalMutation({
       // prove unchanged revenue and only the ordinary mirror updates its facts.
       if (!dateStockTransferAcknowledgement &&
           await syncWebsiteCashTiming(ctx, reservationId!, b.revision ?? 0, cashTiming)) revenueProjectionChanged = true;
+      const before = mine ? getEarningsContribution(mine) : null;
+      const after = getEarningsContribution({ ...mine, ...fields });
+      if (before?.date !== after?.date || before?.revenue !== after?.revenue) {
+        earningsChanges.push({ before, after });
+      }
       await syncWebsiteCases(ctx, b, reservationId, itemById);
       await syncRentalReminders(ctx, { ...mine, ...fields, _id: reservationId! });
       if (mine) {
@@ -658,6 +665,8 @@ export const upsertSiteBookingsBatch = internalMutation({
           // skip it against the pre-cancellation hash.
           poll_hash: undefined,
         });
+        const before = getEarningsContribution(r);
+        if (before) earningsChanges.push({ before, after: null });
         cancelled++;
       }
     }
@@ -672,6 +681,7 @@ export const upsertSiteBookingsBatch = internalMutation({
     if (revenueProjectionChanged) {
       await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.refresh, {});
     }
+    await applyReservationEarningsChanges(ctx, earningsChanges);
     if (handoverMethodsChanged) {
       await ctx.scheduler.runAfter(0, internal.mv.calendar.requestRefresh, {});
     }
@@ -700,6 +710,7 @@ export const adminPurgeWebData = internalMutation({
   args: {},
   handler: async (ctx) => {
     let reservations = 0;
+    const earningsChanges: EarningsContributionChange[] = [];
     for (const status of ["confirmed", "completed", "cancelled", "pending_review", "declined"]) {
       const rows = await ctx.db
         .query("reservations")
@@ -709,6 +720,8 @@ export const adminPurgeWebData = internalMutation({
         if (r.account_slug !== WEB_SLUG) continue;
         await deleteWebsiteCashTiming(ctx, r._id);
         await deleteRevenueReservation(ctx, r._id);
+        const before = getEarningsContribution(r);
+        if (before) earningsChanges.push({ before, after: null });
         reservations++;
       }
     }
@@ -718,6 +731,7 @@ export const adminPurgeWebData = internalMutation({
       await deleteWeeklyMetric(ctx, m._id, m);
       weekly_metrics++;
     }
+    await applyReservationEarningsChanges(ctx, earningsChanges);
     return { reservations, weekly_metrics };
   },
 });
@@ -730,12 +744,16 @@ export const adminDeleteSiteBooking = internalMutation({
       .withIndex("by_hygglo_order_id", (q) => q.eq("hygglo_order_id", externalId))
       .collect();
     let deleted = 0;
+    const earningsChanges: EarningsContributionChange[] = [];
     for (const r of rows) {
       if (r.account_slug !== WEB_SLUG) continue;
       await deleteWebsiteCashTiming(ctx, r._id);
       await deleteRevenueReservation(ctx, r._id);
+      const before = getEarningsContribution(r);
+      if (before) earningsChanges.push({ before, after: null });
       deleted++;
     }
+    await applyReservationEarningsChanges(ctx, earningsChanges);
     return { deleted };
   },
 });

@@ -3,10 +3,11 @@
 import type { WebsiteVerification } from "../../../../convex/lib/websiteVerification";
 import { websiteVerificationLabel } from "../../../lib/websiteVerificationLabel";
 import WebsiteVerificationPanel from "../WebsiteVerificationPanel";
+import WebsiteDeliveryDetails, { websiteHandoverMethod } from "../WebsiteDeliveryDetails";
 import Image from "next/image";
 import { createPortal } from "react-dom";
-import { useState, useCallback, type MouseEvent } from "react";
-import { useMutation, useQuery } from "convex/react";
+import { Fragment, useState, useCallback, type MouseEvent } from "react";
+import { useConvexAuth, useMutation, useQuery } from "convex/react";
 import { api } from "../../../../convex/_generated/api";
 import type { Id } from "../../../../convex/_generated/dataModel";
 import { useCalendarOverlay } from "@/lib/dashboard/calendar-overlay-context";
@@ -29,6 +30,7 @@ export interface Rental {
   pickup_method?: string | null;
   return_method?: string | null;
   website_handover_period_count?: number | null;
+  website_handover_attention?: "pickup_not_recorded" | "return_not_recorded" | null;
   authoritative_website_kit?: boolean;
   item_tiles?: Array<{
     name: string;
@@ -84,7 +86,7 @@ export const SECTION: Record<Kind, { label: string; color: string; bg: string; b
 };
 
 export const fmtDate = (d: string) =>
-  new Intl.DateTimeFormat("en-GB", { month: "short", day: "numeric" }).format(new Date(d));
+  new Intl.DateTimeFormat("en-GB", { month: "short", day: "numeric", timeZone: "UTC" }).format(new Date(d));
 
 export const fmtTime = (t?: string | null) => {
   if (!t) return null;
@@ -449,7 +451,7 @@ function clampPx(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
-export function RentalRow({ r }: { r: Rental }) {
+export function RentalRow({ r, anchor }: { r: Rental; anchor?: string }) {
   const { openCalendar } = useCalendarOverlay();
   const kind: Kind = r.kind ?? (r.is_ongoing ? "ongoing" : "upcoming");
   const s = SECTION[kind];
@@ -517,6 +519,8 @@ export function RentalRow({ r }: { r: Rental }) {
 
   return (
     <div
+      id={anchor}
+      tabIndex={anchor ? -1 : undefined}
       className={`relative flex items-stretch gap-3 rounded-lg border ${isWeb ? "border-emerald-500/30" : s.border} ${s.bg} ${rowRing} px-2.5 py-2${canOpenCalendar ? " cursor-pointer transition-colors hover:bg-white/[0.06]" : ""}`}
       onClick={openInCalendar}
       title={canOpenCalendar ? "Open and highlight in Weekly Calendar" : undefined}
@@ -660,7 +664,7 @@ export function RentalRow({ r }: { r: Rental }) {
             <span
               className="inline-flex items-center gap-1"
               style={{ color: r.pickup_time ? "#60a5fa" : "#64748b" }}
-              title={r.pickup_method ? `pickup via ${r.pickup_method}` : undefined}
+              title={isWeb ? websiteHandoverMethod(r.pickup_method, "out") ?? undefined : r.pickup_method ? `pickup via ${r.pickup_method}` : undefined}
             >
               <span aria-hidden="true" style={{ fontWeight: 700 }}>↓</span>
               <span className={multipleHandovers ? "text-slate-400" : "sr-only"}>{multipleHandovers ? "First pickup" : "Pickup"}</span>
@@ -684,7 +688,7 @@ export function RentalRow({ r }: { r: Rental }) {
                 </span>
               )}
               {r.pickup_method === "delivery" && (
-                <span className="text-[9px] px-1 rounded" style={{ background: "rgba(245,158,11,0.18)", color: "#fbbf24" }}>DEL</span>
+                <span className="text-[9px] px-1 rounded" style={{ background: "rgba(245,158,11,0.18)", color: "#fbbf24" }}>{isWeb ? websiteHandoverMethod(r.pickup_method, "out") : "DEL"}</span>
               )}
             </span>
           )}
@@ -692,7 +696,7 @@ export function RentalRow({ r }: { r: Rental }) {
             <span
               className="inline-flex items-center gap-1"
               style={{ color: r.return_time ? "#60a5fa" : "#64748b" }}
-              title={r.return_method ? `return via ${r.return_method}` : undefined}
+              title={isWeb ? websiteHandoverMethod(r.return_method, "back") ?? undefined : r.return_method ? `return via ${r.return_method}` : undefined}
             >
               <span aria-hidden="true" style={{ fontWeight: 700 }}>↑</span>
               <span className={multipleHandovers ? "text-slate-400" : "sr-only"}>{multipleHandovers ? "Final return" : "Return"}</span>
@@ -715,11 +719,15 @@ export function RentalRow({ r }: { r: Rental }) {
                 </span>
               )}
               {r.return_method === "delivery" && (
-                <span className="text-[9px] px-1 rounded" style={{ background: "rgba(245,158,11,0.18)", color: "#fbbf24" }}>DEL</span>
+                <span className="text-[9px] px-1 rounded" style={{ background: "rgba(245,158,11,0.18)", color: "#fbbf24" }}>{isWeb ? websiteHandoverMethod(r.return_method, "back") : "DEL"}</span>
               )}
             </span>
           )}
         </div> : <p className="mt-0.5 text-[10px] text-slate-400">Loading website handover times…</p>}
+        {r.website_handover_attention && <p className="mt-1 text-[11px] font-medium text-amber-200">
+          {r.website_handover_attention === "pickup_not_recorded" ? "Pickup not recorded" : "Return not recorded"}
+        </p>}
+        {isWeb && r.calendar_reservation_id && <WebsiteDeliveryDetails reservationId={r.calendar_reservation_id} />}
       </div>
 
       {/* Price */}
@@ -763,7 +771,16 @@ export function RentalRow({ r }: { r: Rental }) {
   );
 }
 
+const rentalAnchor = (id: string) => `active-rental-${id}`;
+
 export default function ActiveDrawer({ data }: Props) {
+  const websiteIds = [...new Set(data.rentals.flatMap(row => row.account_slug === "dbcinema_web" && row.calendar_reservation_id
+    ? [row.calendar_reservation_id as Id<"reservations">] : []))].slice(0, 60).sort();
+  const { isAuthenticated } = useConvexAuth();
+  const owner = useQuery(api.auth.state, isAuthenticated && websiteIds.length > 1 ? {} : "skip");
+  const overlaps = useQuery(api.dashboard.getActiveWebsiteBookingGroups, owner?.isOwner && websiteIds.length > 1
+    ? { reservationIds: websiteIds } : "skip");
+  const overlapById = new Map((overlaps ?? []).flatMap(group => group.map(id => [id, group] as const)));
   const groups: Record<Kind, Rental[]> = { ongoing: [], upcoming: [], pending: [] };
   for (const r of data.rentals) {
     const k: Kind = r.kind ?? (r.is_ongoing ? "ongoing" : "upcoming");
@@ -796,6 +813,15 @@ export default function ActiveDrawer({ data }: Props) {
         const s = SECTION[kind];
         const rows = groups[kind];
         if (rows.length === 0) return null;
+        const stageIds = new Set(rows.map(row => row.calendar_reservation_id));
+        const clusters = new Map<string, Rental[]>();
+        for (const row of rows) {
+          const related = overlapById.get(row.calendar_reservation_id as Id<"reservations">);
+          const key = related ? `overlap:${related[0]}` : `booking:${row.reservation_id}`;
+          const cluster = clusters.get(key) ?? [];
+          cluster.push(row);
+          clusters.set(key, cluster);
+        }
         return (
           <div key={kind} className="space-y-1.5">
             <div className="flex items-center gap-2 px-0.5">
@@ -807,9 +833,18 @@ export default function ActiveDrawer({ data }: Props) {
               </span>
             </div>
             <div className="space-y-1.5">
-              {rows.map((r) => (
-                <RentalRow key={r.reservation_id} r={r} />
-              ))}
+              {[...clusters.values()].flatMap(cluster => cluster.map((row, index) => {
+                const id = row.calendar_reservation_id as Id<"reservations">;
+                const related = overlapById.get(id);
+                const otherStage = related?.find(sibling => !stageIds.has(sibling));
+                return <Fragment key={row.reservation_id}>
+                  {related && index === 0 && <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 px-2 pt-1.5 text-xs text-slate-300">
+                    <span>Overlapping Website bookings · {related.length}</span>
+                    {otherStage && <a className="text-blue-300 underline" href={`#${rentalAnchor(otherStage)}`}>View related booking</a>}
+                  </div>}
+                  <RentalRow r={row} anchor={related && id ? rentalAnchor(id) : undefined} />
+                </Fragment>;
+              }))}
             </div>
           </div>
         );

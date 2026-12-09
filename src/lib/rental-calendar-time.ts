@@ -34,3 +34,13 @@ export function rentalCalendarTimestamp(date: string, time: string) {
     );
   return matches[0];
 }
+
+/** A displayed calendar clock is usable for elapsed time only when its London instant is unique. */
+export function calendarMomentMs(date: string | null | undefined, time: string | null | undefined) {
+  if (!date || !time) return null;
+  try {
+    return rentalCalendarTimestamp(date, time.slice(0, 5).padStart(5, "0"));
+  } catch {
+    return null;
+  }
+}

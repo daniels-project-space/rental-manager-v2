@@ -4,10 +4,11 @@ import { loadVisibleClosePending } from "./lib/current_close_pending";
 
 import { patchRevenueReservation } from "./lib/reservation_revenue";
 import { loadCanonicalListingAllocation, reservedListingKeys } from "./lib/canonical_listing_allocation";
+import { reservationOuterHandover } from "./lib/website_handover";
 import { withoutPrivateWebsiteData } from "./lib/websiteVerification";
 import { action, internalAction, internalMutation, internalQuery, mutation, query, internalQueryOf, internalMutationOf } from "./owner_functions";
 import { anyApi } from "convex/server";
-import type { Id } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import { loadPagedFunnelSources } from "./lib/funnel_sources";
 import { v } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
@@ -76,6 +77,17 @@ import {
 } from "./lib/return_presence";
 import { loadConfirmedReturnCandidates } from "./lib/due_return_candidates";
 
+function returnDeadlineReached(date: string, time: string | null | undefined, nowLondon: string) {
+  const clock = time && /^\d\d:\d\d/.test(time) ? time : "23:59";
+  return `${date} ${clock}:00` <= nowLondon;
+}
+
+function websiteFinalReturn(row: Doc<"reservations">, nowLondon: string) {
+  const { return_date, return_time } = reservationOuterHandover(row);
+  if (!return_date || !returnDeadlineReached(return_date, return_time, nowLondon)) return null;
+  return { endDate: return_date, returnTime: return_time, isOverdue: return_date < nowLondon.slice(0, 10) };
+}
+
 export const getDueReturns = query({
   args: {
     accountSlug: v.union(v.string(), v.null()),
@@ -135,7 +147,20 @@ export const getDueReturns = query({
         const cacheMissesPendingClose = visiblePendingCloseRows.some(
           (row) => !representedIds.has(String(row._id)),
         );
-        if (!cacheMissesPendingClose) {
+        // The Website sync writes the latest signed equipment date as end_date.
+        // Check the due Website slice so newly eligible periods are visible
+        // even before the hourly materialized view is refreshed.
+        const websiteCandidates = !accountSlug || accountSlug === "dbcinema_web"
+          ? await ctx.db.query("reservations")
+              .withIndex("by_account_status_end_date", (q) =>
+                q.eq("account_slug", "dbcinema_web").eq("status", "confirmed").lte("end_date", nowLondon.slice(0, 10)))
+              .collect()
+          : [];
+        const cacheMissesWebsiteReturn = filterByCurrentOrderPresence(websiteCandidates, presenceRows).some(
+          (row) => row.site_item_windows !== undefined && !representedIds.has(String(row._id)) &&
+            isOutstandingReturnState(row, today) && websiteFinalReturn(row, nowLondon) !== null,
+        );
+        if (!cacheMissesPendingClose && !cacheMissesWebsiteReturn) {
           const fresh: typeof payload = [];
           for (const row of payload) {
             const ids = Array.from(new Set([row.reservationId, ...(row.memberIds ?? [])]));
@@ -151,18 +176,16 @@ export const getDueReturns = query({
                 : filterByCurrentOrderPresence([live], presenceRows).length > 0;
             });
             if (outstandingMembers.length === 0) continue;
-            // Time-aware (Daniel): only surface once the calendar return MOMENT
-            // (return date + time) has elapsed, matching the live path. Uses the
-            // row's own merged return date/time.
+            const website = outstandingMembers.find((member) => member.account_slug === "dbcinema_web");
+            const finalReturn = website ? websiteFinalReturn(website, nowLondon) : null;
+            if (website && !finalReturn) continue;
             const retDate = row.endDate as string | undefined;
             const retTime = row.returnTime as string | null | undefined;
-            if (retDate) {
-              const t0 = retTime && /^[0-9][0-9]:[0-9][0-9]/.test(retTime) ? retTime : "23:59";
-              if (retDate + " " + t0 + ":00" > nowLondon) continue; // not due yet (London)
-            }
+            if (!website && retDate && !returnDeadlineReached(retDate, retTime, nowLondon)) continue;
             const closePendingMembers = outstandingMembers.filter(isPlatformClosePending);
             fresh.push({
               ...row,
+              ...finalReturn,
               platformClosePending: closePendingMembers.length > 0,
               platformCloseAttempts: Math.max(
                 0,
@@ -176,7 +199,7 @@ export const getDueReturns = query({
                   ?.platform_returned_at ?? null,
             });
           }
-          return fresh;
+          return fresh.sort((a, b) => String(a.endDate).localeCompare(String(b.endDate)));
         }
       }
     }
@@ -241,12 +264,12 @@ export const getDueReturns = query({
         .sort((a, b) => displayReturnDate(a).localeCompare(displayReturnDate(b)));
       const last = members[members.length - 1];
       const base = members[0]; // earliest pickup — representative row
-      const retDate = displayReturnDate(last); // return_date ?? end_date
-      const retTime = (last as { return_time?: string }).return_time;
-      // Time-aware: only surface once the effective return MOMENT has passed. No
-      // time → start-of-day, so a same-day no-time return still shows that day.
-      const t0 = retTime && /^\d\d:\d\d/.test(retTime) ? retTime : "23:59";
-      if (`${retDate} ${t0}:00` > nowLondon) continue; // not due yet (London wall-clock)
+      const website = last.account_slug === "dbcinema_web";
+      const finalReturn = website ? websiteFinalReturn(last, nowLondon) : null;
+      if (website && !finalReturn) continue;
+      const retDate = finalReturn?.endDate ?? displayReturnDate(last);
+      const retTime = finalReturn ? finalReturn.returnTime : last.return_time;
+      if (!website && !returnDeadlineReached(retDate, retTime, nowLondon)) continue;
 
       const renterDoc = await renterForReservation(ctx, base, maps);
       const t = trustOf(renterDoc);
@@ -321,7 +344,7 @@ export const getDueReturns = query({
         itemNames,
         endDate: retDate,
         returnTime: retTime ?? null,
-        isOverdue: retDate < today,
+        isOverdue: finalReturn?.isOverdue ?? (retDate < today),
         accountSlug: base.account_slug,
         orderStep: (last as { order_step?: string }).order_step ?? null,
         imageUrl,

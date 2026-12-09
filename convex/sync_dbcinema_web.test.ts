@@ -5,6 +5,9 @@ vi.mock("./notifications", () => ({ queueNotificationEvents: vi.fn(async () => 1
 import { loadStockSources, stockForItem, stockOccupancyForItem } from "./lib/renter_stock";
 import { dispatch as sharedStockDispatch } from "./dbcinema_shared_stock";
 import { realisedMonthRevenue } from "./lib/reservations/monthRevenue";
+import { getEarningsByPeriod } from "./revenue";
+import { computeEarningsByPeriod, refresh as refreshEarnings } from "./mv/earnings_by_period";
+import { writeEarningsByPeriod } from "./mv/master";
 import { isPendingVerification, isUpcoming } from "./lib/reservations/predicates";
 import { computePollHash } from "./hygglo";
 import { bookedUnitsOnDate, repairHeldUnits } from "./lib/availability";
@@ -47,6 +50,7 @@ function database() {
       eq:(key:string,value:any)=>{predicates.push(row=>row[key]===value);return selector},
       gte:(key:string,value:any)=>{predicates.push(row=>row[key]>=value);return selector},
       lte:(key:string,value:any)=>{predicates.push(row=>row[key]<=value);return selector},
+      lt:(key:string,value:any)=>{predicates.push(row=>row[key]<value);return selector},
     };
     select?.(selector);return q;
    },collect:async()=>[...rows.values()].filter(r=>r.table===table && predicates.every(predicate=>predicate(r))),take:async(n:number)=>(await q.collect()).slice(0,n),first:async()=>(await q.collect())[0]??null,unique:async()=>{const selected=await q.collect();if(selected.length>1)throw Error('Duplicate unique key');return selected[0]??null}};return q;
@@ -256,6 +260,49 @@ function legacyRevenueFields(row: any, source: ReturnType<typeof booking>, versi
 }
 afterEach(()=>{vi.unstubAllGlobals();vi.unstubAllEnvs();vi.clearAllMocks()});
 describe('real website reservation sync handlers',()=>{
+ it('updates cached monthly and weekly earnings from paid Website revisions and agrees with a source rebuild', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-10-16T12:00:00Z"));
+  try {
+   const { ctx, rows } = database();
+   for (const snapshot of computeEarningsByPeriod({ reservations: [], generatedAt: Date.now() })) {
+    await ctx.db.insert("mv_earnings_by_period", snapshot);
+   }
+   const receipt = { version: 1, currency: 'GBP', complete: true, cashPence: 6123, creditPence: 2000 };
+   const original = booking({ checkoutPaidAt: Date.UTC(2026, 8, 30, 23, 45), rentalRevenue: receipt });
+   const read = (accountSlug: string | null, granularity: "monthly" | "weekly") =>
+    invoke(getEarningsByPeriod, ctx, { accountSlug, granularity, months: 12 });
+   await invoke(upsertSiteBookingsBatch, ctx, { bookings: [original], reconcile: false });
+   expect(await read("dbcinema_web", "monthly")).toEqual([{ period: "2026-10", revenue: 61.23, bookings: 1 }]);
+   expect(await read(null, "weekly")).toEqual([{ period: "2026-W40", revenue: 61.23, bookings: 1 }]);
+   const retained = { ...original, status: 'cancelled', revision: 2, rentalRevenue: { ...receipt, cashPence: 1200, creditPence: 0 } };
+   await invoke(upsertSiteBookingsBatch, ctx, { bookings: [retained], reconcile: false });
+   await invoke(upsertSiteBookingsBatch, ctx, { bookings: [retained, original], reconcile: false });
+   const expected = [{ period: "2026-10", revenue: 12, bookings: 1 }];
+   expect(await read(null, "monthly")).toEqual(expected);
+   const siteCache = [...rows.values()].find(record =>
+    record.table === "mv_earnings_by_period" && record.account === "dbcinema_web" && record.granularity === "monthly");
+   const writerProjection = { account: siteCache.account, granularity: siteCache.granularity,
+    generatedAt: siteCache.generatedAt, basisVersion: siteCache.basisVersion,
+    buckets: [{ period: "2026-10", revenue: 999, bookings: 1 }] };
+   expect(await invoke(writeEarningsByPeriod, ctx, { rows: [
+    { ...writerProjection, basisVersion: 1 },
+    { ...writerProjection, generatedAt: writerProjection.generatedAt - 1 },
+   ] })).toMatchObject({ written: 0 });
+   expect(await read("dbcinema_web", "monthly")).toEqual(expected);
+   await ctx.db.patch(siteCache._id, { basisVersion: undefined, buckets: [{ period: "2026-10", revenue: 999, bookings: 1 }] });
+   // The actual cold reader must use the payment index. This rental begins in 2035.
+   expect(await read("dbcinema_web", "monthly")).toEqual(expected);
+   await invoke(refreshEarnings, ctx, {});
+   expect(await read("dbcinema_web", "monthly")).toEqual(expected);
+   await invoke(adminDeleteSiteBooking, ctx, { externalId: original.id });
+   expect(await read(null, "monthly")).toEqual([]);
+   expect(await read("dbcinema_web", "weekly")).toEqual([]);
+  } finally {
+   vi.useRealTimers();
+  }
+ });
+
  it('projects only verified cash, keeps credit separate and retains cancellation cash without reserving stock', async () => {
   const { ctx, rows } = database();
   const receipt = { version: 1, currency: 'GBP', complete: true, cashPence: 6123, creditPence: 2000 };

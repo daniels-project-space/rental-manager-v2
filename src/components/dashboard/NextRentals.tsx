@@ -9,8 +9,7 @@
  *    dimmed for passed).
  *  - Progressive density: hero > medium (<=2h away) > compact (>2h) > dimmed (passed).
  *  - Action language: "\u2192 PULL" (emerald) above OUT chips, "\u2190 BACK" (amber) above IN chips.
- *  - CSS-variable-driven progress bar: parent sets `--progress` per tick; card body memoized
- *    on a minute-bucketed `now` prop so memo hits across 60s ticks.
+ *  - CSS-variable-driven progress bar updates with the London handover clock.
  *  - Pure CSS (no new deps). Tailwind 4 utility-first; inline styles only for CSS vars.
  */
 
@@ -19,6 +18,7 @@ import { useStableQuery } from "@/lib/dashboard/use-stable-query";
 import { api } from "../../../convex/_generated/api";
 import { useAccount } from "@/lib/account-context";
 import { ACCOUNT_PILL, fmtTime } from "./stat-cards/ActiveDrawer";
+import { calendarMomentMs, rentalCalendarParts } from "@/lib/rental-calendar-time";
 
 // ---------------------------------------------------------------------------
 // Types (mirror the wire shape from getNextRentals — unchanged from v1).
@@ -312,8 +312,7 @@ function InChips({
 }
 
 // ---------------------------------------------------------------------------
-// PickupCard — memoized on minute-bucketed `nowBucket` so it doesn't re-render
-// mid-minute. Inline `--progress` CSS var is the only thing that ticks faster.
+// PickupCard — re-renders when the schedule or displayed timing changes.
 // ---------------------------------------------------------------------------
 
 interface PickupCardProps {
@@ -321,8 +320,7 @@ interface PickupCardProps {
   density: Density;
   progressPct: number; // 0..100
   countdown: string;
-  /** Bucketed minute (Math.floor(now/60000)) — stable memo key. */
-  nowBucket: number;
+  timingUnavailable: boolean;
 }
 
 const PickupCard = memo(function PickupCard({
@@ -330,6 +328,7 @@ const PickupCard = memo(function PickupCard({
   density,
   progressPct,
   countdown,
+  timingUnavailable,
 }: PickupCardProps) {
   const isHero = density === "hero";
   const isPassed = density === "passed";
@@ -361,7 +360,7 @@ const PickupCard = memo(function PickupCard({
     : density === "medium"
     ? "text-2xl"
     : "text-lg";
-  const timeColor = isPassed ? "text-slate-500 line-through" : "text-slate-100";
+  const timeColor = isPassed ? "text-slate-500" : "text-slate-100";
 
   return (
     <div
@@ -406,7 +405,11 @@ const PickupCard = memo(function PickupCard({
             </span>
           ) : isPassed ? (
             <span className="mt-1 text-[11px] text-slate-500 uppercase tracking-wider">
-              completed
+              Scheduled time passed
+            </span>
+          ) : timingUnavailable ? (
+            <span className="mt-1 text-[11px] text-slate-400">
+              {pickup.pickup_time ? "Exact timing unavailable" : "Time not confirmed"}
             </span>
           ) : null}
         </div>
@@ -481,14 +484,9 @@ function EmptyState({ day }: { day: "today" | "tomorrow" }) {
 // Date helpers.
 // ---------------------------------------------------------------------------
 
-function formatHeaderDate(day: "today" | "tomorrow"): string {
-  const d = new Date();
-  if (day === "tomorrow") d.setDate(d.getDate() + 1);
-  // Example: "Wed 15 May"
-  return d.toLocaleDateString("en-GB", {
-    weekday: "short",
-    day: "2-digit",
-    month: "short",
+function formatHeaderDate(date: string) {
+  return new Date(`${date}T00:00:00Z`).toLocaleDateString("en-GB", {
+    weekday: "short", day: "2-digit", month: "short", timeZone: "UTC",
   });
 }
 
@@ -499,42 +497,35 @@ function formatHeaderDate(day: "today" | "tomorrow"): string {
 export function NextRentals() {
   const { activeAccountSlug } = useAccount();
   const [day, setDay] = useState<"today" | "tomorrow">("today");
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const updateClock = () => setNow(Date.now());
+    const id = setInterval(updateClock, 60_000);
+    document.addEventListener("visibilitychange", updateClock);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", updateClock);
+    };
+  }, []);
+  const londonDay = rentalCalendarParts(now).date;
   const data = useStableQuery(api.dashboard.getNextRentals, {
     accountSlug: activeAccountSlug,
     day,
+    _londonDay: londonDay,
   });
-
-  // Live clock: tick every 60s. Bucket for memo stability.
-  const [now, setNow] = useState<Date>(() => new Date());
-  useEffect(() => {
-    const id = setInterval(() => setNow(new Date()), 60_000);
-    return () => clearInterval(id);
-  }, []);
-  const nowBucket = Math.floor(now.getTime() / 60_000);
-
-  // Identify the next-up pickup (first one >= now today; first one tomorrow).
-  const nextUpId = useMemo(() => {
-    if (!data || data.pickups.length === 0) return null;
-    if (day === "tomorrow") return handoverKey(data.pickups[0]);
-    const nowHM = `${String(now.getHours()).padStart(2, "0")}:${String(
-      now.getMinutes(),
-    ).padStart(2, "0")}`;
-    const next = data.pickups.find((p) => (p.pickup_time ?? "23:59") >= nowHM) ?? data.pickups[0];
-    return handoverKey(next);
-  }, [data, now, day]);
-
-  /**
-   * Minutes until the pickup. Negative for already-passed pickups.
-   * Tomorrow pickups always return Infinity (we don't progress-track those).
-   */
-  function minutesUntil(pickupTime: string | null): number {
-    if (!pickupTime) return Number.POSITIVE_INFINITY;
-    if (day === "tomorrow") return Number.POSITIVE_INFINITY;
-    const [hh, mm] = pickupTime.split(":").map(Number);
-    if (!Number.isFinite(hh) || !Number.isFinite(mm)) return Number.POSITIVE_INFINITY;
-    const target = new Date(now);
-    target.setHours(hh, mm, 0, 0);
-    return (target.getTime() - now.getTime()) / 60_000;
+  const targetDate = data?.targetDate ?? (day === "today" ? londonDay :
+    new Date(Date.parse(`${londonDay}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10));
+  const currentMinute = Math.floor(now / 60_000);
+  const scheduledPickups = useMemo(() => (data?.pickups ?? []).map(pickup => {
+    const timestamp = calendarMomentMs(targetDate, pickup.pickup_time);
+    return { pickup, minutes: timestamp === null ? Infinity : timestamp / 60_000 - currentMinute };
+  }), [currentMinute, data, targetDate]);
+  let nextMinutes = Infinity;
+  let nextUpId: string | null = null;
+  for (const { pickup, minutes } of scheduledPickups) {
+    if (minutes < 0 || minutes >= nextMinutes) continue;
+    nextMinutes = minutes;
+    nextUpId = handoverKey(pickup);
   }
 
   /** Density bucket from minutes-until + next-up flag. */
@@ -562,8 +553,8 @@ export function NextRentals() {
 
   /** Human countdown label. */
   function countdownLabel(minutes: number): string {
-    if (day === "tomorrow") return "tomorrow";
     if (!Number.isFinite(minutes)) return "";
+    if (day === "tomorrow") return "tomorrow";
     if (minutes < 0) {
       const past = Math.abs(Math.round(minutes));
       if (past < 60) return `${past}m ago`;
@@ -584,7 +575,7 @@ export function NextRentals() {
     ...(data?.unpairedReturns ?? []),
     ...(data?.pickups.flatMap(p => p.concurrent_returns) ?? []),
   ].map(handoverKey)).size;
-  const headerDate = useMemo(() => formatHeaderDate(day), [day]);
+  const headerDate = formatHeaderDate(targetDate);
 
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
@@ -660,21 +651,20 @@ export function NextRentals() {
           data.unpairedReturns.length === 0 && <EmptyState day={day} />
         ) : (
           <div className="relative ml-1.5 space-y-3 border-l border-emerald-500/20 pl-4">
-            {data.pickups.map((p) => {
-              const key = handoverKey(p);
+            {scheduledPickups.map(({ pickup, minutes }) => {
+              const key = handoverKey(pickup);
               const isNext = key === nextUpId;
-              const minutes = minutesUntil(p.pickup_time);
-              const density = densityFor(isNext, minutes);
+              const density = densityFor(isNext, day === "tomorrow" ? Infinity : minutes);
               const progressPct = progressPctFor(isNext, minutes);
               const countdown = countdownLabel(minutes);
               return (
                 <PickupCard
                   key={key}
-                  pickup={p as Pickup}
+                  pickup={pickup as Pickup}
                   density={density}
                   progressPct={progressPct}
                   countdown={countdown}
-                  nowBucket={nowBucket}
+                  timingUnavailable={!Number.isFinite(minutes)}
                 />
               );
             })}

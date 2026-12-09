@@ -98,6 +98,48 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
         ),
         "Unmatched cards must not repeat names or spill equipment text",
       );
+      if (width === 1505 || width === 390) {
+        await c.evaluate(`(()=>{
+          const row = window.__fixture.rows[1];
+          row.thread_id = 'dbcinema:fixture1';
+          const periods = [
+            ['return', '14:00', 'Sony FX3', 2, -15],
+            ['pickup', '14:30', 'GM Lens', 1, 15],
+            ['pickup', '14:45', 'Light stand', 2, 30],
+          ];
+          window.__fixture.handoffCases = periods.map(([kind, time, name, qty, minutes_away]) => ({
+            thread_id: row.thread_id, account_slug: row.account_slug, renter_name: row.renter_name,
+            kind, time, minutes_away, date: '2026-10-05',
+            items: [qty > 1 ? name + ' ×' + qty : name], gear: [{name, qty, image_url: null}],
+          }));
+          window.__fixture.changed();
+        })()`);
+        await pause(150);
+        const labels = await c.evaluate(`Array.from(document.querySelectorAll('[class*="handoffCard"]'), card => ({
+          label: card.getAttribute('aria-label'), gear: card.querySelector('[class*="handoffEquipment"]')?.textContent,
+          fits: card.scrollWidth <= card.clientWidth + 1 &&
+            card.querySelector('[class*="handoffIdentity"]').getBoundingClientRect().bottom < card.getBoundingClientRect().bottom,
+        }))`);
+        assert.deepEqual(labels, [
+          { label: 'return with Priya Sharma, 14:00, Sony FX3 ×2', gear: 'Sony FX3 ×2', fits: true },
+          { label: 'pickup with Priya Sharma, 14:30, GM Lens', gear: 'GM Lens', fits: true },
+          { label: 'pickup with Priya Sharma, 14:45, Light stand ×2', gear: 'Light stand ×2', fits: true },
+        ]);
+        await c.evaluate(`document.querySelector('[class*="handoffRail"]').scrollIntoView({block:'start'})`);
+        for (const [index, { label }] of labels.entries()) {
+          const findCard = `Array.from(document.querySelectorAll('[class*="handoffCard"]')).find(card => card.getAttribute('aria-label') === ${JSON.stringify(label)})`;
+          await c.evaluate(`${findCard}.scrollIntoView({block:'nearest',inline:'start'})`);
+          await pause(100);
+          fs.writeFileSync(`${process.env.RM_QA_OUTPUT}/handoffs-website-${width}-${index + 1}.png`,
+            Buffer.from((await c.cmd('Page.captureScreenshot')).data, 'base64'));
+          await c.evaluate(`${findCard}.click()`);
+          await pause(150);
+          assert(await c.evaluate(`!!document.querySelector('[aria-label="Conversation with Priya Sharma"]')`));
+          await c.evaluate(`document.querySelector('[aria-label="Close conversation"]').click()`);
+          await pause(100);
+        }
+        proof.push({ stage: 'website-exact', width, labels });
+      }
       assert.equal(
         await c.evaluate(
           `window.__calls.filter(x=>x.name.includes('send')||x.name.includes('apply')).length`,

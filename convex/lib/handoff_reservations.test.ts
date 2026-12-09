@@ -103,6 +103,19 @@ describe("indexed handoff candidates", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("uses the server's London day when the subscription refreshes across midnight", async () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx } = fixture({ reservations: [] });
+      const query = (getNextRentals as any)._handler;
+      vi.setSystemTime(new Date("2026-10-05T22:59:59Z"));
+      expect((await query(ctx, { accountSlug: null, day: "today", _londonDay: "2026-10-05" })).targetDate).toBe("2026-10-05");
+      vi.setSystemTime(new Date("2026-10-05T23:00:00Z"));
+      expect((await query(ctx, { accountSlug: null, day: "today", _londonDay: "2026-10-05" })).targetDate).toBe("2026-10-06");
+      expect((await query(ctx, { accountSlug: null, day: "tomorrow", _londonDay: "2026-10-06" })).targetDate).toBe("2026-10-07");
+    } finally { vi.useRealTimers(); }
+  });
+
   it.runIf(!!process.env.RM_HANDOFF_SOURCE_SNAPSHOT)("matches captured production output across both days and all accounts", async () => {
     const snapshot = JSON.parse(fs.readFileSync(process.env.RM_HANDOFF_SOURCE_SNAPSHOT!, "utf8"));
     const before = JSON.parse(fs.readFileSync(process.env.RM_HANDOFF_BEFORE_RESULTS!, "utf8"));
