@@ -3,16 +3,18 @@ import { readFullInventory } from "./lib/inventory_read";
 import { websiteCaseView, type WebsiteCaseRow } from "./lib/websiteCases";
 import { loadHandoffReservations } from "./lib/handoff_reservations";
 import { listingDisplayName, shortItemName, shortListingTitle } from "./lib/item_display_name";
-import { query, type QueryCtx, internalQueryOf } from "./owner_functions";
+import { query, type QueryCtx, internalQueryOf, requireOwner } from "./owner_functions";
 import { v } from "convex/values";
 import { infoPoolEnabledAccounts } from "./lib/feature_flags_helper";
 import type { Doc } from "./_generated/dataModel";
 import { websiteCalendarPeriods, websiteWindowUnits } from "./lib/reservations/itemUnits";
+import { reservationOuterHandover, websiteHireWindows } from "./lib/website_handover";
 import {
   dedupByLogicalRental,
   dedupKey,
   effectiveDate,
   isConfirmedWithDates,
+  isInventoryCommittedWithDates,
   isOngoing,
   isPaidWithV1Legacy,
   isPendingVerification,
@@ -65,8 +67,44 @@ import {
 import { loadMonthlyVerificationLosses } from "./lib/monthly_verification";
 import { countPlatformFallout } from "./lib/platform_fallout";
 
+function activeRentalKind(row: Doc<"reservations">, today: string, time: string) {
+  if (!isConfirmedWithDates(row)) return null;
+  if (row.account_slug === "dbcinema_web" && row.booking_status) {
+    if (row.booking_status === "active") return "ongoing";
+    if (row.booking_status !== "confirmed") return null;
+    const handover = reservationOuterHandover(row);
+    return handover.return_date && handover.return_date >= today ? "upcoming" : null;
+  }
+  if (pickupIsUpcoming(row, today, time)) return "upcoming";
+  return isOngoing(row, today) ? "ongoing" : null;
+}
+
+function websiteHandoverAttention(
+  row: Doc<"reservations">,
+  handover: ReturnType<typeof reservationOuterHandover>,
+  today: string,
+  time: string,
+) {
+  if (row.account_slug !== "dbcinema_web" || !["confirmed", "active"].includes(row.booking_status ?? "")) return null;
+  const isOut = row.booking_status === "active";
+  const day = isOut ? handover.return_date : handover.pickup_date;
+  const clock = isOut ? handover.return_time : handover.pickup_time;
+  const passed = day && (day < today || (day === today && clock && clock < time));
+  if (!passed) return null;
+  return isOut ? "return_not_recorded" : "pickup_not_recorded";
+}
+
+async function loadUnreturnedWebsiteRentals(ctx: QueryCtx, accountSlug: string | null) {
+  if (accountSlug && accountSlug !== "dbcinema_web") return [];
+  // Website writes DELIVERED only after collection. This indexed lane keeps
+  // genuinely unreturned gear visible after every scheduled date window closes.
+  const candidates = await takeRentalHeadlineWindow(ctx.db.query("reservations").withIndex("by_account_order_step_start", q =>
+    q.eq("account_slug", "dbcinema_web").eq("order_step", "DELIVERED")), "collected Website rentals");
+  return candidates.filter(row => row.booking_status === "active" && isConfirmedWithDates(row));
+}
+
 /** Apply the dashboard's logical-rental grouping and active-date rules in one place. */
-function groupActiveRentals<T extends ReservationRow>(rows: T[], today: string, time: string) {
+function groupActiveRentals<T extends Doc<"reservations">>(rows: T[], today: string, time: string) {
   const confirmedWithDates = rows.filter((r) => isConfirmedWithDates(r));
   const groupId = logicalGroupIds(confirmedWithDates);
   const groups = new Map<string, T[]>();
@@ -100,10 +138,13 @@ function groupActiveRentals<T extends ReservationRow>(rows: T[], today: string, 
     } as T;
   });
 
-  const upcoming = (row: ReservationRow) =>
-    isConfirmedWithDates(row) && pickupIsUpcoming(row, today, time);
-  const upcomingRows = merged.filter(upcoming);
-  const ongoingRows = merged.filter((row) => isOngoing(row, today) && !upcoming(row));
+  const upcomingRows: T[] = [];
+  const ongoingRows: T[] = [];
+  for (const row of merged) {
+    const kind = activeRentalKind(row, today, time);
+    if (kind === "ongoing") ongoingRows.push(row);
+    if (kind === "upcoming") upcomingRows.push(row);
+  }
   return { ongoingRows, upcomingRows };
 }
 
@@ -254,36 +295,6 @@ export function buildItemTilesShared(args: {
     }
   });
   return Array.from(counts.values());
-}
-
-/** Use the calendar's recorded periods for the two outer handovers. */
-function activeRentalHandover(row: Doc<"reservations">) {
-  const saved = {
-    pickup_date: row.pickup_date ?? row.start_date ?? null,
-    pickup_time: row.pickup_time ?? null,
-    return_date: row.return_date ?? row.end_date ?? null,
-    return_time: row.return_time ?? null,
-    pickup_method: row.pickup_method ?? null,
-    return_method: row.return_method ?? null,
-  };
-  if (row.account_slug !== "dbcinema_web") return saved;
-  if (row.site_item_windows === undefined) return { ...saved, website_handover_period_count: null };
-
-  const periods = websiteCalendarPeriods(row);
-  if (!periods.length) return { ...saved, pickup_time: null, return_time: null, website_handover_period_count: 0 };
-
-  const pickupDate = periods.map(period => period.pickup_date!).sort()[0];
-  const returnDate = periods.map(period => period.return_date!).sort().at(-1)!;
-  const pickupTimes = periods.filter(period => period.pickup_date === pickupDate).map(period => period.pickup_time).sort();
-  const returnTimes = periods.filter(period => period.return_date === returnDate).map(period => period.return_time).sort();
-  return {
-    ...saved,
-    pickup_date: pickupDate,
-    pickup_time: pickupTimes.every(Boolean) ? pickupTimes[0] ?? null : null,
-    return_date: returnDate,
-    return_time: returnTimes.every(Boolean) ? returnTimes.at(-1) ?? null : null,
-    website_handover_period_count: periods.length,
-  };
 }
 
 /** Website kit parts may share one listing ID, so the listing mirror cannot describe the physical allocation. */
@@ -667,6 +678,7 @@ export const getStatsDrawerData = query({
       activeByEndDate,
       activeByReturnDate,
       websiteRevenueWindow,
+      websiteUnreturned,
     ] = await Promise.all([
       reservationsByStatusAndEffectiveDate("confirmed", projectionStart),
       reservationsByStatusAndEffectiveDate("completed", projectionStart, monthEnd),
@@ -680,6 +692,7 @@ export const getStatsDrawerData = query({
         q.eq("status", "confirmed").gte("return_date", activeToday),
       ).collect(),
       loadWebsiteMonthlyRows(ctx, projectionStart, monthEnd, accountSlug),
+      loadUnreturnedWebsiteRentals(ctx, accountSlug),
     ]);
     // `isOngoing` uses displayReturnDate (return_date ?? end_date), while
     // `isUpcoming` uses displayPickupDate (pickup_date ?? start_date). These
@@ -910,29 +923,16 @@ export const getStatsDrawerData = query({
         r.end_date !== undefined,
     );
 
-    // Active = ongoing + upcoming (from confirmed set).
-    // ongoing = gear is out today or overdue (start has happened); upcoming =
-    // gear not yet picked up (start is future). We deliberately drop the
-    // end>=today constraint on ongoing so DELIVERED rentals whose end_date
-    // has passed but owner hasn't yet marked RETURNED still appear as
-    // ongoing/overdue — mirrors Hygglo's filter=future bucket.
+    // Keep an overdue Website handover in this operational view without
+    // broadening the separately indexed revenue or stock-conflict windows.
     type ResRow = typeof allRes[number];
     const dedupRes = <T extends ResRow>(arr: T[]): T[] => dedupByLogicalRental(arr);
-
-    const isActiveUpcoming = (r: ResRow): boolean =>
-      isConfirmedWithDates(r) && pickupIsUpcoming(r, activeToday, activeTime);
-    const isActiveOngoing = (r: ResRow): boolean =>
-      isOngoing(r, activeToday) && !isActiveUpcoming(r);
-    const ongoingRentals = allRes.filter((r) => isActiveOngoing(r as ResRow));
-    const upcomingRentals = allRes.filter((r) => isActiveUpcoming(r as ResRow));
+    const activeCandidates = mergeConfirmedHeadlineWindows([confirmedWithDates, websiteUnreturned]);
 
     // "Paid" = live (not cancelled/declined/obsolete). Revenue candidate pool.
     const paidRes = allRes.filter(
       (r) => r.status !== "cancelled" && r.status !== "declined" && !r.is_obsolete,
     );
-
-    const ongoingUniq = dedupRes(ongoingRentals);
-    const upcomingUniq = dedupRes(upcomingRentals);
 
     // ── Logical-rental merge (DISPLAY/COUNT only) ───────────────────────────
     // Contiguous same-renter + same-item bookings collapse into ONE "large
@@ -940,7 +940,7 @@ export const getStatsDrawerData = query({
     // members' £ summed. Earnings/revenue rollups elsewhere stay on RAW rows so
     // totals never change — only the rental COUNT collapses.
     const { ongoingRows: ongoingGroupRows, upcomingRows: upcomingGroupRows } =
-      groupActiveRentals(confirmedWithDates, activeToday, activeTime);
+      groupActiveRentals(activeCandidates, activeToday, activeTime);
 
     // Monthly confirmed bookings (deduped) — confirmed status only, used for the
     // "still going" segments (done-via-date / active / upcoming).
@@ -1523,6 +1523,8 @@ export const getStatsDrawerData = query({
           }>
         | undefined;
       const websiteKit = websiteActiveKit(r);
+      const handover = reservationOuterHandover(r);
+      const websiteHandover = { ...handover, website_handover_attention: websiteHandoverAttention(r, handover, activeToday, activeTime) };
       const useHygglo = !websiteKit && Array.isArray(hyggloItemsRaw) && hyggloItemsRaw.length > 0;
       if (useHygglo) {
         // INSURANCE already filtered at poll time but defensive-filter here too.
@@ -1629,7 +1631,7 @@ export const getStatsDrawerData = query({
           account_slug: r.account_slug ?? "",
           start_date: r.start_date ?? null,
           end_date: r.end_date ?? null,
-          ...activeRentalHandover(r),
+          ...websiteHandover,
           items: hItems.map((i) => i.name),
           photo_url: master_image_url_h,
           master_image_url: master_image_url_h,
@@ -1706,7 +1708,7 @@ export const getStatsDrawerData = query({
         account_slug: r.account_slug ?? "",
         start_date: r.start_date ?? null,
         end_date: r.end_date ?? null,
-        ...activeRentalHandover(r),
+        ...websiteHandover,
         items: (r.items ?? []).map((i) => i.item_name),
         photo_url: null,
         master_image_url: null,
@@ -1738,10 +1740,8 @@ export const getStatsDrawerData = query({
     // at status="pending_review" and are disjoint, but we filter pendingTracked
     // by dedupKey against the already-listed ongoing/upcoming to prevent a
     // double-render in that transient overlap window.
-    const listedKeys = new Set<string>([
-      ...ongoingUniq.map((r) => dedupKey(r as ResRow)),
-      ...upcomingUniq.map((r) => dedupKey(r as ResRow)),
-    ]);
+    const listedKeys = new Set(dedupRes(activeCandidates.filter(r => activeRentalKind(r, activeToday, activeTime)))
+      .map(row => dedupKey(row)));
     const pendingForList = pendingTracked.filter(
       (r) => !listedKeys.has(dedupKey(r as ResRow)),
     );
@@ -1838,6 +1838,7 @@ export const getStatsDrawerData = query({
         );
     const checkedAt = reuseWeeklyFallout ? falloutCheckedAt : now.getTime();
     const monthly = {
+      month: monthKey,
       current_earnings: Math.round(monthTotal * 100) / 100,
       confirmed_revenue: Math.round(monthBookedRevenue * 100) / 100,
       projected: monthProjection.projected,
@@ -2260,7 +2261,9 @@ export const getStatsDrawerData = query({
     // and r.items[].item_name is the raw Hygglo listing title that
     // matches nothing canonical.
     const heldNowByItemId = new Map<string, number>();
-    for (const r of ongoingRentals) {
+    for (const r of allRes) {
+      // Availability continues to use scheduled occupancy windows.
+      if (!isOngoing(r, activeToday) || pickupIsUpcoming(r, activeToday, activeTime)) continue;
       const expanded = (r as { expanded_items?: Array<{ item_id: string; qty: number }> }).expanded_items;
       const resolved = (r as { resolved_items?: Array<{ item_id: string; qty?: number }> }).resolved_items;
       const source: Array<{ item_id: string; qty?: number }> =
@@ -2702,6 +2705,8 @@ export const getNextRentals = query({
   args: {
     accountSlug: v.union(v.string(), v.null()),
     day: v.union(v.literal("today"), v.literal("tomorrow")),
+    // Resubscribe at London midnight. The query still derives its day server-side.
+    _londonDay: v.optional(v.string()),
   },
   handler: async (ctx, { accountSlug, day }) => {
     const businessToday = londonToday();
@@ -3162,6 +3167,7 @@ export const __service_getRentalVolumeByCategory = internalQueryOf(getRentalVolu
 
 // Privileged caller counterpart; shares the original handler and validators.
 type PendingReviewHeadlineStats = {
+  month: string;
   count: number;
   value_gbp: number;
   month_value_gbp: number;
@@ -3190,10 +3196,10 @@ type PendingReviewHeadlineStats = {
 async function loadPendingReviewHeadlineStats(
   ctx: QueryCtx,
   accountSlug: string | null,
+  now: Date = new Date(),
 ): Promise<PendingReviewHeadlineStats> {
-  const now = new Date();
   const today = londonToday();
-  const monthKey = today.slice(0, 7);
+  const monthKey = now.toISOString().slice(0, 7);
   const dashCutoffDate = new Date(now);
   dashCutoffDate.setDate(now.getDate() - 365);
   const dashCutoff = dashCutoffDate.toISOString().slice(0, 10);
@@ -3280,6 +3286,7 @@ async function loadPendingReviewHeadlineStats(
     .reduce((sum, row) => sum + netOf(row), 0);
 
   return {
+    month: monthKey,
     count: rentals.length,
     value_gbp: Math.round(value * 100) / 100,
     month_value_gbp: Math.round(monthValue * 100) / 100,
@@ -3297,19 +3304,22 @@ async function loadPendingReviewHeadlineStats(
 async function loadRentalHeadlineStats(
   ctx: QueryCtx,
   accountSlug: string | null,
+  now: Date = new Date(),
 ) {
-    useReservationReadModel(ctx);
-  const now = new Date();
+  useReservationReadModel(ctx);
   const today = londonToday();
   const time = londonTime(now);
-  const [year, monthNumber] = today.split("-").map(Number);
-  const monthKey = today.slice(0, 7);
+  // Rental handovers use London time. The reporting month matches the
+  // UTC-based stats drawer and lifetime chart.
+  const revenueToday = now.toISOString().slice(0, 10);
+  const [year, monthNumber] = revenueToday.split("-").map(Number);
+  const monthKey = revenueToday.slice(0, 7);
   const monthEnd = new Date(Date.UTC(year, monthNumber, 0)).toISOString().slice(0, 10);
   const projectionStart = new Date(Date.UTC(year, monthNumber - 4, 1)).toISOString().slice(0, 10);
   // The KPI needs current/ongoing and future rentals plus the short recent
   // history used by month projection. Never scan every confirmed reservation:
   // each indexed date window is capped, and overlap is removed by reservation id.
-  const confirmedWindows = await Promise.all([
+  const confirmedWindowsRead = Promise.all([
     takeRentalHeadlineWindow(accountSlug
       ? ctx.db.query("reservations").withIndex("by_account_status_end_date", (q) =>
           q.eq("account_slug", accountSlug).eq("status", "confirmed").gte("end_date", today))
@@ -3331,6 +3341,7 @@ async function loadRentalHeadlineStats(
       : ctx.db.query("reservations").withIndex("by_status_start_date", (q) =>
           q.eq("status", "confirmed").gte("start_date", projectionStart)), "confirmed start_date"),
   ]);
+  const [confirmedWindows, websiteUnreturned] = await Promise.all([confirmedWindowsRead, loadUnreturnedWebsiteRentals(ctx, accountSlug)]);
   const allConfirmedRows = mergeConfirmedHeadlineWindows(confirmedWindows);
   const pendingReviewStats = {
     count: 0,
@@ -3365,7 +3376,7 @@ async function loadRentalHeadlineStats(
     ? confirmedRows.filter((row) => row.account_slug === accountSlug)
     : confirmedRows;
   const { ongoingRows, upcomingRows } = groupActiveRentals(
-    scopedConfirmed,
+    mergeConfirmedHeadlineWindows([scopedConfirmed, websiteUnreturned]),
     today,
     time,
   );
@@ -3402,16 +3413,14 @@ async function loadRentalHeadlineStats(
   }
   const projectionRows = Array.from(monthRowsById.values());
   const monthly = realisedMonthRevenue(projectionRows, monthKey, accountSlug);
-  const projectionInputs = rentalMonthProjectionInputs(projectionRows, today, accountSlug);
+  const projectionInputs = rentalMonthProjectionInputs(projectionRows, revenueToday, accountSlug);
   const projection = projectCurrentMonth(projectionInputs);
   const remainingDays = projectionInputs.daysInMonth - projectionInputs.daysElapsed;
-  // `today` comes from londonToday(); a host-local clock here could shift
-  // revenue pacing a day early or late around midnight in London.
-  const elapsedCalendarDays = Number(today.slice(-2));
+  const elapsedCalendarDays = Number(revenueToday.slice(-2));
   const earnedThisMonth = monthly.rentals
     .filter((row) => {
       const date = effectiveDate(row);
-      return date !== undefined && date <= today && isPostPickupRental(row);
+      return date !== undefined && date <= revenueToday && isPostPickupRental(row);
     })
     .reduce((sum, row) => sum + netOf(row), 0);
   const claimRows = accountSlug
@@ -3431,6 +3440,7 @@ async function loadRentalHeadlineStats(
     ...upcomingRows.map((row) => ({ row, kind: "upcoming" as const }))]
     .map(({ row, kind }) => {
       const websiteKit = websiteActiveKit(row);
+      const handover = reservationOuterHandover(row);
       const rowAny = row as typeof row & { hygglo_items?: Array<{ name?: string; qty?: number }> };
       const names = Array.isArray(rowAny.hygglo_items)
         ? rowAny.hygglo_items.filter((item) => item?.name && !/insurance/i.test(item.name)).map((item) =>
@@ -3444,7 +3454,8 @@ async function loadRentalHeadlineStats(
         account_slug: row.account_slug ?? "",
         start_date: row.start_date ?? null,
         end_date: row.end_date ?? null,
-        ...activeRentalHandover(row),
+        ...handover,
+        website_handover_attention: websiteHandoverAttention(row, handover, today, time),
         items: names,
         item_names_summary: summary,
         item_image_tiles: [] as Array<{ image_url: string; name: string; names_in_group: string[]; qty: number }>,
@@ -3475,6 +3486,7 @@ async function loadRentalHeadlineStats(
       rentals: activeRentals,
     },
     monthly: {
+      month: monthKey,
       confirmed_revenue: confirmedRevenue,
       pending_review_value_gbp: pendingReviewStats.month_value_gbp,
       projected: projection.projected,
@@ -3497,9 +3509,10 @@ async function loadRentalHeadlineStats(
 export const getRentalHeadlineStats = query({
   args: { accountSlug: v.union(v.string(), v.null()) },
   handler: async (ctx, { accountSlug }) => {
+    const now = new Date();
     const [headline, pending] = await Promise.all([
-      loadRentalHeadlineStats(ctx, accountSlug),
-      loadPendingReviewHeadlineStats(ctx, accountSlug),
+      loadRentalHeadlineStats(ctx, accountSlug, now),
+      loadPendingReviewHeadlineStats(ctx, accountSlug, now),
     ]);
     return {
       ...headline,
@@ -3553,7 +3566,7 @@ export const getActiveVerificationStates = query({
         reservationId,
         pending: true as const,
         website: row.account_slug === "dbcinema_web" ? {
-          ...activeRentalHandover(row),
+          ...reservationOuterHandover(row),
           ...(kit ?? {}),
           site_verification: verification ? {
             approved: verification.approved,
@@ -3563,6 +3576,34 @@ export const getActiveVerificationStates = query({
         } : null,
       };
     }));
+  },
+});
+
+/** Related bookings are owner-only presentation data. Each booking keeps its own actions. */
+export const getActiveWebsiteBookingGroups = query({
+  args: { reservationIds: v.array(v.id("reservations")) },
+  handler: async (ctx, { reservationIds }) => {
+    await requireOwner(ctx, true);
+    if (reservationIds.length > ACTIVE_RENTAL_DRAWER_LIMIT * 2) throw Error("Too many Website bookings");
+    const rows = await Promise.all([...new Set(reservationIds)].map(id => ctx.db.get(id)));
+    type Group = { account: string; ids: Doc<"reservations">["_id"][]; windows: ReturnType<typeof websiteHireWindows> };
+    let groups: Group[] = [];
+    const countedBookings = new Set<string>();
+    for (const row of rows) {
+      if (!row || row.account_slug !== "dbcinema_web" || !row.hygglo_order_id || countedBookings.has(row.hygglo_order_id) ||
+        !["confirmed", "active", "pending_verification"].includes(row.booking_status ?? "") || !isInventoryCommittedWithDates(row)) continue;
+      const account = row.site_verification?.accountId;
+      if (!account) continue;
+      const windows = websiteHireWindows(row);
+      if (!windows.length) continue;
+      countedBookings.add(row.hygglo_order_id);
+      const matches = groups.filter(group => group.account === account && windows.some(a =>
+        group.windows.some(b => a.start < b.end && b.start < a.end)));
+      const merged = new Set(matches);
+      groups = groups.filter(group => !merged.has(group));
+      groups.push({ account, ids: [...matches.flatMap(group => group.ids), row._id], windows: [...matches.flatMap(group => group.windows), ...windows] });
+    }
+    return groups.filter(group => group.ids.length > 1).map(group => group.ids);
   },
 });
 

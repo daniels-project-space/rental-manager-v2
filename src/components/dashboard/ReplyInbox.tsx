@@ -4602,56 +4602,25 @@ export function ReplyInbox() {
         account_slug?: string | null;
         renter_name: string;
         items: string[];
+        gear?: Array<{ name: string; qty: number; image_url: string | null }>;
         kind: "pickup" | "return";
         date: string;
         time: string;
         minutes_away: number;
       }>
     | undefined;
-  const dbHandoffs = dbCinemaRows
-    .filter((tile) =>
-      ["confirmed", "active", "ongoing", "returned", "completed"].includes(
-        (tile.booking_status ?? tile.status ?? "").toLowerCase(),
-      ),
-    )
-    .flatMap((tile) =>
-      [
-        { timestamp: tile.start_at, kind: "pickup" as const },
-        { timestamp: tile.end_at, kind: "return" as const },
-      ].flatMap(({ timestamp, kind }) => {
-        if (!timestamp) return [];
-        const minutes = Math.round((timestamp - now) / 60_000);
-        if (Math.abs(timestamp - now) > 3_600_000) return [];
-        const when = new Date(timestamp);
-        return [
-          {
-            thread_id: tile.thread_id,
-            account_slug: "dbcinema_web",
-            renter_name: tile.renter_name,
-            items: tile.items.map((item) => item.name),
-            kind,
-            date: when.toLocaleDateString("en-GB", {
-              day: "numeric",
-              month: "short",
-            }),
-            time: when.toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-            }),
-            minutes_away: minutes,
-          },
-        ];
-      }),
-    );
   const stateIds=[...new Set([...(queue??[]).map(t=>t.thread_id),...dbCinemaRows.map(t=>t.thread_id),...emailRows.map(t=>t.thread_id),...(handoffs??[]).flatMap(h=>h.thread_id?[h.thread_id]:[]),...(openId?[openId]:[])])].sort();
   const remoteHidden=useQuery(threadStateRef,{thread_ids:stateIds}) as Record<string,number|null>|undefined;
   const watermark=(id:string)=>Math.max(hiddenThrough[id]??-1,remoteHidden?.[id]??-1);
   const rawRows=[...(queue??[]),...dbCinemaRows,...emailRows].map(t=>applyReplyReceipt(withPortrait(t),replyReceipts[t.thread_id]));
   const isHidden=(t:ReplyTileData)=>threadHidden(t,watermark(t.thread_id)<0?null:watermark(t.thread_id));
-  const currentHandoffs = [...(handoffs ?? []), ...dbHandoffs]
+  const currentHandoffs = (handoffs ?? [])
     .filter(entry=>{if(!entry.thread_id)return true;const row=rawRows.find(t=>t.thread_id===entry.thread_id);return row?!isHidden(row):watermark(entry.thread_id)<0;})
     .filter((entry) => !accountFilter || entry.account_slug === accountFilter)
-    .filter((entry,index,all)=>all.findIndex(other=>other.thread_id===entry.thread_id&&other.kind===entry.kind)===index);
+    .filter((entry,index,all)=>all.findIndex(other=>
+      other.thread_id===entry.thread_id&&other.kind===entry.kind&&
+      (entry.account_slug!=="dbcinema_web"||other.date===entry.date&&other.time===entry.time)
+    )===index);
   const [mounted, setMounted] = useState(false);
   // Default to "To reply" so chats I already answered (owner spoke last) DON'T
   // clutter the view — only new requests + renters waiting on me.
@@ -4959,9 +4928,9 @@ export function ReplyInbox() {
                     <strong>Next 60 min</strong>
                     <small className={styles.handoffCount}>
                       {currentHandoffs.length}{" "}
-                      {currentHandoffs.length === 1 ? "rental" : "rentals"}
+                      {currentHandoffs.length === 1 ? "handover" : "handovers"}
                     </small>
-                    <p>Rentals within 1 hour before or after.</p>
+                    <p>Handovers within 1 hour before or after.</p>
                   </div>
                 </div>
                 <div className={styles.handoffs}>
@@ -4969,7 +4938,9 @@ export function ReplyInbox() {
                     const row = all.find(
                       (candidate) => candidate.thread_id === h.thread_id,
                     );
-                    const gear = row?.requested_items?.[0] ?? row?.items[0];
+                    const exactGear = h.gear?.[0];
+                    const gear = exactGear ? undefined : row?.requested_items?.[0] ?? row?.items[0];
+                    const equipment = h.items.join(", ");
                     return (
                       <button
                         type="button"
@@ -4984,19 +4955,19 @@ export function ReplyInbox() {
                           }
                         }}
                         className={styles.handoffCard}
-                        aria-label={`${h.kind} with ${h.renter_name}`}
+                        aria-label={`${h.kind} with ${h.renter_name}${h.gear?.length ? `, ${h.time}, ${equipment}` : ""}`}
                         title={h.renter_name}
                       >
                         <div className={styles.handoffGear}>
                           <ItemImage
                             item={{
                               name:
+                                exactGear?.name ??
                                 gear?.name ??
                                 h.items[0] ??
                                 "Requested equipment",
-                              qty: gear?.qty ?? 1,
-                              image_url:
-                                gear?.image_url ?? row?.image_url ?? null,
+                              qty: exactGear?.qty ?? gear?.qty ?? 1,
+                              image_url: exactGear ? exactGear.image_url : gear?.image_url ?? row?.image_url ?? null,
                               image_urls: gear?.image_urls,
                             }}
                           />
@@ -5019,6 +4990,7 @@ export function ReplyInbox() {
                                 ? `${h.minutes_away}m`
                                 : `${-h.minutes_away}m ago`}
                           </span><time>{h.time}</time></div>
+                          {row && h.gear?.length ? <span className={styles.handoffEquipment} title={equipment}>{equipment}</span> : null}
                           <div className={styles.handoffIdentity}>
                             {row?.renter_image_url && (
                               <img

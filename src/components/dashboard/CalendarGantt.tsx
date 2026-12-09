@@ -1,9 +1,10 @@
 "use client";
 import styles from "./CalendarGantt.module.css";
-import { rentalCalendarTimestamp } from "../../lib/rental-calendar-time";
+import { calendarMomentMs } from "../../lib/rental-calendar-time";
 import { uniqueCalendarThumbnails } from "../../lib/calendar-thumbnails";
 type CalendarClockStatus = "confirmed" | "approximate" | "reported" | "missing";
 import WebsiteVerificationPanel from "./WebsiteVerificationPanel";
+import WebsiteDeliveryDetails, { websiteHandoverMethod } from "./WebsiteDeliveryDetails";
 import type { WebsiteVerification } from "../../../convex/lib/websiteVerification";
 import { websiteVerificationLabel } from "../../lib/websiteVerificationLabel";
 import React, { useEffect, useLayoutEffect, useState, useCallback, useRef } from "react";
@@ -232,15 +233,6 @@ function orderStepLabel(step: string | null): string {
 
 interface ResItem { name: string; image: string | null; qty: number; }
 
-function calendarMomentMs(day: string | null | undefined, time: string | null): number | null {
-  if (!day || !time) return null;
-  try {
-    return rentalCalendarTimestamp(day, time.slice(0, 5));
-  } catch {
-    // An ambiguous daylight-saving clock must not invent an exact moment.
-    return null;
-  }
-}
 interface ResRow {
   reservationId: string;
   /** All source reservation IDs collapsed into this one logical calendar row. */
@@ -252,6 +244,18 @@ interface ResRow {
   width: number;
   ongoing: boolean;
   memberCount: number;     // # of bookings merged into this one logical rental
+}
+
+export function websiteCalendarTiming(
+  block: Pick<Block, "start_date" | "end_date" | "return_date" | "pickup_time" | "return_time">,
+  nowMs: number,
+) {
+  const pickupMs = calendarMomentMs(block.start_date, block.pickup_time);
+  const returnMs = calendarMomentMs(block.return_date ?? block.end_date, block.return_time);
+  const progress = pickupMs !== null && returnMs !== null && pickupMs <= nowMs && nowMs < returnMs
+    ? Math.min(99, Math.round(100 * (nowMs - pickupMs) / (returnMs - pickupMs)))
+    : null;
+  return { pickupMs, returnMs, progress };
 }
 
 /** Collapse the item-centric gantt payload into one row per reservation, so a
@@ -470,14 +474,17 @@ interface BarProps {
 // One time-accurate bar per reservation. Left stripe = account color, fill =
 // status, glow + dot = ongoing. The bar physically ends at the return time.
 function ReservationBar({ row, height, isNext, isFocused, onSelect, liveProgress, today, nowMs, weekStart, viewportLeft, viewportRight }: BarProps) {
-  const { block, acc, ongoing } = row;
+  const { block, acc } = row;
   // DB Cinema Web rentals read as a distinct emerald bar (not the status palette)
   // so the website channel is unmistakable in the calendar.
   const isWeb = block.account_slug === "dbcinema_web";
   const ss = isWeb
     ? { bg: "rgba(16,185,129,0.20)", border: "#10b981", text: "#34d399" }
     : statusStyle(block.order_step);
-  const showProgress = block.order_step === "DELIVERED" && liveProgress !== null && liveProgress < 100;
+  const websiteTiming = isWeb ? websiteCalendarTiming(block, nowMs) : null;
+  const progress = websiteTiming ? websiteTiming.progress : liveProgress;
+  const showProgress = block.order_step === "DELIVERED" && progress !== null && progress < 100;
+  const ongoing = row.ongoing && (!websiteTiming || websiteTiming.progress !== null);
   const hasRenter = !!block.renter_name && block.renter_name.trim() !== "" && block.renter_name.trim() !== "?";
   const renterLabel = hasRenter ? block.renter_name!.trim() : orderStepLabel(block.order_step);
   const pickup = block.pickup_time ? block.pickup_time.slice(0, 5) : null;
@@ -486,10 +493,9 @@ function ReservationBar({ row, height, isNext, isFocused, onSelect, liveProgress
   // next-upcoming pulse and the status "ongoing" glow.
   const pickupDay = block.start_date;
   const returnDay = block.return_date ?? block.end_date;
-  // Glow only for a pickup/return that is TODAY and still AHEAD — once its
-  // moment (time, or end-of-day if no time) passes, the glow stops (Daniel).
-  const pickupMs = calendarMomentMs(pickupDay, block.pickup_time || "23:59");
-  const returnMs = calendarMomentMs(returnDay, block.return_time || "23:59");
+  // Website indicators require the recorded time. Legacy rows keep their end-of-day fallback.
+  const pickupMs = websiteTiming ? websiteTiming.pickupMs : calendarMomentMs(pickupDay, block.pickup_time || "23:59");
+  const returnMs = websiteTiming ? websiteTiming.returnMs : calendarMomentMs(returnDay, block.return_time || "23:59");
   const pickupToday = pickupDay === today && pickupMs != null && pickupMs > nowMs;
   const returnToday = returnDay === today && returnMs != null && returnMs > nowMs;
   const todayEvent = pickupToday || returnToday;
@@ -509,7 +515,7 @@ function ReservationBar({ row, height, isNext, isFocused, onSelect, liveProgress
     block.start_date ? `${block.start_date} → ${block.return_date ?? block.end_date}` : null,
     pickup ? `pickup ${pickup}` : null,
     ret ? `return ${ret}` : null,
-    ongoing ? "ONGOING" : null,
+    ongoing ? (isWeb ? "SCHEDULED WINDOW" : "ONGOING") : null,
     row.memberCount > 1 ? `${row.memberCount} bookings merged into one rental` : null,
   ].filter(Boolean).join(" • ");
 
@@ -551,7 +557,7 @@ function ReservationBar({ row, height, isNext, isFocused, onSelect, liveProgress
       {showProgress && (
         <div
           className="absolute left-0 bottom-0 h-0.5 rounded-full"
-          style={{ width: `${Math.min(100, liveProgress ?? 0)}%`, background: "linear-gradient(90deg, #3b82f6, #10b981)" }}
+          style={{ width: `${progress}%`, background: "linear-gradient(90deg, #3b82f6, #10b981)" }}
         />
       )}
     </div>
@@ -598,15 +604,15 @@ function BlockDetail({ block, items, accent, nowMs, onClose }: { block: Block; i
     ["Status", isWebsite && !["DELIVERED","REVIEWED"].includes(block.order_step ?? "") ? websiteVerificationLabel(block.site_verification) : orderStepLabel(block.order_step)],
     ["Renter", block.renter_name && block.renter_name !== "?" ? block.renter_name : "—"],
     // Effective (negotiated) return so an extended rental's detail matches its bar.
-    ["↑ Out", [fmtDay(block.start_date), block.pickup_time?.slice(0, 5), fmtMethod(block.pickup_method)].filter(Boolean).join(" · ") || null],
-    ["↓ Back", [fmtDay(returnDay), block.return_time?.slice(0, 5), fmtMethod(block.return_method)].filter(Boolean).join(" · ") || null],
+    ["↑ Out", [fmtDay(block.start_date), block.pickup_time?.slice(0, 5), (isWebsite ? websiteHandoverMethod(block.pickup_method, "out") : fmtMethod(block.pickup_method))].filter(Boolean).join(" · ") || null],
+    ["↓ Back", [fmtDay(returnDay), block.return_time?.slice(0, 5), (isWebsite ? websiteHandoverMethod(block.return_method, "back") : fmtMethod(block.return_method))].filter(Boolean).join(" · ") || null],
     isWebsite
       ? ["Schedule", scheduledReturnMs !== null && scheduledReturnMs <= nowMs ? "Scheduled return passed" : null]
       : ["Progress", block.progress_percent != null ? `${block.progress_percent}%` : null],
   ];
   return (
     <div
-      className={`absolute bottom-4 right-4 z-30 rounded-xl p-4 shadow-2xl w-[330px] max-h-[70%] overflow-auto ${styles.detail}`}
+      className={`absolute bottom-4 right-4 z-50 rounded-xl p-4 shadow-2xl w-[330px] max-h-[70%] overflow-auto ${styles.detail}`}
       style={{
         background: "rgba(14,17,28,0.99)",
         border: `1px solid ${ss.border}`,
@@ -650,7 +656,6 @@ function BlockDetail({ block, items, accent, nowMs, onClose }: { block: Block; i
           ))}
         </div>
       )}
-      {isWebsite && <WebsiteVerificationPanel key={block.reservation_id} reservationId={block.reservation_id} />}
       {rows
         .filter(([, v]) => v != null && v !== "")
         .map(([label, val]) => (
@@ -659,6 +664,8 @@ function BlockDetail({ block, items, accent, nowMs, onClose }: { block: Block; i
             <span className="text-gray-200 break-words">{val}</span>
           </div>
         ))}
+      {isWebsite && <WebsiteDeliveryDetails reservationId={block.reservation_id} />}
+      {isWebsite && <WebsiteVerificationPanel key={block.reservation_id} reservationId={block.reservation_id} />}
     </div>
   );
 }
@@ -750,14 +757,14 @@ export default function CalendarGantt({ open, onClose, weekStartIso, accountSlug
     return () => { document.body.style.overflow = prev; };
   }, [open, embedded]);
 
-  // Compute live progress for DELIVERED blocks (5-min interval)
+  // Preserve the legacy day-based progress bars. Website bars use their exact London clocks.
   const computeProgress = useCallback(() => {
     if (!data?.items) return;
     const now = Date.now();
     const map: Record<string, number> = {};
     for (const item of data.items) {
       for (const block of item.blocks) {
-        if (block.order_step === "DELIVERED" && block.start_date && block.end_date) {
+        if (block.account_slug !== "dbcinema_web" && block.order_step === "DELIVERED" && block.start_date && block.end_date) {
           const start = isoToDate(block.start_date as string).getTime();
           // Effective return for the progress denominator so an extended rental's
           // bar fills toward the negotiated return, matching its placement.
@@ -868,8 +875,13 @@ export default function CalendarGantt({ open, onClose, weekStartIso, accountSlug
   let bestStartMs = Infinity;
   for (const row of resRows) {
     if (!row.block.start_date) continue;
-    const startMs = isoToDate(row.block.start_date).getTime() + timeFrac(row.block.pickup_time, 0) * DAY_MS;
-    if (startMs > nowMs && startMs < bestStartMs) { bestStartMs = startMs; nextUpcomingId = row.reservationId; }
+    const startMs = row.block.account_slug === "dbcinema_web"
+      ? calendarMomentMs(row.block.start_date, row.block.pickup_time)
+      : isoToDate(row.block.start_date).getTime() + timeFrac(row.block.pickup_time, 0) * DAY_MS;
+    if (startMs !== null && startMs > nowMs && startMs < bestStartMs) {
+      bestStartMs = startMs;
+      nextUpcomingId = row.reservationId;
+    }
   }
 
   // Red "now" marker — placed inside today's column using the SAME 9am–10pm

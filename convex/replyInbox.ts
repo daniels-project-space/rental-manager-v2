@@ -75,7 +75,7 @@ import { reviewFlagValidator } from "./lib/draft_review_validator";
 import { inclusiveRentalDays } from "./lib/hygglo_pricing";
 import { summarise } from "./lib/renter_order_quote";
 import { chronologicalThreadMessages, recentThreadMessages } from "./lib/thread_messages";
-import { filterImminentHandoffs, type ImminentHandoffCandidate } from "./lib/imminent_handoffs";
+import { filterImminentHandoffs, HANDOFF_SCHEDULE_VERSION, loadImminentHandoffCandidates, nearbyCalendarDates, type ImminentHandoffCandidate } from "./lib/imminent_handoffs";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
 import { PREFIX as PROBE_THREAD_PREFIX } from "./renter_bot_probe";
@@ -2383,45 +2383,15 @@ export const getImminentHandoffs = query({
     const nowHM = new Date().toLocaleString("en-GB", {
       timeZone: "Europe/London", hour12: false, hour: "2-digit", minute: "2-digit",
     });
-    const candidates: ImminentHandoffCandidate[] = [];
-    // 2026-07-13 cost audit: MV fast path. This query polls every 60s per tab
-    // (`_tick`) and each execution collected the whole confirmed set (~200KB,
-    // ~226MB/day) to derive TODAY's timed handovers. The candidates (dated +
-    // timed rows, no window math) are cached in mv_widgets key "handoffs" by
-    // the 5-min reply-queue cron; minutes_away/windowMin are computed here at
-    // read time from a ~2KB row. Date-mismatch or stale row → live fallback.
-    const cachedHandoffs = (await readWidgetMv(ctx, "handoffs", 45 * 60 * 1000)) as
-      | { date?: string; candidates?: ImminentHandoffCandidate[] }
-      | null;
-    if (cachedHandoffs?.date === nowDate && Array.isArray(cachedHandoffs.candidates)) {
-      return filterImminentHandoffs(
-        cachedHandoffs.candidates, nowDate, nowHM, windowMin, accountSlug,
-      );
-    }
-    for (const st of ["confirmed", "ongoing"]) {
-      const rows = await ctx.db
-        .query("reservations")
-        .withIndex("by_status", (qq) => qq.eq("status", st))
-        .collect();
-      for (const r of rows) {
-        const a = r as Record<string, unknown>;
-        if (a.is_obsolete) continue;
-        const items = ((a.hygglo_items as Array<{ name: string }> | undefined) ?? [])
-          .map((h) => h.name).slice(0, 2);
-        const base = {
-          thread_id: (a.hygglo_order_id as string) ?? null,
-          account_slug: (a.account_slug as string) ?? null,
-          renter_name: (a.renter_name as string) ?? "renter",
-          items,
-        };
-        const pd = (a.pickup_date as string) ?? (a.start_date as string);
-        const pt = a.pickup_time as string | undefined;
-        if (pd && pt) candidates.push({ ...base, kind: "pickup", date: pd, time: pt });
-        const rd = (a.return_date as string) ?? (a.end_date as string);
-        const rt = a.return_time as string | undefined;
-        if (rd && rt) candidates.push({ ...base, kind: "return", date: rd, time: rt });
-      }
-    }
+    const nearby = windowMin <= 1440 ? nearbyCalendarDates(nowDate) : undefined;
+    // The usual rail tick reads the scheduled candidate snapshot. Older
+    // payloads used booking-level clocks and cannot serve Website periods.
+    const cachedHandoffs = nearby
+      ? await readWidgetMv(ctx, "handoffs", 45 * 60 * 1000) as { version?: number; date?: string; candidates?: ImminentHandoffCandidate[] } | null
+      : null;
+    const candidates = cachedHandoffs?.version === HANDOFF_SCHEDULE_VERSION && cachedHandoffs.date === nowDate && Array.isArray(cachedHandoffs.candidates)
+      ? cachedHandoffs.candidates
+      : await loadImminentHandoffCandidates(ctx, nearby, accountSlug);
     return filterImminentHandoffs(candidates, nowDate, nowHM, windowMin, accountSlug);
   },
 });

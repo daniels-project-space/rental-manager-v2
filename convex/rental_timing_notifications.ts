@@ -27,11 +27,17 @@ export const checkPickups = internalMutation({
 
 /** One-time release/recovery projection. Does not edit a rental or send a test alert. */
 export const seedUpcoming = internalMutation({
-  args: { cursor: v.optional(v.string()) },
-  handler: async (ctx, args) => {
-    const page = await ctx.db.query("reservations").withIndex("by_status", q => q.eq("status", "confirmed")).paginate({ cursor: args.cursor ?? null, numItems: 100 });
+  args: { cursor: v.optional(v.string()), accountSlug: v.optional(v.string()) },
+  handler: async (ctx, { cursor, accountSlug }) => {
+    const reservations = ctx.db.query("reservations");
+    const confirmed = accountSlug
+      ? reservations.withIndex("by_account_status", q => q.eq("account_slug", accountSlug).eq("status", "confirmed"))
+      : reservations.withIndex("by_status", q => q.eq("status", "confirmed"));
+    const page = await confirmed.paginate({ cursor: cursor ?? null, numItems: 100 });
     for (const row of page.page) await syncRentalReminders(ctx, row);
-    if (!page.isDone) await ctx.scheduler.runAfter(0, internal.rental_timing_notifications.seedUpcoming, { cursor: page.continueCursor });
+    if (!page.isDone) await ctx.scheduler.runAfter(0, internal.rental_timing_notifications.seedUpcoming, {
+      cursor: page.continueCursor, ...(accountSlug ? { accountSlug } : {}),
+    });
     return { checked: page.page.length, done: page.isDone };
   },
 });

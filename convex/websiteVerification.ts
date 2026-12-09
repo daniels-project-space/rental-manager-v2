@@ -20,18 +20,51 @@ export const binding = internalQuery({ args, handler: async (ctx, { reservationI
   if (!row || row.account_slug !== "dbcinema_web" || !row.hygglo_order_id) throw Error("Select a DB Cinema website rental");
   return { bookingId: row.hygglo_order_id };
 } });
+type SourceBooking = {
+  id?: string;
+  status?: string;
+  fulfilment?: string;
+  deliveryLegs?: unknown;
+  deliveryAddress?: unknown;
+  deliveryPostcode?: unknown;
+};
+
+async function readWebsiteBooking(bookingId: string, unavailable: string, notConfigured = unavailable): Promise<SourceBooking> {
+  const url = process.env.DBCINEMA_CONVEX_URL, token = process.env.DBCINEMA_ADMIN_TOKEN;
+  if (!url || !token) throw Error(notConfigured);
+  try {
+    const response = await fetch(`${url.replace(/\/$/, "")}/api/query`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: "rmv2_sync:forRmv2SyncBooking", args: { token, bookingId }, format: "json" }), signal: AbortSignal.timeout(12000) });
+    const result = await response.json() as { status?: string; value?: SourceBooking };
+    if (response.ok && result.status === "success" && result.value?.id === bookingId) return result.value;
+  } catch {
+    // Provider errors can contain private connection or booking data.
+  }
+  throw Error(unavailable);
+}
+
+/** Delivery details stay in the Website source; no booking fields are saved here. */
+export const deliveryDetails = action({ args, handler: async (ctx, { reservationId }) => {
+  await requireOwner(ctx, true);
+  const { bookingId } = await ctx.runQuery(internal.websiteVerification.binding, { reservationId });
+  const booking = await readWebsiteBooking(bookingId, "Could not load website delivery details. Check the website or retry.");
+  if (!["pending_verification", "confirmed", "active", "returned"].includes(booking.status ?? "")) return { kind: "unavailable" as const };
+  if (booking.fulfilment === "pickup") return { kind: "pickup" as const };
+  if (booking.fulfilment !== "delivery") return { kind: "unavailable" as const };
+  return {
+    kind: "delivery" as const,
+    legs: booking.deliveryLegs === "one_way" || booking.deliveryLegs === "round_trip" ? booking.deliveryLegs : null,
+    address: typeof booking.deliveryAddress === "string" ? booking.deliveryAddress.trim() || null : null,
+    postcode: typeof booking.deliveryPostcode === "string" ? booking.deliveryPostcode.trim() || null : null,
+  };
+} });
+
 /** Owner-only bounded refresh of one rental. Approval remains authoritative on the website. */
 export const refresh = action({ args, handler: async (ctx, { reservationId }): Promise<{ ok: boolean }> => {
   await requireOwner(ctx, true);
   const { bookingId } = await ctx.runQuery(internal.websiteVerification.binding, { reservationId });
-  const url = process.env.DBCINEMA_CONVEX_URL, token = process.env.DBCINEMA_ADMIN_TOKEN;
-  if (!url || !token) throw Error("Website verification connection is not configured");
-  const response = await fetch(`${url.replace(/\/$/, "")}/api/query`, { method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ path: "rmv2_sync:forRmv2SyncBooking", args: { token, bookingId }, format: "json" }), signal: AbortSignal.timeout(12000) });
-  let result: { status?: string; value?: { id?: string } };
-  try { result = await response.json(); } catch { throw Error("Website verification could not be refreshed. Try again."); }
-  if (!response.ok || result.status !== "success" || result.value?.id !== bookingId) throw Error("Website verification could not be refreshed. Try again.");
-  const receipt = await ctx.runMutation(internal.sync_dbcinema_web.upsertSiteBookingsBatch, { bookings: [result.value], reconcile: false });
+  const booking = await readWebsiteBooking(bookingId, "Website verification could not be refreshed. Try again.", "Website verification connection is not configured");
+  const receipt = await ctx.runMutation(internal.sync_dbcinema_web.upsertSiteBookingsBatch, { bookings: [booking], reconcile: false });
   if (receipt.receipts?.some((r: { outcome: string }) => r.outcome === "stale" || r.outcome === "ignored")) throw Error("Website verification has not supplied a current paid rental. Check the website.");
   return { ok: true };
 } });

@@ -4,12 +4,20 @@ import type { NotifEventInput } from "../notifications";
 import { accountWord, isGenuinelyConfirmedBooking } from "./notification_events";
 import { calendarClock, confirmedClock, londonStockInstant, londonStockLabel } from "./confirmed_schedule";
 import { isGearOut } from "../order_step_semantics";
+import { reservationOuterHandover } from "./website_handover";
 
 type Rental = Partial<Doc<"reservations">>;
 const date = (value?: string | null) => value && /^\d{4}-\d\d-\d\d$/.test(value) ? value : undefined;
-const endpoint = (r: Rental, kind: "pickup" | "return") => {
-  const day=date(kind === "pickup" ? r.pickup_date ?? r.start_date : r.return_date ?? r.end_date);
-  return {date:day,time:day?calendarClock(r,kind,day).time ?? undefined:undefined};
+const endpoint = (r: Rental, kind: "pickup" | "return", requireConfirmed = false) => {
+  let handover: ReturnType<typeof reservationOuterHandover>;
+  try { handover = reservationOuterHandover(r); }
+  catch { return { date: undefined, time: undefined }; }
+  const day = date(kind === "pickup" ? handover.pickup_date : handover.return_date);
+  if (!day) return { date: undefined, time: undefined };
+  const clocks = { ...handover, account_slug: r.account_slug,
+    pickup_time_provenance: r.pickup_time_provenance, return_time_provenance: r.return_time_provenance };
+  const time = requireConfirmed ? confirmedClock(clocks, kind, day) : calendarClock(clocks, kind, day).time;
+  return { date: day, time: time ?? undefined };
 };
 const active = (r: Rental) => !!r.hygglo_order_id && !r.is_obsolete && !["cancelled", "completed"].includes(r.status ?? "") && r.booking_status !== "returned" && !["CANCELED", "REVIEWED", "VERIFICATION_FAILED"].includes(r.order_step ?? "");
 const label = (s: ReturnType<typeof endpoint>) => [s.date, s.time].filter(Boolean).join(" · ");
@@ -69,10 +77,11 @@ export function rentalReminderEvent(r: Rental, now: number, kind: ReminderKind):
   // send an overdue reminder, and refresh its countdown when delivery retries.
   if (!schedule || now < schedule.at - 15 * 60_000 || now >= schedule.at) return null;
   const base = eventBase(r), minutes = Math.ceil((schedule.at - now) / 60_000);
+  const [day, time] = schedule.local.split("T");
   return { ...base, type: kind === "pickup" ? "pickup_reminder" : "return_reminder", source_kind: `${kind}_15_minutes`,
     event_key: `${kind}15:${r.account_slug}:${r.hygglo_order_id}:${schedule.local}`,
     title: `You have a ${kind} in ${minutes} minute${minutes === 1 ? "" : "s"}`,
-    body: `${base.body} · ${kind === "pickup" ? "Pickup" : "Return"} ${label(endpoint(r, kind))}` };
+    body: `${base.body} · ${kind === "pickup" ? "Pickup" : "Return"} ${label({ date: day, time })}` };
 }
 export const pickupReminderEvent = (r: Rental, now: number) => rentalReminderEvent(r, now, "pickup");
 export const returnReminderEvent = (r: Rental, now: number) => rentalReminderEvent(r, now, "return");
@@ -80,9 +89,15 @@ export const returnReminderEvent = (r: Rental, now: number) => rentalReminderEve
 /** A first import or newly learned clock is not a changed agreement. */
 export function rentalTimeChangedEvent(before: Rental, after: Rental, now: number, requireConfirmedClock = false): NotifEventInput | null {
   if (!active(after)) return null;
+  // Switching between booking envelopes and signed periods supplies different
+  // evidence. Only compare like-for-like on that first or last period import.
+  const evidenceChanged = after.account_slug === "dbcinema_web" &&
+    (before.site_item_windows === undefined) !== (after.site_item_windows === undefined);
+  const oldSource = evidenceChanged ? { ...before, site_item_windows: undefined } : before;
+  const nextSource = evidenceChanged ? { ...after, site_item_windows: undefined } : after;
   const changes = (["pickup", "return"] as const).flatMap(kind => {
-    const old = endpoint(before, kind), next = endpoint(after, kind);
-    if (requireConfirmedClock && (!next.date || !confirmedClock(after, kind, next.date))) return [];
+    const old = endpoint(oldSource, kind), next = endpoint(nextSource, kind, requireConfirmedClock);
+    if (requireConfirmedClock && !next.time) return [];
     const changed = !!old.date && !!next.date && (old.date !== next.date || !!old.time && !!next.time && old.time !== next.time);
     return changed ? [{ kind, old, next }] : [];
   });

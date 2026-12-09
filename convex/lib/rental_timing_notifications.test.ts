@@ -1,11 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { pickupReminderEvent, returnReminderEvent, rentalReminderEvent, rentalTimeChangedEvent, syncRentalReminders } from "./rental_timing_notifications";
 import { subscriptionReceivesNotification, buildConfirmedBookingNotificationCopy } from "./notification_events";
-import { checkPickups } from "../rental_timing_notifications";
+import { checkPickups, seedUpcoming } from "../rental_timing_notifications";
 vi.mock("../notifications", () => ({ queueNotificationEvents: vi.fn(async (_ctx, events) => events.length) }));
 import { queueNotificationEvents } from "../notifications";
 const now = Date.parse("2035-07-01T11:45:00Z"); // London 12:45 BST.
 const rental: any = {hygglo_order_id:"fixture",account_slug:"diogo",status:"confirmed",order_step:"BOOKED_AFTER_VERIFIED",start_date:"2035-07-01",end_date:"2035-07-02",pickup_time:"13:00",return_time:"17:00",renter_name:"Fixture",pickup_time_provenance:{source:"provider_booking",date:"2035-07-01",time:"13:00",confirmedAt:1},return_time_provenance:{source:"provider_booking",date:"2035-07-02",time:"17:00",confirmedAt:1},items:[{item_name:"Sony FX3",qty:1}]};
+const websitePeriods = [
+  { item_id: "camera", qty: 2, start: Date.parse("2035-07-01"), end: Date.parse("2035-07-02"), pickupTime: "13:00", returnTime: "12:00" },
+  { item_id: "lens", qty: 1, start: Date.parse("2035-07-01"), end: Date.parse("2035-07-02"), pickupTime: "15:00", returnTime: "21:00" },
+];
+const websiteRental = {
+  ...rental, _id: "website-rental", account_slug: "dbcinema_web", booking_status: "confirmed",
+  pickup_time: "15:00", return_time: "12:00", site_item_windows: websitePeriods,
+};
 afterEach(() => {vi.useRealTimers();vi.clearAllMocks();});
 describe("owner rental schedule alerts", () => {
  it("restores equipment while showing exactly half the net income", () => {
@@ -75,6 +83,77 @@ describe("owner rental schedule alerts", () => {
   await syncRentalReminders(ctx,{...changed,status:"cancelled"});expect(saved.every(r=>!r.active)).toBe(true);
   await syncRentalReminders(ctx,changed);expect(saved.every(r=>r.active)).toBe(true);
   await syncRentalReminders(ctx,{...changed,pickup_time:undefined});expect(saved[0].active).toBe(false);expect(saved[1].active).toBe(true);
+ });
+ it("reminds for the exact first Website pickup and final return, preserving unknown periods", () => {
+  expect(pickupReminderEvent(websiteRental, now)).toMatchObject({ event_key: "pickup15:dbcinema_web:fixture:2035-07-01T13:00" });
+  expect(returnReminderEvent(websiteRental, Date.parse("2035-07-02T10:45Z"))).toBeNull();
+  const finalDue = Date.parse("2035-07-02T19:45Z");
+  expect(returnReminderEvent(websiteRental, finalDue)).toMatchObject({
+    event_key: "return15:dbcinema_web:fixture:2035-07-02T21:00", body: expect.stringContaining("2035-07-02 · 21:00"),
+  });
+  const unscheduled = { ...websiteRental, site_item_windows: [websitePeriods[0], { ...websitePeriods[1], returnTime: null }] };
+  expect(returnReminderEvent(unscheduled, Date.parse("2035-07-02T10:45Z"))).toBeNull();
+  expect(returnReminderEvent(unscheduled, finalDue)).toBeNull();
+  expect(returnReminderEvent({ ...websiteRental, site_item_windows: undefined }, Date.parse("2035-07-02T10:45Z"))).not.toBeNull();
+ });
+ it("detects signed outer Website schedule changes even when the booking clocks do not move", () => {
+  const changedFinal = { ...websiteRental, site_item_windows: [websitePeriods[0], { ...websitePeriods[1], returnTime: "18:00" }] };
+  expect(rentalTimeChangedEvent(websiteRental, changedFinal, now)?.body).toContain("Return: 2035-07-02 · 21:00 → 2035-07-02 · 18:00");
+  const changedIntermediate = { ...websiteRental, site_item_windows: [{ ...websitePeriods[0], returnTime: "14:00" }, websitePeriods[1]] };
+  expect(rentalTimeChangedEvent(websiteRental, changedIntermediate, now)).toBeNull();
+  expect(rentalTimeChangedEvent(websiteRental, { ...websiteRental, return_time: "11:00" }, now)).toBeNull();
+  const olderImport = { ...websiteRental, site_item_windows: undefined };
+  expect(rentalTimeChangedEvent(olderImport, websiteRental, now)).toBeNull();
+  expect(rentalTimeChangedEvent(websiteRental, olderImport, now)).toBeNull();
+ });
+ it("reschedules the old Website return projection without dispatching early or replaying the final reminder", async () => {
+  vi.useFakeTimers();
+  const oldDue = Date.parse("2035-07-02T10:45Z"), finalDue = Date.parse("2035-07-02T19:45Z");
+  vi.setSystemTime(oldDue);
+  const row: any = { _id: "old-return", reservation_id: websiteRental._id, kind: "return", active: true,
+    schedule_key: "2035-07-02T12:00", due_at: oldDue, scheduled_at: oldDue + 15 * 60_000 };
+  const ctx: any = { db: {
+    query: () => ({ withIndex: (index: string) => ({ take: async () => index === "by_active_due"
+      ? row.active && row.due_at <= Date.now() ? [row] : [] : [row] }) }),
+    get: async () => ({ ...websiteRental, booking_status: "active", order_step: "DELIVERED" }),
+    patch: async (_id: string, fields: object) => Object.assign(row, fields),
+  }, scheduler: { runAfter: vi.fn() } };
+  const check = () => (checkPickups as any)._handler(ctx, {});
+  expect(await check()).toEqual({ checked: 1, inserted: 0 });
+  expect(queueNotificationEvents).not.toHaveBeenCalled();
+  expect(row).toMatchObject({ active: true, schedule_key: "2035-07-02T21:00", due_at: finalDue });
+  vi.setSystemTime(finalDue);
+  expect(await check()).toEqual({ checked: 1, inserted: 1 });
+  expect(row).toMatchObject({ active: false, fired_schedule_key: "2035-07-02T21:00" });
+  expect(await check()).toEqual({ checked: 0, inserted: 0 });
+  expect(queueNotificationEvents).toHaveBeenCalledTimes(1);
+ });
+ it("seeds only the Website account and moves an existing projection earlier without emitting an alert", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(Date.parse("2035-07-01T10:00Z"));
+  const entry: any = { _id: "old-pickup", reservation_id: websiteRental._id, kind: "pickup", active: true,
+    schedule_key: "2035-07-01T15:00", due_at: Date.parse("2035-07-01T13:45Z"), scheduled_at: Date.parse("2035-07-01T14:00Z") };
+  const patch = vi.fn(async (_id: string, fields: object) => Object.assign(entry, fields));
+  const insert = vi.fn();
+  const runAfter = vi.fn();
+  const calls: unknown[] = [];
+  const selector = { eq: (field: string, value: string) => { calls.push([field, value]); return selector; } };
+  const ctx: any = { db: {
+    query: (table: string) => ({ withIndex(index: string, select: (q: typeof selector) => void) {
+      calls.push([table, index]); select(selector);
+      return { paginate: async (args: object) => {
+        expect(args).toEqual({ cursor: null, numItems: 100 });
+        return { page: [websiteRental], continueCursor: "next-page", isDone: false };
+      }, take: async () => [entry] };
+    } }), patch, insert,
+  }, scheduler: { runAfter } };
+  const scope = { accountSlug: "dbcinema_web" };
+  expect(await (seedUpcoming as any)._handler(ctx, scope)).toEqual({ checked: 1, done: false });
+  expect(calls.slice(0, 3)).toEqual([["reservations", "by_account_status"], ["account_slug", "dbcinema_web"], ["status", "confirmed"]]);
+  expect(entry).toMatchObject({ active: true, schedule_key: "2035-07-01T13:00", due_at: now });
+  expect(insert).toHaveBeenCalledWith("rental_pickup_reminders", expect.objectContaining({ kind: "return", schedule_key: "2035-07-02T21:00" }));
+  expect(runAfter).toHaveBeenCalledWith(0, expect.anything(), { ...scope, cursor: "next-page" });
+  expect(queueNotificationEvents).not.toHaveBeenCalled();
  });
  it("runs both reminder kinds with only indexed due projections",async()=>{
   const at=Date.parse("2035-07-02T15:45Z"),sameDay={...rental,start_date:"2035-07-02",pickup_time:"17:00",return_time:"17:00"};

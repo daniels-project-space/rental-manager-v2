@@ -813,7 +813,7 @@ export function ReturnHub() {
         {rows === undefined ? (
           <div className="space-y-2">{[1, 2, 3].map((i) => <SkeletonBlock key={i} className="h-14 w-full" />)}</div>
         ) : rows.length === 0 ? (
-          <EmptyState message="No returns due — all gear is back" icon="checkmark" />
+          <EmptyState message="No final returns due" icon="✓" />
         ) : (
           <>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3 mb-3">

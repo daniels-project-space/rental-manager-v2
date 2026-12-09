@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useState, type ReactElement } from "react";
 import dynamic from "next/dynamic";
 import { useReportingMonth } from "@/lib/dashboard/use-reporting-month";
+import { reportForMonth } from "@/lib/revenue/account-breakdown";
 import { useStableQuery } from "@/lib/dashboard/use-stable-query";
 import {
   DndContext,
@@ -380,7 +381,7 @@ function StatsGridDetails() {
       };
       const monthly = {
         ...rentalHeadlines.monthly,
-        pending_review_value_gbp: rentalPendingReview?.month_value_gbp ?? 0,
+        pending_review_value_gbp: reportForMonth(rentalHeadlines.monthly.month, rentalPendingReview)?.month_value_gbp ?? 0,
         missed: verificationLosses,
       };
       const toggle = (id: string) =>
@@ -506,7 +507,7 @@ function StatsGridDetails() {
         ...rawAsAny.monthly,
         ...(rentalHeadlines?.monthly ?? {}),
         confirmed_revenue: rentalHeadlines?.monthly.confirmed_revenue ?? rawAsAny.monthly.confirmed_revenue,
-        pending_review_value_gbp: rentalPendingReview?.month_value_gbp ?? 0,
+        pending_review_value_gbp: reportForMonth(rentalHeadlines?.monthly.month ?? rawAsAny.monthly.month, rentalPendingReview)?.month_value_gbp ?? 0,
         missed: verificationLosses ?? rawAsAny.monthly.missed,
       },
       active: {

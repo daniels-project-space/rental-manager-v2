@@ -63,7 +63,7 @@ import { computeUpcomingReturns } from "./upcoming_returns";
 import { computeChurnRisk } from "./churn_risk";
 import { computePurchaseSignals } from "./purchase_signals";
 import { computeMissedRevenue } from "./missed_revenue";
-import { computeEarningsByPeriod } from "./earnings_by_period";
+import { computeEarningsByPeriod, EARNINGS_BASIS_VERSION } from "./earnings_by_period";
 import { computeItemRoiRanking } from "./item_roi_rankings";
 import { refreshAll as refreshStatsDrawer } from "./stats_drawer";
 import { refreshAll as refreshMissedDeniedByCategory } from "./missed_denied_by_category";
@@ -288,7 +288,9 @@ export const writeMissedRevenue = internalMutation({
 export const writeEarningsByPeriod = internalMutation({
   args: { rows: v.array(ANY_ROW) },
   handler: async (ctx, { rows }) => {
+    let written = 0;
     for (const r of rows) {
+      if (r.basisVersion !== EARNINGS_BASIS_VERSION) continue;
       const { account, granularity, ...rest } = r;
       const existing = await ctx.db
         .query("mv_earnings_by_period")
@@ -297,12 +299,14 @@ export const writeEarningsByPeriod = internalMutation({
         )
         .first();
       if (existing) {
+        if (existing.basisVersion === r.basisVersion && existing.generatedAt > r.generatedAt) continue;
         await ctx.db.patch(existing._id, rest);
       } else {
         await ctx.db.insert("mv_earnings_by_period", { account, granularity, ...rest });
       }
+      written++;
     }
-    return { ok: true, written: rows.length };
+    return { ok: true, written };
   },
 });
 

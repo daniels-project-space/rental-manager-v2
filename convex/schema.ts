@@ -1812,6 +1812,7 @@ const operationalSchema = defineSchema({
     account: v.string(),                  // "dbcinema" | "leo" | "all"
     granularity: v.string(),              // "monthly" | "weekly"
     generatedAt: v.number(),
+    basisVersion: v.optional(v.number()), // Missing means the prior pickup-only basis.
     // Buckets sorted ascending by period (YYYY-MM for monthly, YYYY-Www
     // for weekly). Caller slices the tail to keep N months/weeks.
     buckets: v.array(v.object({

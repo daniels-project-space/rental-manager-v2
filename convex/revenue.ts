@@ -6,6 +6,8 @@ import { SLOW_WIDGET_MAX_AGE_MS } from "./lib/widget_mv";
 import { dedupByLogicalRental, effectiveDate, isConfirmedWithDates, isLive, isPaidWebsiteRevenue, isPendingVerification, netOf, revenueDate } from "./lib/reservations/predicates";
 import { realisedMonthRevenue, rentalMonthProjectionInputs, isRealisedMonthRow } from "./lib/reservations/monthRevenue";
 import { websiteCashBreakdown } from "./lib/websiteCashTiming";
+import { computeEarningsByPeriod, readCachedEarnings, readEarningsSource } from "./mv/earnings_by_period";
+import { ACCOUNT_ALL } from "./mv/constants";
 import { ACCOUNT_SLUGS } from "./lib/reservations/accounts";
 import { projectCurrentMonth, previousMonthKeys, trailingBaseline } from "./lib/month_projection";
 import { isPaid, isAwaitingPayment } from "./order_step_semantics";
@@ -58,82 +60,14 @@ export const getEarningsByPeriod = query({
     months: v.number(),
   },
   handler: async (ctx, { accountSlug, granularity, months }) => {
-    const account = accountSlug ?? "all";
-    const row = await ctx.db
-      .query("mv_earnings_by_period")
-      .withIndex("by_account_granularity", (q) =>
-        q.eq("account", account).eq("granularity", granularity),
-      )
-      .first();
-    if (row) {
-      // Date-cutoff filter mirrors the legacy live query so bucket counts
-      // match. MV's first bucket is a full-month/week total — slightly
-      // higher than the legacy partial-slice but more accurate accounting.
-      const cutoff = new Date();
-      cutoff.setMonth(cutoff.getMonth() - months);
-      if (granularity === "monthly") {
-        const cutoffMonth = cutoff.toISOString().slice(0, 7);
-        return row.buckets.filter((b) => b.period >= cutoffMonth);
-      }
-      const cutoffWeekKey = (() => {
-        const d = new Date(cutoff);
-        const dayOfWeek = (d.getDay() + 6) % 7;
-        const thursday = new Date(d);
-        thursday.setDate(d.getDate() - dayOfWeek + 3);
-        const jan1 = new Date(thursday.getFullYear(), 0, 1);
-        const weekNum = 1 + Math.round((thursday.getTime() - jan1.getTime()) / 604_800_000);
-        return thursday.getFullYear() + "-W" + String(weekNum).padStart(2, "0");
-      })();
-      return row.buckets.filter((b) => b.period >= cutoffWeekKey);
-    }
-
-    // Cold-start fallback — same algorithm as the legacy live query.
+    const cached = await readCachedEarnings(ctx, accountSlug ?? ACCOUNT_ALL, granularity, months);
+    if (cached) return cached;
+    // Use the canonical build during cold start or while the old cache basis
+    // rolls over. The account/date indexes bound this to the requested range.
     const now = new Date();
-    const currentMonth = now.toISOString().slice(0, 7);
-    const cutoff = new Date();
-    cutoff.setMonth(cutoff.getMonth() - months);
-    const cutoffStr = cutoff.toISOString().slice(0, 10);
-
-    let rows = await ctx.db
-      .query("reservations")
-      .withIndex("by_start_date", (q) => q.gte("start_date", cutoffStr))
-      .collect();
-    if (accountSlug) {
-      rows = rows.filter((r) => r.account_slug === accountSlug);
-    }
-    rows = rows.filter(isLive);
-
-    const buckets = new Map<string, { revenue: number; bookings: number }>();
-    for (const r of rows) {
-      const dateStr = effectiveDate(r as any);
-      if (!dateStr) continue;
-      const effectiveMo = dateStr.slice(0, 7);
-      if (effectiveMo > currentMonth) continue;
-      let key: string;
-      if (granularity === "monthly") {
-        key = effectiveMo;
-      } else {
-        const d = new Date(dateStr);
-        const dayOfWeek = (d.getDay() + 6) % 7;
-        const thursday = new Date(d);
-        thursday.setDate(d.getDate() - dayOfWeek + 3);
-        const jan1 = new Date(thursday.getFullYear(), 0, 1);
-        const weekNum = 1 + Math.round((thursday.getTime() - jan1.getTime()) / 604800000);
-        key = thursday.getFullYear() + "-W" + String(weekNum).padStart(2, "0");
-      }
-      const existing = buckets.get(key) ?? { revenue: 0, bookings: 0 };
-      // Net take-home (parity with mv/earnings_by_period + Daniel's rule); was GROSS.
-      existing.revenue += r.net_to_owner_gbp ?? (r.gross_paid_gbp ?? 0) * OWNER_SHARE;
-      existing.bookings += 1;
-      buckets.set(key, existing);
-    }
-    return Array.from(buckets.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([period, { revenue, bookings }]) => ({
-        period,
-        revenue,
-        bookings,
-      }));
+    const reservations = await readEarningsSource(ctx, accountSlug, now, months);
+    const rows = computeEarningsByPeriod({ reservations, generatedAt: now.getTime() });
+    return rows.find(row => row.account === ACCOUNT_ALL && row.granularity === granularity)?.buckets ?? [];
   },
 });
 

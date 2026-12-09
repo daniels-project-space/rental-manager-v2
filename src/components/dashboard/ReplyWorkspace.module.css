@@ -89,6 +89,8 @@
 .handoffTiming time { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; color: #edf0f8; }
 .pickup,.return { display: inline-flex; white-space: nowrap; padding: 4px 7px; border: 1px solid #277664; border-radius: 5px; background: #102b27; color: #64dec0; font-size: 9px; }
 .return { border-color: #465c78; background: #202c3a; color: #a4ceff; }
+.handoffCard:has(.handoffEquipment) { height: 96px; min-height: 96px; }
+.handoffEquipment { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; line-height: 14px; }
 .handoffIdentity { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .handoffIdentity img { width: 32px; height: 32px; border-radius: 50%; object-fit: cover; flex-shrink: 0; }
 .handoffIdentity > div { min-width: 0; flex: 1; display: flex; align-items: center; gap: 6px; }
