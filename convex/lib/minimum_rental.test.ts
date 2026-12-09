@@ -80,6 +80,34 @@ describe("prospective minimum-value context",()=>{
   expect(guardDraft("Minimum focus distance is 30cm, and the kit is £60.",opts).flags.some(f=>f.type==="MINIMUM_POLICY_DISCLOSURE")).toBe(false);
   expect(guardDraft("It is available for those dates.",{...opts,commercialContext:context([price],request,"CONFIRMED_UPCOMING")}).flags.some(f=>f.type==="LOW_VALUE_BLOCK")).toBe(false);
  });
+ it("does not confuse pickup-point availability with accepting a below-minimum rental",()=>{
+  const below=context([{...price,total_gbp:30}]);
+  const pickupOnly="For this item, collection is only available from the Northumberland Street area. Would that work for you? I'll share the exact meeting point once the booking is confirmed.";
+  const pickup=guardDraft(pickupOnly,{history:[],lastRenterMessage:"Hi, it says you are based in Shoreditch. Is that correct?",pickupArea:"Northumberland Street area",commercialContext:below});
+  expect(pickup.text).toContain("pickup and return are set up from the Northumberland Street area pickup point");
+  expect(pickup.flags.some(f=>f.type==="LOW_VALUE_BLOCK")).toBe(false);
+
+  const corrected=guardDraft("We're based in the Northumberland Street area.",{history:[],lastRenterMessage:"Are you based in Shoreditch?",pickupArea:"Northumberland Street area",commercialContext:below});
+  expect(corrected.text).toContain("pickup and return are arranged from the Northumberland Street area");
+  expect(corrected.flags.some(f=>f.type==="LOW_VALUE_BLOCK")).toBe(false);
+
+  const mixed=guardDraft("The item is available for those dates, though collection is only available from the Northumberland Street area.",{history:[],lastRenterMessage:"Is it available?",pickupArea:"Northumberland Street area",commercialContext:below});
+  expect(mixed.flags.some(f=>f.type==="LOW_VALUE_BLOCK")).toBe(true);
+  expect(guardDraft("Your booking is confirmed.",{history:[],lastRenterMessage:"Can I book it?",commercialContext:below}).flags.some(f=>f.type==="LOW_VALUE_BLOCK")).toBe(true);
+ });
+ it("allows a renter-requested lower-value recovery proposal after failed verification without accepting the booking",()=>{
+  const recovery={
+   history:[{role:"owner" as const,content:"Unfortunately, verification wasn't approved, so this booking was automatically cancelled."}],
+   lastRenterMessage:"I would rather not involve a friend. Is there a less expensive camera I could try instead?",
+   stage:"VERIFICATION_FAILED",
+   commercialContext:context([{...price,total_gbp:18}]),
+  };
+  const proposal="We have the GoPro 12 Hero available for those dates. It is an action camera rather than a cinema body, and a lower-value camera may help with verification, though approval is not guaranteed. Would you like to consider it?";
+  expect(guardDraft(proposal,recovery).flags.some(f=>f.type==="LOW_VALUE_BLOCK")).toBe(false);
+  expect(guardDraft("Your booking is confirmed.",{...recovery,bookingModified:true}).flags.some(f=>f.type==="LOW_VALUE_BLOCK")).toBe(true);
+  expect(guardDraft(proposal,{...recovery,stage:"INQUIRY"}).flags.some(f=>f.type==="LOW_VALUE_BLOCK")).toBe(true);
+  expect(guardDraft(proposal,{...recovery,lastRenterMessage:"Is the GoPro available?"}).flags.some(f=>f.type==="LOW_VALUE_BLOCK")).toBe(true);
+ });
  it("keeps the relevant shoot-question fallback required by the Native commercial guidance",()=>{
   const question="It is available for those dates. What kind of project are you shooting?";
   const opts={history:[],lastRenterMessage:"Is it available and what does it cost?",hasItemGrounding:true,commercialContext:context([{...price,total_gbp:30}])};

@@ -20,9 +20,11 @@ import {inquiryOffersForText} from "./lib/native_inquiry_offer";
 import {sameRentalRequest} from "./lib/rental_request";
 import {negotiationFromMessages} from "./lib/renter_bot_negotiation";
 import { bookingRecord, hasSingleBookingRecord } from "./lib/booking_record";
-import {claimsBookingConfirmation,claimsCurrentOwnerApproval,hasPickupDisclosure,pickupPrivacySources,unsupportedBookingDateClaims} from "./lib/booking_reply_claims";
+import {claimsBookingConfirmation,claimsCurrentOwnerApproval,hasPickupDisclosure,invitesBookingNextStep,pickupPrivacySources,unsupportedBookingDateClaims} from "./lib/booking_reply_claims";
 import { renterPriceEvidence } from "../src/lib/renter-price-evidence";
-import { unsupportedPriceClaims, type PriceEvidence } from "./lib/price_claims";
+import { resolvePickupHours } from "../src/lib/pickup-hours";
+import { hasVerifiedNewInquiryContext, unsupportedPriceClaims, type PriceEvidence } from "./lib/price_claims";
+import { hasPickupAreaAcceptance } from "./lib/travel_compensation";
 import { performJointStockCheck } from "./renter_bot_tools";
 import { qualifyRecommendationBasket } from "./lib/recommendation_qualification";
 import { equipmentClaimProfiles, equipmentClaimsNeedProfiles } from "./lib/equipment_claim_profiles";
@@ -1506,10 +1508,7 @@ export const getThreadContext = internalQuery({
     // availability independent from Leo/DB Cinema while still giving a safe
     // shared default to accounts that have not been configured yet.
     const settingsRow = await ctx.db.query("settings").first();
-    const pickupHours =
-      profile?.pickup_hours && profile.pickup_hours.length
-        ? profile.pickup_hours
-        : settingsRow?.pickup_hours;
+    const pickupHours = resolvePickupHours(profile?.pickup_hours, settingsRow?.pickup_hours);
     const businessHoursText =
       pickupHours && pickupHours.length
         ? `Pickup/collection windows (Europe/London): ${pickupHours.map((h) => `${h.start}–${h.end}`).join(", ")}. Only confirm times inside these windows.`
@@ -1930,6 +1929,8 @@ export const getThreadContext = internalQuery({
 
     return {
       account_slug: slug ?? null,
+      pickup_area: profile?.pickup_area ?? null,
+      pickup_address: profile?.pickup_address ?? null,
       location: computeLocation(reservation, slug, await loadHubBook(ctx)),
       renter_id: renterId ?? null,
       renter_identity_conflict:identity_conflict,
@@ -2011,7 +2012,7 @@ export const getThreadContext = internalQuery({
       currency: reservation?.currency ?? "GBP",
       messages: recent,
       renter_camera_messages: renterMsgs,
-      negotiation:negotiationFromMessages(negotiationMsgs,conv?.active_rental_request),
+      negotiation:negotiationFromMessages(negotiationMsgs,conv?.active_rental_request,profile?.pickup_area??null),
       last_message_id: latest?.message_id ?? null,
     };
   },
@@ -2499,16 +2500,29 @@ export const recheckCopiedDraftStock = internalQuery({
       catch{return {ok:false,reason:"rental_request_unverified"};}
       if(evidence.stock_quotes?.some(q=>q.rental_request&&!sameRentalRequest(q.rental_request,evidence.rental_request!)))return {ok:false,reason:"rental_request_unverified"};
     }
-    const newInquiry=evidence?.rental_request?.kind==="inquiry"||evidence?.stock_quotes?.some(q=>q.new_inquiry)||evidence?.stock.some(r=>r.new_inquiry);
+    const newInquiry=hasVerifiedNewInquiryContext(evidence);
     if(unsupportedRenterCameraClaims(text,cameraMessages.filter(message=>message.sender!=="owner").map(message=>message.body_text)).length)
       return {ok:false,reason:"renter_camera_identity_unverified"};
     const permissions=currentStage;
     if(unsupportedBookingDateClaims(text,currentStage.booking_dates,newInquiry).length || !permissions.can_confirm_booking && claimsBookingConfirmation(text) ||
       (newInquiry||!permissions.can_acknowledge_owner_acceptance) && claimsCurrentOwnerApproval(text))return {ok:false,reason:"booking_state_unverified"};
-    if(newInquiry||!currentStage.can_share_pickup_address) {
+    const bookingInvite=invitesBookingNextStep(text);
+    const needsPickupProfile=newInquiry||!currentStage.can_share_pickup_address||bookingInvite;
+    let pickupProfile:Doc<"account_profiles">|null=null;
+    if(needsPickupProfile) {
       const accountId=booking?.account_id??conv?.account_id??(await ctx.db.query("accounts").withIndex("by_slug",q=>q.eq("slug",account_slug)).first())?._id;
-      const profile=accountId?await ctx.db.query("account_profiles").withIndex("by_account",q=>q.eq("account_id",accountId)).first():null;
-      if(hasPickupDisclosure(text,pickupPrivacySources(profile)))return {ok:false,reason:"pickup_details_unverified"};
+      pickupProfile=accountId?await ctx.db.query("account_profiles").withIndex("by_account",q=>q.eq("account_id",accountId)).first():null;
+    }
+    if(newInquiry||!currentStage.can_share_pickup_address) {
+      const renterDeliveryMessages=cameraMessages.filter(message=>message.sender==="renter").map(message=>message.body_text);
+      if(hasPickupDisclosure(text,pickupPrivacySources(pickupProfile),undefined,renterDeliveryMessages))return {ok:false,reason:"pickup_details_unverified"};
+    }
+    if(bookingInvite&&(newInquiry||!currentStage.can_share_pickup_address)) {
+      const pickupArea=pickupProfile?.pickup_area;
+      if(!pickupArea)return {ok:false,reason:"pickup_area_unverified"};
+      const history=cameraMessages.map(message=>({role:message.sender==="renter"?"renter" as const:"owner" as const,content:message.body_text}));
+      const latestRenter=cameraMessages.filter(message=>message.sender==="renter").at(-1)?.body_text??"";
+      if(!hasPickupAreaAcceptance(history,latestRenter,pickupArea))return {ok:false,reason:"pickup_area_confirmation_required"};
     }
     if(evidence?.booking_record) {
       const freshRecord=bookingRecord(thread_id,account_slug,currentStage.stage,booking,labOrder);
@@ -2544,7 +2558,7 @@ export const recheckCopiedDraftStock = internalQuery({
     const prices:PriceEvidence[]=evidence?.stock_quotes?.length?[]:evidence?.prices??[];
     const inbound=latest?.sender!=="owner"?latest?.body_text??"":"";
     if(!evidence?.stock_request && !evidence?.recommendation_quotes?.length && !evidence?.stock_quotes?.length) {
-      if(unsupportedPriceClaims(financialClaimText,prices,request,inbound,evidence?.booking_record).length)return {ok:false,reason:"price_unverified"};
+      if(unsupportedPriceClaims(financialClaimText,prices,request,inbound,evidence?.booking_record,undefined,newInquiry).length)return {ok:false,reason:"price_unverified"};
       return unsupportedStockClaims(financialClaimText,[],claimRequest).length?{ok:false,reason:"stock_unverified"}:{ok:true};
     }
     const sources=await loadStockSources(ctx);
@@ -2582,7 +2596,7 @@ export const recheckCopiedDraftStock = internalQuery({
         return {ok:false,reason:"price_unverified"};
       prices.push(...renterPriceEvidence([{tool:"check_basket_availability",call_id:`send-quote:${quote.quote_key}`,result:fresh}],[],thread_id));
     }
-    if(unsupportedPriceClaims(financialClaimText,prices,request,inbound,evidence?.booking_record).length)return {ok:false,reason:"price_unverified"};
+    if(unsupportedPriceClaims(financialClaimText,prices,request,inbound,evidence?.booking_record,undefined,newInquiry).length)return {ok:false,reason:"price_unverified"};
     // A copied recommendation must still qualify even when its prose says
     // only "this setup". Reuse the initial Native criteria and physical IDs;
     // an old model claim or old review is never current technical proof.

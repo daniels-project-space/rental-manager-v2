@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeFunctionReference } from "convex/server";
-import { createConvexServiceClient } from "./convex-service";
+import { createConvexServiceClient, createRenterBotLabConvexServiceClient } from "./convex-service";
 
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
@@ -35,5 +35,50 @@ describe("private rental worker transport", () => {
     const identity = JSON.parse(Buffer.from(authorization.split(":").at(-1)!, "base64").toString());
     expect(identity).toEqual({ issuer: "urn:rental-manager:deployment-service", subject: "rental-manager-service" });
     expect(JSON.parse(init.body).path).toBe("owner_auth_probe:serviceIdentity");
+  });
+});
+
+describe("isolated renter-bot Lab transport", () => {
+  it("refuses the production deployment and requires a dedicated isolated URL", () => {
+    vi.stubEnv("RENTER_BOT_LAB_CONVEX_URL", "https://hearty-oyster-600.convex.cloud");
+    expect(() => createRenterBotLabConvexServiceClient()).toThrow("cannot use the production rental deployment");
+
+    vi.stubEnv("RENTER_BOT_LAB_CONVEX_URL", "");
+    expect(() => createRenterBotLabConvexServiceClient()).toThrow("Missing RENTER_BOT_LAB_CONVEX_URL");
+  });
+
+  it("uses only public functions on the dedicated isolated Lab URL", async () => {
+    vi.stubEnv("RENTER_BOT_LAB_CONVEX_URL", "https://clean-bulldog-494.convex.cloud");
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      status: "success", value: { isolated_lab: true }, logLines: [],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetch);
+    const client = createRenterBotLabConvexServiceClient();
+    expect(await client.query(makeFunctionReference<"query">("renter_bot_lab_probe:publicStatus"), {}))
+      .toEqual({ isolated_lab: true });
+    const [url, init] = fetch.mock.calls[0];
+    expect(url).toBe("https://clean-bulldog-494.convex.cloud/api/query");
+    expect(init.headers.Authorization).toBeUndefined();
+  });
+
+  it("permits loopback Lab calls only under the explicit local development flag", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("RENTER_BOT_LAB_DEPLOYMENT", "local");
+    vi.stubEnv("RENTER_BOT_LAB_CONVEX_URL", "http://127.0.0.1:3214");
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      status: "success", value: { isolated_lab: true }, logLines: [],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetch);
+    const client = createRenterBotLabConvexServiceClient();
+    expect(await client.query(makeFunctionReference<"query">("renter_bot_lab_probe:publicStatus"), {}))
+      .toEqual({ isolated_lab: true });
+    expect(fetch.mock.calls[0][0]).toBe("http://127.0.0.1:3214/api/query");
+    expect(fetch.mock.calls[0][1].headers.Authorization).toBeUndefined();
+
+    vi.stubEnv("RENTER_BOT_LAB_DEPLOYMENT", "hosted");
+    expect(() => createRenterBotLabConvexServiceClient()).toThrow("explicit local development mode");
+    vi.stubEnv("RENTER_BOT_LAB_DEPLOYMENT", "local");
+    vi.stubEnv("NODE_ENV", "production");
+    expect(() => createRenterBotLabConvexServiceClient()).toThrow("explicit local development mode");
   });
 });

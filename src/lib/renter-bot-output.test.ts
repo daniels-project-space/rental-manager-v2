@@ -24,6 +24,11 @@ it("retains a valid explicit human handoff",()=>{
  const handoff={...valid,draft:"",needs_human:true,needs_human_reason:"Owner must review the damage report"};
  expect(parseRenterBotOutput(JSON.stringify(handoff))).toEqual(handoff);
 });
+it("rejects reply parts that would disclose owner-only replacement values",()=>{
+ const output={...valid,draft:"",reply_parts:[{type:"replacement_value",value_key:"value_0123456789abcdef0123456789abcdef"}]};
+ expect(validateRenterBotOutput(output)).toBeNull();
+ expect(parseRenterBotOutput(JSON.stringify(output))).toBeNull();
+});
 it("preserves only the bounded output failure code across the API boundary",async()=>{
  expect(await canonicalGenerationError(Response.json({error_code:"invalid_model_output",transient:false,raw_output:"private"},{status:502})))
   .toEqual({http_status:502,error_code:"invalid_model_output",transient:false,upstream_status:undefined,request_id:undefined});
@@ -32,8 +37,8 @@ it("preserves only the bounded output failure code across the API boundary",asyn
 
 it("diagnoses output shape and schema paths without copying private prose or provider payloads",()=>{
  const privateText="Private renter text and secret header";
- const d=renterBotOutputDiagnostics(undefined,privateText,{finishReason:"tool-calls",steps:[{toolCalls:[{args:{secret:privateText}}]}]});
- expect(d).toMatchObject({object_type:"missing",text_status:"no_json",finish_reason:"tool-calls",step_count:1,tool_call_count:1,text_length:privateText.length});
+ const d=renterBotOutputDiagnostics(undefined,privateText,{finishReason:"tool-calls",steps:[{toolCalls:[{payload:{toolCallId:"call-1",toolName:"get_listing_context",args:{secret:privateText}}},{payload:{toolCallId:"call-2",toolName:"check_basket_availability",args:{secret:privateText}}}],toolResults:[{payload:{toolCallId:"call-1",result:{ok:true}}},{payload:{toolCallId:"call-2",result:{error:"private result"}}}]}]});
+ expect(d).toMatchObject({object_type:"missing",text_status:"no_json",finish_reason:"tool-calls",step_count:1,tool_call_count:2,text_length:privateText.length,tool_trace:[{name:"get_listing_context",result:"ok"},{name:"check_basket_availability",result:"error"}]});
  expect(JSON.stringify(d)).not.toContain(privateText);expect(JSON.stringify(d)).not.toContain("secret");
  const invalid={...valid,intent:"SECRET INVALID VALUE"};
  const shape=renterBotOutputDiagnostics(invalid,JSON.stringify(invalid));expect(shape.text_status).toBe("schema_invalid");expect(shape.object_issues.some(i=>i.field==="intent")).toBe(true);expect(JSON.stringify(shape)).not.toContain("SECRET");

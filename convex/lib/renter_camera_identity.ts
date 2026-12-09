@@ -1,6 +1,9 @@
 const normal = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
 const clean = (value: string) => value.trim().replace(/^(?:an?|the)\s+/i, "").replace(/\s+(?:camera(?:\s+body)?|body)$/i, "").trim();
 const generic = /^(?:(?:own|current|rental|booked|chosen|specific|other|second|different|same|new|main)\s*)*$/i;
+// Value and suitability descriptions identify a class of options, not the
+// make or model of a camera the renter owns.
+const genericDescription = /^(?:(?:lower[ -](?:value|cost|priced)|higher[ -](?:value|cost|priced)|cheaper|affordable|suitable|available|budget)\s*)+$/i;
 const sentences = (text: string) => text.replace(/’/g, "'").split(/(?<=[.!?])\s+|\n+/);
 
 /** The latest explicit self-description supplies identity. Lens mounts,
@@ -35,13 +38,30 @@ export function unsupportedRenterCameraClaims(text: string, messages: string[]):
   const identities = renterCameraIdentities(messages);
   const failures: string[] = [];
   for (const sentence of sentences(text)) {
+    // Asking about acceptable needs is not an assertion that the renter owns
+    // or uses a particular body. Keep the identity guard focused on claims
+    // and presupposing questions such as "Which camera are you using?".
+    const asksForCameraPreference =
+      /\b(?:what|which)\b/i.test(sentence) &&
+      /\b(?:features?|specs?|requirements?|types?|kinds?|models?|options?|alternatives?)\b/i.test(sentence) &&
+      /\b(?:would you (?:be open to|consider|accept|prefer)|are you (?:open to|looking for)|do you need|are you after|would suit you|could work for you)\b/i.test(sentence);
+    if (asksForCameraPreference) continue;
     // A camera noun phrase must stay within its clause. Relative copulas
     // ("the A7 V, which is a ... body") describe the offered equipment;
     // they do not label the renter's camera. Do not consume that clause, so
     // a nested "your Sony body" still gets its own identity check.
     for (const match of sentence.matchAll(/\b(?:your|which|what)\s+(?!\s*(?:is|are|was|were)\b)([^,;.!?]{0,60}?)\b(?:camera(?:\s+body)?|body)\b/gi)) {
+      // "What Sony camera options do we have?" names a menu of potential
+      // rentals, not a model already owned or used by the renter.
+      if (/^\s+options?\b/i.test(sentence.slice(match.index! + match[0].length))) continue;
       const reference = clean(match[1]);
-      if (!reference || generic.test(reference)) continue;
+      if (!reference || generic.test(reference) || genericDescription.test(reference)) continue;
+      // In a rental amendment, ordinal phrases such as "your request ... the
+      // second body" refer to the proposed basket, not a camera the renter
+      // owns. Do not let the intervening request wording turn "second" into
+      // an unverified renter-camera identity.
+      if (/\b(?:request|basket|order|booking)\b/i.test(reference) &&
+          /\b(?:second|another|additional|extra|one more)\s*$/i.test(reference)) continue;
       const claim = normal(reference);
       // A stated exact model establishes its brand; a brand never establishes
       // a particular model. Token boundaries preserve FX3 versus FX30.

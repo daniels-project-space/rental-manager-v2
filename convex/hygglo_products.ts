@@ -3,7 +3,7 @@ import { resolvedMarketingOnly } from "./lib/power_listing_identity";
 import { loadCatalogueProducts, type CatalogueProduct } from "./lib/catalogue_read_cache";
 import { loadProductReadRecords } from "./lib/product_read_model";
 import { canonicalKitContents } from "./lib/canonical_kit_contents";
-import { listingKitItem } from "./lib/listing_kit_context";
+import { listingKitItem, ownerConfirmedContentsForListing } from "./lib/listing_kit_context";
 import { createBundleMappingContext } from "./lib/bundle_mapping";
 import {
   approveStorefrontSubstitutions, MAX_STOREFRONT_REVIEW_INPUT_BYTES, MAX_STOREFRONT_SUBSTITUTIONS, reviewedPublicListingUrl,
@@ -290,8 +290,15 @@ async function storefrontListingSnapshot(
   const classifiedMarketing = resolvedMarketingOnly(product, resolved, inventory);
   const complete = resolved.complete && components.length > 0 && components.every(component => Number.isSafeInteger(component.qty) && component.qty > 0);
   const primary = listingKitItem(resolved, inventory);
+  const ownerConfirmedContents = primary && override
+    ? ownerConfirmedContentsForListing([override], storefrontAccount, product.productId, String(primary._id), resolved.components)
+    : undefined;
   const kit = canonicalKitContents(
-    resolved.components, inventory, primary?.compatibility?.included_with_rental ?? [], primary ? String(primary._id) : undefined,
+    resolved.components,
+    inventory,
+    ownerConfirmedContents?.lines ?? primary?.compatibility?.included_with_rental ?? [],
+    primary ? String(primary._id) : undefined,
+    ownerConfirmedContents?.lines,
   );
   const verifiedContents = complete && resolved.owned === true && !classifiedMarketing;
   const inventoryFacts = {

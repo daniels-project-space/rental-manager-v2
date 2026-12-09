@@ -1,7 +1,56 @@
 import { renterItemNames } from "./renter_item_names";
 import { describe, expect, it } from "vitest";
-import { unsupportedKitClaims } from "./kit_claims";
+import { assessIncludedKitAnswer, explicitListingIncludedContents, unsupportedKitClaims } from "./kit_claims";
 const kit = { names: ["Sony A7 V"], contents: ["Sony A7 V", "NP-FZ100 batteries", "256GB card"] };
+describe("source-backed explicit kit inclusion answers", () => {
+ const evidence = [{ names: ["BMPCC 6K Pro"], contents: ["1× 2TB SSD", "5× NP-F570 batteries"], requested_item: true, source: "owner-confirmed kit contents", recorded_at: Date.now() }];
+ it("passes a complete answer grounded in the selected kit manifest", () => {
+  expect(assessIncludedKitAnswer("Does this kit include a 1TB or 2TB SSD?", "This kit includes one 2TB SSD.", evidence)?.status).toBe("pass");
+ });
+ it("fails a conflicting capacity or an answer that omits the requested capacity", () => {
+  expect(assessIncludedKitAnswer("Does this kit include a 1TB or 2TB SSD?", "It includes a 1TB SSD.", evidence)?.status).toBe("fail");
+  expect(assessIncludedKitAnswer("Does this kit include a 1TB or 2TB SSD?", "Yes, it includes an SSD.", evidence)?.status).toBe("fail");
+ });
+ it("does not assess unsupported or non-inclusion specification questions", () => {
+  expect(assessIncludedKitAnswer("Does the camera autofocus?", "Yes, it does.", evidence)).toBeNull();
+  expect(assessIncludedKitAnswer("Does this kit include an SSD?", "Yes, a 2TB SSD.", [{...evidence[0], source: undefined}])).toBeNull();
+ });
+ it("scopes a count question to the named accessory when the renter asks about multiple components", () => {
+  const fullFrame = [{
+   names: ["BMPCC 6K Full Frame"],
+   contents: ["5× NP-F570 batteries", "1× Lexar Professional 1TB CFexpress Type B card"],
+   requested_item: true,
+   source: "owner-confirmed kit contents",
+   recorded_at: Date.now(),
+  }];
+  const answer = "Yes, it includes a 1TB Lexar Professional CFexpress Type B card, and comes with 5 NP-F570 batteries and a charger.";
+  expect(assessIncludedKitAnswer(
+   "Does the BMPCC 6K Full Frame come with a CFexpress card, and how many batteries are included?",
+   answer,
+   fullFrame,
+  )?.status).toBe("pass");
+  expect(assessIncludedKitAnswer(
+   "How many NP-F570 batteries are included, and what CFexpress Type B card comes with the Full Frame?",
+   answer,
+   fullFrame,
+  )?.status).toBe("pass");
+ });
+});
+it("binds a demonstrative kit reference to the immediately named addition, not the existing booking",()=>{
+ const existing={names:["BMPCC 6K Full Frame"],contents:["1× 1TB CFexpress card","5× NP-F570 batteries"],booked_camera:true};
+ const addition={names:["BMPCC 6K Pro"],contents:["1x BMPCC 6K Pro","5× NP-F570 batteries","1× 2TB SSD","1× camera cage","1× hard carrying case"],kind:"camera"};
+ const answer="Adding the BMPCC 6K Pro (Option 1) for 12 December is available. This kit includes the BMPCC 6K Pro body, 5× NP-F570 batteries, a 2TB SSD, camera cage, and hard carry case.";
+ expect(unsupportedKitClaims(answer,[existing,addition],["BMPCC 6K Full Frame"])).toEqual([]);
+ expect(unsupportedKitClaims(answer.replace("2TB SSD","4TB SSD"),[existing,addition],["BMPCC 6K Full Frame"])).not.toEqual([]);
+});
+it("attributes a removed kit's components to the single selected item rather than the proposed replacement",()=>{
+ const original={names:["BMPCC 6K Full Frame"],contents:["5× NP-F570 batteries","Tilta cage","1× EF-to-L mount adapter"],booked_camera:true};
+ const alternative={names:["Sony A7 III"],contents:["3× Sony NP-FZ100 batteries"],kind:"camera"};
+ const text="I'd recommend the Sony A7 III. Replacing the BMPCC would also remove its included kit (such as the EF-to-L mount adapter, Tilta cage, and NP-F570 batteries).";
+ expect(unsupportedKitClaims(text,[original,alternative],["BMPCC 6K Full Frame"])).toEqual([]);
+ expect(unsupportedKitClaims(text.replace("Tilta cage","DJI microphone"),[original,alternative],["BMPCC 6K Full Frame"])).not.toEqual([]);
+ expect(unsupportedKitClaims(text.replace("BMPCC","Sony FX3"),[original,alternative],["BMPCC 6K Full Frame"])).not.toEqual([]);
+});
 describe("inclusion owner scopes in actual booked-kit replies", () => {
  const camera={names:renterItemNames("BMPCC 6K Full Frame"),contents:["Canon EF-to-L mount adapter"],booked_camera:true};
  const lens={names:["Canon EF 16-35mm f2.8"],contents:["Canon EF 16-35mm f2.8"]};
@@ -122,6 +171,9 @@ describe("per-item included-content claims", () => {
     const newer = { names: ["Sony A7 III"], contents: ["NP-FZ100 batteries"] };
     expect(unsupportedKitClaims("Sony A7 III includes NP-FZ100 batteries.", [older, newer])).toEqual([]);
     expect(unsupportedKitClaims("Sony A7 II includes NP-FZ100 batteries.", [older, newer]).map(f => f.content)).toEqual(["battery"]);
+    expect(unsupportedKitClaims("The A7 III kit includes NP-FZ100 batteries.", [older, newer])).toEqual([]);
+    expect(unsupportedKitClaims("The A7 II kit includes NP-FZ100 batteries.", [older, newer]).map(f => f.content)).toEqual(["battery"]);
+    expect(unsupportedKitClaims("The A7S III kit includes NP-FZ100 batteries.", [older, newer])).not.toEqual([]);
   });
   it("preserves actual-kit clarification without treating excluded types as inclusions", () => {
     const bm = { names: ["Blackmagic 6K Full Frame"], contents: ["5 × NP-F570 batteries", "1 × 1TB CFexpress Type B card"] };
@@ -240,5 +292,53 @@ describe("included components do not take ownership of their parent kit",()=>{
  });
  it("does not lend the camera contents to a separately named lens",()=>{
   expect(unsupportedKitClaims("Blackmagic 6K Full Frame is the camera. Canon EF 24-105mm f4 includes a 1TB CFexpress Type B card.",[camera,...components])).not.toEqual([]);
+ });
+});
+
+describe("replacement proposals retain the replacement kit as the subject", () => {
+ const oldKit={names:renterItemNames("BMPCC 6K Full Frame"),contents:["5 × NP-F570 batteries","1TB CFexpress Type B card"]};
+ const sony={names:renterItemNames("Sony A7 III"),contents:["3 × Sony NP-FZ100 batteries","2× 128GB SD cards","Sony dual battery charger"]};
+ const fx3={names:["Sony FX3"],contents:["3 × Sony NP-FZ100 batteries"]};
+ const text="I'd recommend our Sony A7 III instead. Replacing the BMPCC 6K Full Frame with the A7 III body kit would bring the total to £18. The kit comes with 3× NP-FZ100 batteries, a dual charger, and 2× 128GB SD cards.";
+ it("checks the captured follow-up against the proposed kit",()=>expect(unsupportedKitClaims(text,[oldKit,sony],oldKit.names)).toEqual([]));
+ it("binds a kit to its uniquely identified camera body when listed first",()=>{
+  const camera={...sony,kind:"camera"};
+  const captured="The kit includes the Sony A7 III body, 3× Sony NP-FZ100 batteries, a dual battery charger, and 2× 128GB SD cards.";
+  expect(unsupportedKitClaims(captured,[{...oldKit,kind:"camera"},camera],["BMPCC 6K Full Frame"])).toEqual([]);
+  expect(unsupportedKitClaims(captured.replace("3× Sony NP-FZ100", "5× NP-F570"),[oldKit,camera],["BMPCC 6K Full Frame"])).not.toEqual([]);
+  expect(unsupportedKitClaims(captured,[oldKit,{...camera,kind:undefined}],["BMPCC 6K Full Frame"])).not.toEqual([]);
+ });
+ it("resolves the abbreviated source only against the uniquely selected kit",()=>{
+  const abbreviated=text.replace("BMPCC 6K Full Frame with", "BMPCC 6K with");
+  expect(unsupportedKitClaims(abbreviated,[oldKit,sony],["BMPCC 6K Full Frame"])).toEqual([]);
+ });
+ it("still rejects incorrect contents and unclear replacement choices",()=>{
+  expect(unsupportedKitClaims(text.replace("3× NP-FZ100","5× NP-F570"),[oldKit,sony],oldKit.names)).not.toEqual([]);
+  expect(unsupportedKitClaims(text.replace("A7 III body kit would", "A7 III or Sony FX3 would"),[oldKit,sony,fx3],oldKit.names)).not.toEqual([]);
+ });
+});
+
+describe("account-scoped listing inclusion evidence",()=>{
+ const description=`This set comes ready to shoot with a variable ND filter and protective cage.\n\n⭐️ Included in this rental set ⭐️\n\t•\t1× Tilta protective cage\n\t•\t1× Variable ND filter\n\t•\t1× 1TB Lexar Professional CFexpress Type B card (1700MB/s)\n\t•\t3× NP-F570 batteries\n\t•\t1× Battery charger\n\t•\t1× Lens mount cap\n\t•\t1× Carry case\n\nAbout us\n\t•\tPickup in Central London (Trafalgar Square area)\n\n⚡️ Popular Combos ⚡️\n\t•\tDJI Ronin RS3 Pro gimbal\n\nPlease kindly note:\n\t•\tWe always provide chargers with the equipment.`;
+ const included=explicitListingIncludedContents(description);
+ it("extracts only the exact explicit set list, not nearby pickup, combo, or general-note prose",()=>{
+  expect(included).toEqual([
+   "1× Tilta protective cage","1× Variable ND filter","1× 1TB Lexar Professional CFexpress Type B card (1700MB/s)",
+   "3× NP-F570 batteries","1× Battery charger","1× Lens mount cap","1× Carry case",
+  ]);
+ });
+ it("accepts an exact listing-attributed accessory while respecting physical kit evidence",()=>{
+  const kit={names:["BMPCC 6K Full Frame"],contents:["5× NP-F570 batteries","1× 1TB CFexpress Type B card"],listing_contents:included,listing_source:"online_listings" as const};
+  const reply="Yes, the kit includes the 1TB CFexpress Type B card (described in the listing as the Lexar Professional 1TB card), and the listing also notes a battery charger as included.";
+  expect(unsupportedKitClaims(reply,[kit],["BMPCC 6K Full Frame"])).toEqual([]);
+  expect(unsupportedKitClaims("A battery charger is included with the set.", [{...kit,contents:[]}], ["BMPCC 6K Full Frame"])).not.toEqual([]);
+ });
+ it("does not let a stale listing count override a different physical count",()=>{
+  const kit={names:["BMPCC 6K Full Frame"],contents:["5× NP-F570 batteries"],listing_contents:included,listing_source:"online_listings" as const};
+  expect(unsupportedKitClaims("The listing specifies three NP-F570 batteries as included.",[kit],["BMPCC 6K Full Frame"])).not.toEqual([]);
+ });
+ it("extracts a listing's direct kit-introduction heading without opening later prose",()=>{
+  const description="In this kit, you'll find everything you need to start shooting:\n• Camera cage\n• Protective carrying case\n\nAbout us\n• Collection in Central London";
+  expect(explicitListingIncludedContents(description)).toEqual(["Camera cage","Protective carrying case"]);
  });
 });

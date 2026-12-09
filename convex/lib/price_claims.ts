@@ -15,15 +15,35 @@ export type PriceEvidence = {
   names: string[]; kind: "rental" | "basket" | "replacement";
   quote_role?: "base" | "proposed_line" | "addition" | "inquiry";
   daily_rate_gbp?: number; base_rate_gbp?: number; total_gbp?: number;
+  /** Transaction receipt for an already-applied Lab travel adjustment. */
+  travel_adjustment?: { base_total_gbp: number; amount_gbp: number; total_gbp: number };
   days?: number; quantity?: number; start_date?: string; end_date?: string;
   items?: Array<{name:string;quantity:number}>;
-  proposal?: {base_physical_identity_key?:string;base_total_gbp?:number;removed_listings?:Array<{product_id:number;quantity:number}>;removed_items?:Array<{name:string;quantity:number}>;base_items:Array<{name:string;quantity:number}>;added_items:Array<{name:string;quantity:number}>;added_listings?:Array<{product_id:number;quantity:number}>;additional_cost_gbp?:number;physical_identity_key?:string};
+  proposal?: {base_physical_identity_key?:string;base_total_gbp?:number;removed_listings?:Array<{product_id:number;quantity:number}>;removed_items?:Array<{name:string;quantity:number}>;base_items:Array<{name:string;quantity:number}>;added_items:Array<{name:string;quantity:number;aliases?:string[]}>;added_listings?:Array<{product_id:number;quantity:number}>;additional_cost_gbp?:number;physical_identity_key?:string};
   date_proposal?: import("./renter_date_proposal").DateProposalEvidence;
   call_id: string; source: string;
   required_accessory_names?: string[];
 };
 const norm = (s: string) => s.toLowerCase().replace(/’/g, "'").replace(/\b(pl|ef)\s*(?:to|→)\s*(sony\s+e|l|rf|ef|e)\s*(?:mount\s*)?(?:adapter)?\b/g,(_,from:string,to:string)=>`mountadapter ${from} ${to.replace(/^sony\s+/,"")}`).replace(/\bmount\s+adapter\b/g,"mountadapter").replace(/[^a-z0-9]+/g, " ").trim();
 const aliases = (names: string[]) => [...new Set(names.flatMap(n => renterItemNames(n).flatMap(a => [norm(a), norm(shortItemName(a)), norm(a.replace(/^Sony\s+(?=(?:FX\d+|A7)\b)/i, ""))])))];
+
+/**
+ * Resolve inquiry context once from server-verified generation evidence.
+ * The Lab, production draft guard, and send-time recheck must agree about
+ * whether a quote belongs to a fresh inquiry or an existing booking.
+ */
+export function hasVerifiedNewInquiryContext(evidence?: {
+  rental_request?: { kind?: unknown } | null;
+  stock_quotes?: ReadonlyArray<{ new_inquiry?: unknown }> | null;
+  stock?: ReadonlyArray<{ new_inquiry?: unknown }> | null;
+  prices?: ReadonlyArray<PriceEvidence> | null;
+} | null): boolean {
+  return evidence?.rental_request?.kind === "inquiry" ||
+    evidence?.stock_quotes?.some(quote => quote.new_inquiry === true) === true ||
+    evidence?.stock?.some(receipt => receipt.new_inquiry === true) === true ||
+    evidence?.prices?.some(price => price.kind === "basket" &&
+      price.source === "native_inquiry_basket" && price.quote_role === "inquiry") === true;
+}
 
 /** A supported lens price does not price the adapter needed to use it. */
 export function incompleteSetupQuotes(text: string, evidence: PriceEvidence[]): string[] {
@@ -80,7 +100,7 @@ function priceClauseAfterAmount(segment:string) {
 }
 
 /** Checks recognised currency claims against their subject, purpose and scope. */
-export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], request: StockRequest, latestRenterMessage="",record?:BookingRecord|null) {
+export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], request: StockRequest, latestRenterMessage="",record?:BookingRecord|null, verifiedDeliveryFeeGbp?:number|null,newInquiry=false) {
   text=withoutBookingRecord(text,record);
   const failures: string[] = [];
   const moneyRoles = new Map(amendmentMoneyClaims(text).map(claim => [claim.index, claim.role]));
@@ -97,6 +117,33 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
   const breakdowns=parenthesizedPriceBreakdowns(text);
   const quoteGroups=itemQuoteGroups(text);
   const distinctKnown=known.filter((item,index)=>!known.slice(0,index).some(previous=>same(previous.names,item.names)));
+  // A checkout-verified delivery quote can support an all-in total only when
+  // it is paired with the exact current basket quote for the same dates and
+  // physical item quantities. A fee by itself must never authorize an
+  // arbitrary rental-plus-delivery amount.
+  const deliveryBaseTotals: number[] = [];
+  if (typeof verifiedDeliveryFeeGbp === "number" && Number.isFinite(verifiedDeliveryFeeGbp) &&
+      request.start_date && request.end_date && duration != null && request.items.length) {
+    for (const quote of evidence) {
+      if (quote.kind !== "basket" || quote.total_gbp == null || !Number.isFinite(quote.total_gbp) ||
+          !quote.call_id || !quote.source || quote.days !== duration ||
+          quote.start_date !== request.start_date || quote.end_date !== request.end_date ||
+          !quote.items || quote.items.length !== request.items.length || quote.proposal || quote.date_proposal ||
+          quote.quote_role === "addition" || quote.quote_role === "proposed_line") continue;
+      const remaining = [...quote.items];
+      const matchesCurrentBasket = request.items.every(item => {
+        const index = remaining.findIndex(line =>
+          same([item.name, ...(item.aliases ?? [])], [line.name]) && line.quantity === item.quantity,
+        );
+        if (index < 0) return false;
+        remaining.splice(index, 1);
+        return true;
+      });
+      if (matchesCurrentBasket && remaining.length === 0) deliveryBaseTotals.push(quote.total_gbp);
+    }
+  }
+  const renterAskedDeliveryTotal = /\b(?:delivery|courier)\b/i.test(latestRenterMessage) &&
+    /\b(?:total|overall|altogether)\b/i.test(latestRenterMessage);
   let subject: string[] = request.items.length === 1 ? [request.items[0].name, ...(request.items[0].aliases ?? [])] : [];
   let subjectQuantity: number | undefined;
   let pendingProposalTotal = false;
@@ -165,7 +212,12 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
     // An unchanged booking amount belongs to the current order, even when a
     // preceding paragraph discussed another item or the trailing text lists
     // supplied components. It still needs the current order's exact receipt.
-    let bookingSubject = /^\s*(?:(?:your|our|my|the|this|current|confirmed)\s+)*(?:booking|order|rental|hire)(?:\s+(?:total|price|cost))?\s+(?:remains|stays|is\s+still)(?:\s+(?:unchanged|the\s+same|set|confirmed|agreed))?(?:\s+(?:at|priced\s+at))?\s*$/i.test(segment);
+    let bookingSubject = /^\s*(?:(?:your|our|my|the|this|current|confirmed)\s+)*(?:booking|order|rental|hire)(?:\s+(?:total|price|cost))?\s+(?:remains|stays|is\s+still)(?:\s+(?:unchanged|the\s+same|set|confirmed|agreed))?(?:\s+(?:at|priced\s+at))?\s*$/i.test(segment) ||
+      /\b(?:current|existing|confirmed)\s+(?:booking|order|rental|hire)\b/i.test(segment);
+    // "£32 reduction from £50" refers to the current basket in an explicit
+    // replacement comparison. The previous reduction still needs its own
+    // Native before/after receipt, and this amount needs the current price.
+    if(/^\s*(?:reduction|saving|decrease)\s+from\s*$/i.test(segment) && /\b(?:swap|swapping|replace|replacing|switch|switching)\b/i.test(text.slice(0,pos).split(/;|\n|(?<=[.!?])\s+/).at(-1)??""))bookingSubject=true;
     const currentBookingReference = /\b(?:current|existing|confirmed)\s+([^£.!?()]{0,70}?)\s+(?:booking|order)\s*\(\s*$/i.exec(segment);
     if (currentBookingReference && request.items.length === 1 && aliases([request.items[0].name, ...(request.items[0].aliases ?? [])]).some(name => ` ${name} `.includes(` ${norm(currentBookingReference[1])} `))) bookingSubject = true;
     // In “the lens pairs with the adapter, which is £10/day”, only the
@@ -190,7 +242,15 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
       const genericNamed = withoutDurationReference(named, segmentDates.matched_text ? norm(segmentDates.matched_text) : undefined)
         .replace(/^(?:new|updated|revised)\s+(?=(?:total|price|rate|daily rate)\b)/i, "")
         .replace(/^adding\s+(?=(?:it|this|that|them|these|those)\b)/i, "");
-      const generic = /^(?:it|that|this|they|these|those|(?:the\s+)?(?:total|price|rate|daily rate|rental|hire|booking|order|kit|camera|body|set)(?:\s+for\s+(?:(?:the\s+)?\d+\s+days?(?:\s+(?:hire|rental|booking))?|(?:these|those|the requested)\s+dates|this\s+(?:hire|rental|booking)))?)$/i.test(genericNamed);
+      // A dated preface such as "for your requested date on 26 November
+      // (1 day), the camera rental total" is a scope, not another item.
+      // Restrict this grammar to generic labels: a named alternative still
+      // needs its own receipt and the date/duration are validated below.
+      const dateFreeNamed = segmentDates.matched_text
+        ? named.replace(norm(segmentDates.matched_text), " ").replace(/\s+/g, " ").trim() : "";
+      const genericDatedTotal = request.items.length === 1 && !!segmentDates.matched_text &&
+        /^for\s+(?:(?:your|the)\s+)?(?:requested|selected|booked)\s+dates?\s+(?:on|of)?\s*(?:\d+\s+days?\s+)?(?:the\s+)?(?:(?:camera|body|kit)\s+)?(?:rental|hire|booking)(?:\s+(?:total|price|cost))?$/i.test(dateFreeNamed);
+      const generic = genericDatedTotal || /^(?:it|that|this|they|these|those|(?:the\s+)?(?:total|price|rate|daily rate|rental|hire|booking|order|kit|camera|body|set)(?:\s+for\s+(?:(?:the\s+)?\d+\s+days?(?:\s+(?:hire|rental|booking))?|(?:these|those|the requested)\s+dates|this\s+(?:hire|rental|booking)))?)$/i.test(genericNamed);
       const unsupportedQualifiedLens = !exactOffering && declaredLensReferences(genericNamed).find(reference=>!focalSubjects.has(reference));
       const referenceLabel=withoutDurationReference(explicitSubject[1],segmentDates.matched_text)
         .replace(/^(?:(?:one|two|three|four|\d+)\s+)?(?:extra|additional)\s+/i,"");
@@ -237,8 +297,11 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
     }
     const local = text.slice(Math.max(consumed, text.lastIndexOf("\n", pos)+1), pos) + m[0] + after;
     const daily = /^\s*(?:\/\s*day|per\s+day|a\s+day|daily)\b/i.test(following) || /\b(?:daily\s+(?:rate|price)|per\s+day)\s*(?:is|of|:)\s*$/i.test(text.slice(consumed,pos));
-    const base = /\b(?:one[ -]day|1[ -]day|base|usual|normally|standard)\b/i.test(local);
-    const purpose = /\b(?:discount|refund)\b/i.test(local) ? "adjustment"
+    // A one-day rental total is still tied to its actual date. Only treat a
+    // one-day reference as an undated base rate when it is explicitly a rate.
+    const base = /\b(?:base|usual|normally|standard)\b/i.test(local) ||
+      daily && /\b(?:one[ -]day|1[ -]day)\b/i.test(local);
+    const purpose = /\b(?:discount|refund|travel\s+(?:adjustment|compensation)|compensation\s+for\s+travel)\b/i.test(local) ? "adjustment"
       : /\b(?:deposit|security\s+hold)\b/i.test(local) ? "deposit"
       : /\b(?:replacement\s+(?:cost|value)|insured\s+value)\b/i.test(local) ? "replacement"
       : /\b(?:delivery|courier|postage)\b/i.test(local) ? "delivery" : "rental";
@@ -255,6 +318,8 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
     const quantity = declaredQuantity ?? requested?.quantity ?? (request.items.length && new Set(request.items.map(i=>i.quantity)).size===1 ? request.items[0].quantity : undefined);
     const amount = Number(m[1].replace(/,/g, ""));
     const breakdown=breakdowns.get(pos);
+    const currentBookingTotalClaim=/\b(?:current|existing|confirmed)\s+(?:booking|order|rental|hire)\s+(?:total|price|cost)\b/i.test(
+      `${text.slice(Math.max(text.lastIndexOf("\n",pos),text.lastIndexOf(";",pos))+1,pos)}${m[0]}`);
     const breakdownMembers=breakdown?.valid ? breakdown.parts.map(part=>{
       const count=/^(\d+|one|two|three|four)(?:\s+[x×]?\s*|[x×]\s*)/i.exec(part.reference);
       const match=priceReference(part.reference.slice(count?.[0].length??0),distinctKnown);
@@ -272,16 +337,17 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
     // change quote, even when a coincidental line price equals the difference.
     const replacementAdjustment = moneyRole === "reduction" || moneyRole === "increase" &&
       evidence.some(e => e.kind === "basket" && !!e.proposal?.removed_items?.length);
-    const explicitBookingTotal = /\b(?:(?:your|our|my)\s+(?:(?:new|updated|revised|complete|full)\s+)?(?:(?:booking|order|rental|hire)\s+)?(?:(?:new|updated|revised)\s+)?total|(?:this|current|the)\s+(?:(?:new|updated|revised|complete|full)\s+)?(?:booking|order|rental|hire)\s+(?:(?:new|updated|revised)\s+)?total)\b/i.test(segment);
+    const explicitBookingTotal = /\b(?:(?:your|our|my)\s+(?:(?:new|updated|revised|complete|full|combined)\s+)?(?:(?:booking|order|rental|hire)\s+)?(?:(?:new|updated|revised)\s+)?total|(?:this|current|the)\s+(?:(?:(?:new|updated|revised|complete|full|combined)\s+)?(?:booking|order|rental|hire)|(?:new|updated|revised|complete|full|combined))\s+(?:(?:new|updated|revised)\s+)?total)\b/i.test(segment);
     const conditionalTotal = /\b(?:would|could)\s+(?:bring|take|make|increase|raise)\b[^£.!?]{0,90}\btotal\b/i.test(segment);
     // A prior amount ends the local currency segment, but does not end its
     // conditional sentence: "Adding both would be £70, bringing your total
     // to £194" still describes a proposal. Never carry this across sentences.
     const sentenceBeforeAmount=text.slice(0,pos).split(/;|\n|(?<=[.!?])\s+/).at(-1) ?? "";
-    const continuedConditionalTotal=explicitBookingTotal &&
-      /^\s*(?:(?:extra|additional|more|less|off)\s*)?[,–—-]?\s*(?:which\s+)?(?:bringing|taking|making|increasing|raising)\b/i.test(segment) &&
-      /\b(?:would|could)\b/i.test(sentenceBeforeAmount) && /£/.test(sentenceBeforeAmount);
+    const explicitTotal=explicitBookingTotal || /\b(?:the|your|our|my)\s+(?:(?:new|updated|revised|complete|full)\s+)?total\b/i.test(segment);
     const baselineTotal = conditionalTotal && /\bfrom\s*$/i.test(segment);
+    const continuedConditionalTotal=!baselineTotal && explicitTotal &&
+      /\b(?:(?:and|which)\s+)?(?:(?:would|could)\s+)?(?:bring(?:ing)?|tak(?:e|ing)|mak(?:e|ing)|increas(?:e|ing)|rais(?:e|ing))\b[^£.!?]{0,80}\btotal\b/i.test(segment) &&
+      /\b(?:would|could)\b/i.test(sentenceBeforeAmount) && /£/.test(sentenceBeforeAmount);
     const proposalTotal = explicitBookingTotal && !baselineTotal && /\b(?:would|could)\b/i.test(segment) || conditionalTotal && !baselineTotal || continuedConditionalTotal || pendingProposalTotal && /^\s*(?:up\s+)?to\s*$/i.test(segment);
     pendingProposalTotal = baselineTotal;
     const componentAddition = pricedComponents.length > 1 && /^\s*(?:\/\s*day|per\s+day|a\s+day)?\s*\)?\s*[,–—-]?\s*(?:which\s+)?(?:bringing|taking|making)\s+(?:the\s+)?(?:addition|additions|additional cost)\s+(?:to|of)\s*$/i.test(segment);
@@ -308,10 +374,140 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
     const currentBookedPrice = /\b(?:current|existing|confirmed|booked|already|remains|stays)\b/i.test(segment) &&
       !/\b(?:would|could|add|adding)\b/i.test(segment);
     const additionPrice = !bookingSubject && !currentBookedPrice && /\b(?:extra|additional|another|second|third|fourth|2nd|3rd|4th)\b/i.test(segment);
-    const dateAdjustment = /\b(?:extend|extending|extension|date change|shorten|shortening)\b/i.test(segment) && /\b(?:extra|additional|less|reduction)\b/i.test(segment+text.slice(pos+m[0].length,pos+m[0].length+24));
-    const candidates = evidence.filter(e => (!additionPrice || basket ||
-      e.source !== "lab_order_quote" && e.quote_role !== "base" && e.quote_role !== "proposed_line") && !unresolvedPair && e.call_id && e.source && (dateAdjustment ? e.kind === "basket" && !!e.date_proposal : basket ? e.kind === "basket" && (!proposalTotal || !!e.proposal || !!e.date_proposal) && (groupAddition ? e.quote_role==="addition" : e.quote_role!=="addition") : e.kind !== "basket" && same(subject,e.names)));
-    const proven = candidates.some(e => {
+    // A delta can precede its amount or follow it directly ("£40 extra").
+    // Words introducing the next amount cannot reclassify this amount.
+    const dateAdjustment = /\b(?:extend|extending|extension|date change|shorten|shortening)\b/i.test(segment) &&
+      (moneyRole === "increase" || moneyRole === "reduction") &&
+      (/\b(?:extra|additional|less|reduction|increase)\b/i.test(segment) ||
+        /^\s*(?:extra|additional|less)\b/i.test(following));
+    // A date-quote comparison is not another equipment price. Accept its
+    // delta only when the same sentence names the exact proposed total/date,
+    // the Native date proposal matches that quote, and a saved current-order
+    // receipt proves the proposal's before-total and unchanged members.
+    const dateChangeComparisonTail=text.slice(pos+m[0].length).split(/[;\n]|(?<=[.!?])\s+/)[0]??"";
+    const labelledDateChangeDelta=/^\s*,?\s*(?:(?:which|that)\s+is\s+)?\(?\s*(?:an?\s+)?(increase|reduction|decrease)\s+of\s*$/i.exec(segment)?.[1]?.toLowerCase();
+    // Gemini sometimes expresses a date-quote delta as a parenthetical
+    // "(an additional £50)" after the exact quoted total. The shared money
+    // parser already labels that amount as an increase; interpret it as a
+    // date delta only when the exact native before/after quote below proves it.
+    const parentheticalDateChangeIncrease=moneyRole==="increase"&&
+      /^\s*\(\s*(?:an?\s+)?(?:additional|extra)\s*$/i.test(segment);
+    const naturalLanguageDateChangeIncrease=moneyRole==="increase"&&
+      /^\s*,?\s*which\s+is\s+(?:an?\s+)?(?:additional|extra)\s*$/i.test(segment);
+    const differenceDateChangeDelta=/^\s*,?\s*which\s+is\s+(?:a\s+)?$/i.test(segment) &&
+      /^\s*difference\s+from\s+(?:(?:the|your)\s+)?current\s+(?:(?:one|1|two|2|three|3|four|4)\s*[- ]day\s+)?(?:£\s*\d+(?:,\d{3})*(?:\.\d{1,2})?\s+)?(?:total|booking|order|rental|request|hire)\b/i.test(dateChangeComparisonTail);
+    const differenceOfDateChangeDelta=/^\s*\(?\s*(?:a\s+)?difference\s+of\s*$/i.test(segment) &&
+      /^\s*from\s+(?:(?:the|your)\s+)?current\b/i.test(dateChangeComparisonTail);
+    const labelledCurrentBookingDelta=/^\s*from\s+(?:(?:the|your)\s+)?current\s+(?:(?:one|1|two|2|three|3|four|4)\s*[- ]day\s+)?(?:£\s*\d+(?:,\d{3})*(?:\.\d{1,2})?\s+)?(?:total|booking|order|rental|request|hire)\b/i.test(dateChangeComparisonTail);
+    const dateChangeComparisonRole=labelledDateChangeDelta??(parentheticalDateChangeIncrease||naturalLanguageDateChangeIncrease?"increase":undefined)??(differenceDateChangeDelta||differenceOfDateChangeDelta?"difference":undefined);
+    const dateChangeComparisonShape=!!dateChangeComparisonRole && (labelledDateChangeDelta !== undefined || parentheticalDateChangeIncrease || naturalLanguageDateChangeIncrease || differenceDateChangeDelta || differenceOfDateChangeDelta ||
+      labelledCurrentBookingDelta || /^\s*from\s+(?:(?:the|your)\s+)?(?:current|existing|original)\s+(?:(?:one|1|two|2|three|3|four|4)\s*[- ]day\s+)?total\b/i.test(following));
+    const comparisonClauses=text.slice(0,pos).split(/;|\n|(?<=[.!?])\s+/);
+    const latestComparisonSentence=comparisonClauses.at(-1) ?? "";
+    const previousComparisonSentence=comparisonClauses.at(-2) ?? "";
+    const linkedDateChangeLead=/\b(?:extend\w*|extension|move\w*|change\w*|reschedul\w*)\b/i.test(previousComparisonSentence) &&
+      itemQuoteDateScope(previousComparisonSentence,"",request.start_date).explicit &&
+      itemQuoteDateScope(previousComparisonSentence,"",request.start_date).valid &&
+      /^\s*(?:that|this)\s+(?:would|could)\s+(?:bring|take|make|set)\b/i.test(latestComparisonSentence);
+    // Keep a quote and its immediately following demonstrative price sentence
+    // together only when the first sentence states an explicit date change
+    // and the second directly says "That/This would ...". A distant date or
+    // unrelated sentence can never lend scope to a price claim.
+    const comparisonSentence=linkedDateChangeLead
+      ? `${previousComparisonSentence} ${latestComparisonSentence}`
+      : latestComparisonSentence;
+    const proposalComparisonText=comparisonSentence.replace(/\s*\(?\s*(?:an?\s+)?(?:increase|reduction|decrease)\s+of\s*$/i,"");
+    const comparisonDateScope=itemQuoteDateScope(proposalComparisonText,"",request.start_date);
+    const comparisonDays=claimedRentalDays(proposalComparisonText);
+    const exactMembers=(left:Array<{name:string;quantity:number}>|undefined,right:Array<{name:string;quantity:number}>|undefined)=>{
+      if(!left||!right||left.length!==right.length)return false;
+      const remaining=[...right];
+      return left.every(item=>{const index=remaining.findIndex(candidate=>same([item.name],[candidate.name])&&item.quantity===candidate.quantity);if(index<0)return false;remaining.splice(index,1);return true;});
+    };
+    const exactDateProposal=evidence.find(proposal=>{
+        const p=proposal.date_proposal;
+        if(proposal.kind!=="basket"||proposal.source!=="native_lab_date_proposal"||!p||!p.before_context_key.trim()||!p.physical_identity_key?.trim()||
+          proposal.total_gbp==null||!Number.isFinite(p.base_total_gbp)||!proposal.start_date||!proposal.end_date||proposal.days==null||
+          !comparisonDateScope.explicit||!comparisonDateScope.valid||comparisonDateScope.start_date!==proposal.start_date||comparisonDateScope.end_date!==proposal.end_date||
+          comparisonDays!==null&&comparisonDays!==proposal.days||inclusiveRentalDays(proposal.start_date,proposal.end_date)!==proposal.days||
+          !exactMembers(proposal.items,request.items.map(item=>({name:item.name,quantity:item.quantity}))))return false;
+        const base=evidence.some(receipt=>receipt.kind==="basket"&&receipt.source==="lab_order_quote"&&receipt.total_gbp!=null&&
+          cents(receipt.total_gbp)===cents(p.base_total_gbp)&&receipt.start_date===p.from_start_date&&receipt.end_date===p.from_end_date&&
+          exactMembers(receipt.items,proposal.items));
+        if(!base)return false;
+        const quotedTotal=proposal.total_gbp;
+        if(quotedTotal==null)return false;
+        const mentionsProposedTotal=[...proposalComparisonText.matchAll(/£\s*(\d+(?:,\d{3})*(?:\.\d+)?)/g)].some(match=>
+          cents(Number(match[1].replace(/,/g,"")))===cents(quotedTotal)&&
+          /\b(?:total|booking|rental|hire)\b/i.test(proposalComparisonText.slice(0,match.index)));
+        if(!mentionsProposedTotal)return false;
+        return true;
+      });
+    const verifiedDateProposalDelta=!!exactDateProposal&&dateChangeComparisonShape&&dateChangeComparisonRole!==undefined&&(()=>{
+      const p=exactDateProposal.date_proposal!;
+      const currentDaysText=/\b(?:the\s+)?current\s+(one|1|two|2|three|3|four|4|\d+)\s*[- ]day\b/i.exec(dateChangeComparisonTail)?.[1]?.toLowerCase();
+      const currentDays=currentDaysText ? ({one:1,two:2,three:3,four:4} as Record<string,number>)[currentDaysText]??Number(currentDaysText) : null;
+      if(currentDays!==null && (!p.from_start_date||!p.from_end_date||currentDays!==inclusiveRentalDays(p.from_start_date,p.from_end_date)))return false;
+      const change=exactDateProposal.total_gbp!-p.base_total_gbp;
+      const delta=dateChangeComparisonRole==="increase"?change:dateChangeComparisonRole==="difference"?Math.abs(change):-change;
+      return delta>=0&&cents(delta)===cents(amount);
+    })();
+    const verifiedCurrentDateProposalTotal=!!exactDateProposal&&
+      /\b(?:the|your)\s+current\s*$/i.test(segment)&&/^\s*(?:total|booking|order|rental|request|hire)\b/i.test(following)&&
+      exactDateProposal.date_proposal!=null&&cents(amount)===cents(exactDateProposal.date_proposal.base_total_gbp);
+    if(verifiedDateProposalDelta||verifiedCurrentDateProposalTotal){consumed=end;continue;}
+    const retainedTravelAdjustment = purpose === "adjustment" &&
+      /\b(?:travel\s+(?:adjustment|compensation)|compensation\s+for\s+travel)\b/i.test(local) &&
+      !/\b(?:new|extra|additional)\s+(?:£\s*\d+(?:\.\d{1,2})?\s+)?(?:travel\s+(?:adjustment|compensation)|compensation\s+for\s+travel)\b/i.test(local) &&
+    /\b(?:your|existing|accepted|agreed|applied|already\s+(?:applied|accepted|agreed)|including)\b/i.test(local);
+    const currentSingleItemTotal=basket&&!proposalTotal&&!groupAddition&&!replacementAdjustment&&request.items.length===1;
+    const candidates = evidence.filter(e => retainedTravelAdjustment
+      ? e.kind === "basket" && (!!e.date_proposal || e.source === "lab_order_transaction" && !!e.travel_adjustment)
+      : (!additionPrice || basket ||
+      e.source !== "lab_order_quote" && e.quote_role !== "base" && e.quote_role !== "proposed_line") && !unresolvedPair && e.call_id && e.source && (dateAdjustment ? e.kind === "basket" && !!e.date_proposal : basket ?
+        e.kind === "basket" && (!proposalTotal || !!e.proposal || !!e.date_proposal) && (groupAddition ? e.quote_role==="addition" : e.quote_role!=="addition") ||
+        currentSingleItemTotal && !bookingSubject && e.kind==="rental" && e.quote_role!=="base" && e.quote_role!=="proposed_line" && e.quote_role!=="addition" && same(subject,e.names)
+        : e.kind !== "basket" && same(subject,e.names)));
+    const deliveryProven = purpose === "delivery" && !daily && !explicitBookingTotal && !/\b(?:one[ -]way|each way|per trip)\b/i.test(local) &&
+      typeof verifiedDeliveryFeeGbp === "number" && Number.isFinite(verifiedDeliveryFeeGbp) &&
+      Math.round(verifiedDeliveryFeeGbp * 100) === Math.round(amount * 100);
+    const deliveryMentionedWithTotal = /\b(?:delivery|courier|collection)\b/i.test(sentenceBeforeAmount) &&
+      /\b(?:total|overall|altogether)\b/i.test(sentenceBeforeAmount);
+    const deliveryAllInTotalProven = renterAskedDeliveryTotal && deliveryMentionedWithTotal &&
+      (purpose === "rental" || purpose === "delivery") && typeof verifiedDeliveryFeeGbp === "number" &&
+      deliveryBaseTotals.some(base => cents(base + verifiedDeliveryFeeGbp) === cents(amount));
+    const deliveryRentalSubtotalProven = renterAskedDeliveryTotal && deliveryMentionedWithTotal &&
+      purpose === "rental" && /\b(?:rental|hire)\b/i.test(local) &&
+      deliveryBaseTotals.some(base => cents(base) === cents(amount));
+    const proven = deliveryProven || deliveryAllInTotalProven || deliveryRentalSubtotalProven || candidates.some(e => {
+      const inquiryEvidence=e.quote_role==="inquiry" || e.source==="native_inquiry_basket";
+      if(inquiryEvidence && (!newInquiry || bookingSubject || currentBookingTotalClaim || proposalTotal || replacementAdjustment || groupAddition))return false;
+      if(retainedTravelAdjustment){
+        const adjustment=e.travel_adjustment;
+        if(adjustment && e.source === "lab_order_transaction") {
+          if(e.total_gbp==null || !Number.isFinite(adjustment.base_total_gbp) || !Number.isFinite(adjustment.amount_gbp) ||
+            !Number.isFinite(adjustment.total_gbp) || cents(adjustment.total_gbp)!==cents(e.total_gbp) ||
+            cents(adjustment.base_total_gbp-adjustment.amount_gbp)!==cents(adjustment.total_gbp) ||
+            adjustment.amount_gbp<=0 || !e.items || !request.items.length)return false;
+          if(!request.items.every(i=>e.items!.some(q=>same([i.name,...(i.aliases??[])],[q.name])&&q.quantity===i.quantity))||e.items.length!==request.items.length)return false;
+          if(e.start_date!==request.start_date || e.end_date!==request.end_date || e.days!==duration)return false;
+          if(dateScope.explicit&&(!dateScope.valid||dateScope.start_date!==e.start_date||dateScope.end_date!==e.end_date))return false;
+          const claimedTotal=explicitBookingTotal || moneyRole==="total";
+          return cents(claimedTotal?adjustment.total_gbp:adjustment.amount_gbp)===cents(amount);
+        }
+        const p=e.date_proposal;
+        const retained=p?.travel_compensation_gbp;
+        if(!p||retained==null||p.base_travel_compensation_gbp==null||e.total_gbp==null||!e.items||!request.items.length)return false;
+        if(cents(retained)!==cents(amount)||cents(p.base_travel_compensation_gbp)!==cents(retained))return false;
+        const carriedIntoDateProposal=e.source==="native_lab_date_proposal"&&
+          e.start_date===request.start_date&&e.end_date===request.end_date&&e.days===duration&&
+          !!p.before_context_key.trim()&&!!p.physical_identity_key?.trim();
+        const adjustmentMatchesCurrentDates=p.from_start_date===request.start_date&&p.from_end_date===request.end_date;
+        if(!carriedIntoDateProposal&&!adjustmentMatchesCurrentDates)return false;
+        if(!exactMembers(e.items,request.items.map(item=>({name:item.name,quantity:item.quantity}))))return false;
+        if(dateScope.explicit&&(!dateScope.valid||dateScope.start_date!==e.start_date||dateScope.end_date!==e.end_date))return false;
+        return true;
+      }
       if(dateAdjustment){
         const p=e.date_proposal;
         if(purpose!=="rental")return false;
@@ -325,7 +521,7 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
         return delta>=0&&cents(delta)===cents(amount);
       }
       if (Number.isNaN(days) || !dateScope.valid || explicitDays !== null && scopedDuration != null && days !== scopedDuration) return false;
-      if (purpose === "deposit" || purpose === "delivery" || purpose === "adjustment") return false; // No verified fee/discount/refund source is held today.
+      if (purpose === "deposit" || purpose === "delivery" || purpose === "adjustment") return false; // Other fees and discounts have no verified source here.
       if (purpose === "replacement") return e.kind === "replacement" && e.total_gbp != null && cents(e.total_gbp) === cents(amount);
       if (e.kind === "replacement") return false;
       if (e.kind === "basket") {
@@ -361,14 +557,37 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
           } else {
             const added=e.proposal.added_items[0];
             if(!added)return false;
-            const directlyNamed=same(subject,[added.name]) && (declaredQuantity??subjectQuantity??1)===added.quantity;
-            const previouslyQuoted=pricedComponents.some(c=>same(c.names,[added.name]) && c.quantity===added.quantity);
-            if(e.proposal.removed_items?.length && (proposalTotal || replacementAdjustment) ? !directlyNamed && !previouslyQuoted : !directlyNamed)return false;
+            const addedNames=[added.name,...(added.aliases??[])];
+            const directlyNamed=same(subject,addedNames) && (declaredQuantity??subjectQuantity??1)===added.quantity;
+            const previouslyQuoted=pricedComponents.some(c=>same(c.names,addedNames) && c.quantity===added.quantity);
+            // A savings amount can follow the proposed total in the same
+            // sentence. Its local money clause ("which is £32 less") has no
+            // item name, so bind it to the explicitly named swap and its
+            // verified before/after basket instead of inheriting a random noun.
+            const sentence=` ${norm(sentenceBeforeAmount)} `;
+            const namesItem=(name:string)=>aliases([name]).some(alias=>alias && sentence.includes(` ${alias} `));
+            const explicitSingleSwap=replacementAdjustment && added.quantity===1 && e.proposal.removed_items?.length===1 &&
+              e.proposal.removed_items[0].quantity===1 && namesItem(added.name) && namesItem(e.proposal.removed_items[0].name);
+            if (proposalTotal && !e.proposal.removed_items?.length) {
+              // The exact Native proposal already proves the whole amended
+              // basket and its total. Requiring the total sentence's inherited
+              // item label to equal the added line incorrectly rejects normal
+              // phrasing like "adding the lens would bring your total to £69".
+              if (!e.proposal.added_items.length || !e.items?.length) return false;
+              const namesAddition=/\b(?:extra|additional|another|add(?:ing|ed)?|includ(?:e|ing))\b/i.test(sentenceBeforeAmount+segment);
+              if (namesAddition && !same(subject, addedNames)) return false;
+              // But when that inherited label explicitly names the addition,
+              // keep its quantity tied to the quoted change ("two extra" must
+              // not borrow a one-unit proposal total).
+              if (same(subject, addedNames) && (declaredQuantity ?? subjectQuantity ?? 1) !== added.quantity) return false;
+            } else if(e.proposal.removed_items?.length && (proposalTotal || replacementAdjustment) ? !directlyNamed && !previouslyQuoted && !explicitSingleSwap : !directlyNamed)return false;
           }
         }
         // A new inquiry quote proves its explicitly named alternative basket,
         // never the current booking, a confirmed amendment or an implied set.
-        if(e.quote_role==="inquiry" && (bookingSubject || explicitBookingTotal || proposalTotal || replacementAdjustment || groupAddition))return false;
+        // A quote explicitly sourced for this new inquiry may support its
+        // exact current total. The same quote must never be borrowed as a
+        // current booking, a changed basket, or an implied addition.
         const claimed=breakdown ? forwardGroup : pairedItems??(e.quote_role==="inquiry" ? inlineBasket ? inlineGroup : group : groupAddition ? group : e.proposal ? e.items?.map(i=>({names:[i.name],quantity:i.quantity}))??[] : requestedItems);
         if(!claimed.length || !e.items?.length || !membersMatch(claimed,e.items))return false;
       }
@@ -377,8 +596,12 @@ export function unsupportedPriceClaims(text: string, evidence: PriceEvidence[], 
       // never a date from an unrelated earlier sentence or quote.
       const effectiveScope=e.date_proposal && continuedConditionalTotal ? claimDateScope(sentenceBeforeAmount,request.start_date) : dateScope;
       if(!effectiveScope.valid)return false;
-      const start = effectiveScope.start_date ?? (explicitDays !== null ? undefined : request.start_date);
-      const end = effectiveScope.end_date ?? (explicitDays !== null ? undefined : request.end_date);
+      // A duration equal to the current booking's duration still describes
+      // that booking's dates unless the reply explicitly supplies other dates.
+      // A different duration can describe a separate, undated comparison.
+      const useRequestDates = explicitDays === null || explicitDays === duration;
+      const start = effectiveScope.start_date ?? (useRequestDates ? request.start_date : undefined);
+      const end = effectiveScope.end_date ?? (useRequestDates ? request.end_date : undefined);
       if (!base && ((start && e.start_date && e.start_date !== start) || (end && e.end_date && e.end_date !== end))) return false;
       if (daily && base) return e.base_rate_gbp != null && cents(e.base_rate_gbp) === cents(amount);
       const effectiveDays=effectiveScope.explicit ? inclusiveRentalDays(effectiveScope.start_date,effectiveScope.end_date) : days;

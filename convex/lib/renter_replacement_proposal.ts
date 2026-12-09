@@ -1,6 +1,10 @@
 import {v,type Infer} from "convex/values";
 import type {PriceEvidence} from "./price_claims";
-const member=v.object({name:v.string(),quantity:v.number()});
+import {amendmentMoneyClaims} from "./renter_amendment_money";
+import {renterItemNames} from "./renter_item_names";
+// Replacement identity is persisted just like an addition quote: keep the
+// catalogue aliases used to resolve the renter's selected listing on consent.
+const member=v.object({name:v.string(),quantity:v.number(),aliases:v.optional(v.array(v.string()))});
 const selection=v.object({product_id:v.number(),qty:v.number()});
 export const sentReplacementProposalValidator=v.object({
  context_key:v.string(),epoch:v.number(),quoted_for_message_id:v.string(),
@@ -21,4 +25,29 @@ export function replacementProposalsFromEvidence(prices:PriceEvidence[],scope:{c
   out.set(JSON.stringify(record),record);
  }
  return [...out.values()];
+}
+
+/** Make the removed listing explicit when a single Native swap offer names
+ * only the replacement. The recorded quote remains the source of identity,
+ * price and scope; a different or ambiguous offer is never rewritten. */
+export function discloseReplacementSource(text:string,prices:PriceEvidence[]):string {
+ if(!/\b(?:swap|swapping|replace|replacing|switch|switching)\b/i.test(text) ||
+    !/\b(?:would|could|if|like|shall)\b/i.test(text))return text;
+ const candidates=replacementProposalsFromEvidence(prices,{context_key:"local",epoch:0,message_id:"local"});
+ if(candidates.length!==1)return text;
+ const proposal=candidates[0],money=amendmentMoneyClaims(text);
+ if(!money.some(m=>m.role==="total" && Math.round(m.amount*100)===Math.round(proposal.total_gbp*100)) ||
+    money.some(m=>m.role==="unsupported" || m.role==="total" && Math.round(m.amount*100)!==Math.round(proposal.total_gbp*100)))return text;
+ const normalized=` ${text.toLowerCase().replace(/[^a-z0-9]+/g," ").trim()} `;
+ const named=(name:string)=>renterItemNames(name).some(alias=>{
+  const value=alias.toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
+  return value.length>2 && normalized.includes(` ${value} `);
+ });
+ if(!proposal.added_items.every(i=>named(i.name)) || proposal.removed_items.every(i=>named(i.name)))return text;
+ const removed=proposal.removed_items.map(i=>`${i.quantity} × ${i.name}`).join(", ");
+ const addition=`This would replace ${removed} in your current request.`;
+ const beforeQuestion=/\s*(?=let me know\b|would you like\b|shall i\b)/i.exec(text);
+ return beforeQuestion && beforeQuestion.index>0
+  ? `${text.slice(0,beforeQuestion.index).trimEnd()} ${addition} ${text.slice(beforeQuestion.index).trimStart()}`
+  : `${text.trimEnd()} ${addition}`;
 }
