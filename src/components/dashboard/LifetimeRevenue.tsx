@@ -45,6 +45,46 @@ const SERIES = [
 ] as const;
 
 
+type WebsiteCashBreakdown = {
+  months: { month: string; receivedPence: number; refundedPence: number; netPence: number; legacyAllocatedCashPence: number; count: number }[];
+  undated: { receivedPence: number; refundedPence: number; netPence: number; count: number };
+  legacyUndatedCashPence: number;
+};
+
+const cashFormat = new Intl.NumberFormat("en-GB", { style: "currency", currency: "GBP" });
+const cashPounds = (pence: number) => cashFormat.format(pence / 100);
+
+function WebsiteCashDetails({ data }: { data: WebsiteCashBreakdown }) {
+  if (!data.months.length && !data.undated.count && !data.legacyUndatedCashPence) return null;
+  return <details className="relative my-3 rounded-xl border border-white/10 bg-white/[.04] text-xs text-[#b8bdcb]">
+    <summary className="cursor-pointer rounded-xl px-3 py-2.5 font-medium text-[#e4e6eb] focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-300">
+      Website cash by transaction date
+    </summary>
+    <div className="border-t border-white/10 px-3 py-2.5">
+      <p className="mb-2">The revenue chart groups website income by booking. This breakdown uses verified cash dates where available.</p>
+      {data.months.length > 0 && <div className="max-h-64 overflow-auto">
+        <table className="w-full border-collapse text-right tabular-nums">
+          <thead className="sticky top-0 bg-[#1a1c24] text-[#cbd0dc]">
+            <tr><th scope="col" className="px-2 py-1 text-left">Month</th><th scope="col" className="px-2 py-1">Receipts</th><th scope="col" className="px-2 py-1">Refunds</th><th scope="col" className="px-2 py-1">Dated net</th><th scope="col" className="px-2 py-1">Booking only</th></tr>
+          </thead>
+          <tbody>{[...data.months].reverse().map(month => <tr key={month.month} className="border-t border-white/5">
+            <th scope="row" className="whitespace-nowrap px-2 py-1.5 text-left font-normal">{fmtMonth(month.month)}</th>
+            <td className="whitespace-nowrap px-2 py-1.5">{month.count ? cashPounds(month.receivedPence) : "—"}</td>
+            <td className="whitespace-nowrap px-2 py-1.5">{month.count ? cashPounds(month.refundedPence) : "—"}</td>
+            <td className="whitespace-nowrap px-2 py-1.5">{month.count ? cashPounds(month.netPence) : "—"}</td>
+            <td className="whitespace-nowrap px-2 py-1.5">{month.legacyAllocatedCashPence ? cashPounds(month.legacyAllocatedCashPence) : "—"}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>}
+      {(data.undated.count > 0 || data.legacyUndatedCashPence !== 0) && <p className="mt-2 border-t border-white/10 pt-2">
+        Undated cash stays outside the monthly breakdown.
+        {data.undated.count > 0 && <> Verified net <strong>{cashPounds(data.undated.netPence)}</strong>.</>}
+        {data.legacyUndatedCashPence !== 0 && <> Booking receipts <strong>{cashPounds(data.legacyUndatedCashPence)}</strong>.</>}
+      </p>}
+    </div>
+  </details>;
+}
+
 function fmtK(v: number) {
   if (v >= 1000) return "£" + (v / 1000).toFixed(1).replace(/\.0$/, "") + "k";
   return "£" + v.toFixed(0);
@@ -91,7 +131,7 @@ export function LifetimeRevenue() {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   type RawRow = Record<string, any>;
   const raw = useStableQuery(api.revenue.getLifetimeByMonth, { accountSlug: activeAccountSlug }) as
-    | { months: RawRow[]; forecast: RawRow[]; currentMonth?: string; [k: string]: unknown }
+    | { months: RawRow[]; forecast: RawRow[]; currentMonth?: string; websiteCash?: WebsiteCashBreakdown | null; [k: string]: unknown }
     | undefined;
   // Single source of truth for the current-month target: the Expected Monthly
   // stat card (data.monthly.target_gbp). The lifetime chart mirrors that value
@@ -280,6 +320,7 @@ export function LifetimeRevenue() {
         />
 
         <CardHeader title="Lifetime Revenue" />
+        {raw?.websiteCash && <WebsiteCashDetails data={raw.websiteCash} />}
 
         {/* Stats bar */}
         {raw !== undefined && (

@@ -10,6 +10,8 @@ type CompleteMapping = RevenueFactData & Record<keyof RevenueFactData, unknown>;
 
 /** Only the completed-history fields consumed by canonical month revenue. */
 export function projectReservationRevenue(row: Doc<"reservations">): CompleteMapping | null {
+  // Direct receipts are read by payment-date index, including cancellations.
+  if (row.account_slug === "dbcinema_web" && row.site_rental_revenue) return null;
   const date = revenueDate(row);
   if (row.status !== "completed" || row.is_obsolete || !row.start_date || !row.end_date || !date) return null;
   return {
@@ -39,7 +41,7 @@ export function revenueFactMatches(actual: Doc<"reservation_revenue_facts"> | nu
 
 const revenueFields = new Set([
   "status", "start_date", "end_date", "pickup_date", "revenue_date", "booking_status", "account_slug", "renter_id", "renter_name",
-  "hygglo_order_id", "v1_rental_id", "is_obsolete", "order_step", "net_to_owner_gbp",
+  "hygglo_order_id", "v1_rental_id", "is_obsolete", "order_step", "net_to_owner_gbp", "site_rental_revenue",
 ]);
 // Some real callers expose isolated Lab bookings through a reservation-shaped
 // type. Runtime ID validation keeps those out of production revenue facts.

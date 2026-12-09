@@ -146,7 +146,7 @@ export const storefrontRead = httpAction(async (ctx, request) => {
     const pick = (row: any, fields: string[]) => Object.fromEntries(fields.filter(k => row[k] !== undefined).map(k => [k, row[k]]));
     const value = rows.map((row: any) => {
       if(path==="items:sharedStockForStorefront") return {version:row.version,turnaroundBufferMinutes:row.turnaroundBufferMinutes,checkedAt:row.checkedAt,units:row.units.map((unit:any)=>({masterItemId:unit.masterItemId,active:unit.active,quantityOwned:unit.quantityOwned,windows:unit.windows.map((window:any)=>pick(window,["start","end","qty"]))}))};
-      if (path === "hygglo_products:list" || path === "hygglo_products:catalogueForStorefront") return pick(row, ["productId", "name", "isPublished", "isMarketingOnly", "valuation", "minimumRentalDays", "prices", "images", "unavailableDates", "listings", "masterItemId", ...(path === "hygglo_products:catalogueForStorefront" ? ["marketingOnlyMode", "marketingOnlyUpdatedAt", "stockMapping", "copySourceFingerprint"] : [])]);
+      if (path === "hygglo_products:list" || path === "hygglo_products:catalogueForStorefront") return pick(row, ["productId", "name", "isPublished", "isMarketingOnly", "valuation", "minimumRentalDays", "prices", "images", "unavailableDates", "listings", "masterItemId", ...(path === "hygglo_products:catalogueForStorefront" ? ["marketingOnlyMode", "marketingOnlyUpdatedAt", "stockMapping", "copySourceFingerprint", "componentReplacementEvidence"] : [])]);
       if (path === "items:listForReconcile") return pick(row, ["_id", "name", "rental_name", "display_name", "aliases", "qty", "status", "is_marketing_only"]);
       return {
         ...pick(row, ["_id", "hygglo_order_id", "start_date", "end_date", "pickup_date", "return_date", "order_step", "status", "is_obsolete"]),
@@ -263,6 +263,9 @@ http.route({
       );
     }
 
+    if (body && typeof body === "object" && Object.hasOwn(body, "dateStockTransfer")) {
+      return Response.json({ ok: false, error: "invalid_date_stock_transfer_envelope" }, { status: 400 });
+    }
     const booking = body?.booking;
     if (!booking || typeof booking !== "object" || typeof booking.id !== "string") {
       return new Response(

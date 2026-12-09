@@ -39,6 +39,7 @@ export type ReservationRow = {
   pickup_date?: string;
   return_date?: string;
   revenue_date?: string;
+  site_rental_revenue?: { complete: boolean };
   hygglo_order_id?: string;
   v1_rental_id?: string;
   account_slug?: string;
@@ -72,14 +73,21 @@ export function effectiveDate(r: { pickup_date?: string; start_date?: string }):
 
 /** Direct-site revenue is attributed to payment month; rental dates remain operational dates. */
 export function revenueDate(r: ReservationRow): string | undefined {
+  if (r.account_slug === "dbcinema_web" && r.site_rental_revenue) {
+    return isPaidWebsiteRevenue(r) ? r.revenue_date : undefined;
+  }
   if (isPaidWebsiteRevenue(r) && r.revenue_date) return r.revenue_date;
   return effectiveDate(r);
 }
 
 /** Website bookings count as revenue once paid, even while document verification is pending. */
 export function isPaidWebsiteRevenue(r: ReservationRow): boolean {
-  return r.account_slug === "dbcinema_web" &&
+  if (r.account_slug !== "dbcinema_web") return false;
+  if (!r.site_rental_revenue) return !r.is_obsolete && r.status !== "cancelled" && r.status !== "declined" &&
     ["confirmed", "active", "returned"].includes(r.booking_status ?? "");
+  if (!r.site_rental_revenue.complete || !r.revenue_date) return false;
+  if (r.status === "cancelled") return r.booking_status === "cancelled";
+  return !r.is_obsolete && ["confirmed", "active", "returned", "pending_verification"].includes(r.booking_status ?? "");
 }
 
 /**

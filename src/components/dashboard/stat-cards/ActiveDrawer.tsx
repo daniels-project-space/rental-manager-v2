@@ -28,6 +28,8 @@ export interface Rental {
   return_time?: string | null;
   pickup_method?: string | null;
   return_method?: string | null;
+  website_handover_period_count?: number | null;
+  authoritative_website_kit?: boolean;
   item_tiles?: Array<{
     name: string;
     image_url: string | null;
@@ -468,6 +470,11 @@ export function RentalRow({ r }: { r: Rental }) {
   // during deploys; it now joins ALL names rather than emitting "+N more".
   const summary = r.item_names_summary
     ?? (r.items.length > 0 ? r.items.join(", ") : "(no item)");
+  const itemTiles = r.item_tiles ?? [];
+  const itemLabels = itemTiles.map(({ name, qty }) => qty > 1 ? `${name} ×${qty}` : name);
+  const summaryLabels = r.authoritative_website_kit && itemLabels.length > 0
+    ? itemLabels
+    : summary && summary !== "(no item)" ? summary.split(", ") : [];
   // PASS-8: prefer item_image_tiles[0] (distinct-image dedup output) for
   // the master thumb. Fall back to legacy master_image_url for stale API.
   const imageTiles = r.item_image_tiles ?? [];
@@ -479,8 +486,9 @@ export function RentalRow({ r }: { r: Rental }) {
   const MAX_VISIBLE_ADDL = 4;
   const visibleAddl = additionalTiles.slice(0, MAX_VISIBLE_ADDL);
   const hiddenAddlCount = Math.max(0, additionalTiles.length - MAX_VISIBLE_ADDL);
-  // Items with no image — rendered as small text pills (up to 3 + "+N").
-  const extraText = r.extra_text_items ?? [];
+  // Legacy no-photo labels can contain items absent from the primary list.
+  const shownLabels = new Set(summaryLabels.length > 0 ? summaryLabels : itemLabels);
+  const extraText = (r.extra_text_items ?? []).filter(name => !shownLabels.has(name));
   const MAX_PILLS = 3;
   const visiblePills = extraText.slice(0, MAX_PILLS);
   const hiddenPillCount = Math.max(0, extraText.length - MAX_PILLS);
@@ -496,6 +504,8 @@ export function RentalRow({ r }: { r: Rental }) {
   // Active Rentals row has a stable Convex ID that lets the overlay find the
   // exact source booking, including a grouped calendar row.
   const canOpenCalendar = r.kind !== "pending" && !!r.calendar_reservation_id;
+  const handoverReady = !isWeb || r.website_handover_period_count !== undefined;
+  const multipleHandovers = (r.website_handover_period_count ?? 0) > 1;
   const openInCalendar = () => {
     if (!canOpenCalendar) return;
     openCalendar({
@@ -613,12 +623,12 @@ export function RentalRow({ r }: { r: Rental }) {
             listing-info-pool badge + edit-in-place affordance when the per-
             account flag is ON (info_pool_badge non-null). When OFF, the
             chip renders identically to the pre-pool design. */}
-        {summary && summary !== "(no item)" ? (
+        {summaryLabels.length > 0 ? (
           // Show the engine's resolved individual items as chips directly, so the
           // breakdown is visible without opening the rental. item_names_summary is
           // the override-resolved item list (accessories already hidden upstream).
           <div className="mt-0.5 flex flex-wrap items-center gap-1" title={summary}>
-            {summary.split(", ").map((nm, i) => (
+            {summaryLabels.map((nm, i) => (
               <span
                 key={`${nm}-${i}`}
                 className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-800/60 border border-slate-700 text-slate-300"
@@ -627,9 +637,9 @@ export function RentalRow({ r }: { r: Rental }) {
               </span>
             ))}
           </div>
-        ) : r.item_tiles && r.item_tiles.length > 0 ? (
+        ) : itemTiles.length > 0 ? (
           <div className="mt-0.5 flex flex-wrap items-center gap-1" title={summary}>
-            {r.item_tiles.map((t, i) => (
+            {itemTiles.map((t, i) => (
               <ItemTileChip
                 key={`${t.name}-${i}`}
                 tile={t}
@@ -645,14 +655,15 @@ export function RentalRow({ r }: { r: Rental }) {
             {summary}
           </div>
         )}
-        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px]">
+        {handoverReady ? <div aria-label="Rental handover times" className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px]">
           {(r.pickup_date || r.start_date) && (
             <span
               className="inline-flex items-center gap-1"
               style={{ color: r.pickup_time ? "#60a5fa" : "#64748b" }}
               title={r.pickup_method ? `pickup via ${r.pickup_method}` : undefined}
             >
-              <span style={{ fontWeight: 700 }}>↓</span>
+              <span aria-hidden="true" style={{ fontWeight: 700 }}>↓</span>
+              <span className={multipleHandovers ? "text-slate-400" : "sr-only"}>{multipleHandovers ? "First pickup" : "Pickup"}</span>
               {r.pickup_time ? (
                 <span className="font-medium">{fmtTime(r.pickup_time)}</span>
               ) : (
@@ -683,7 +694,8 @@ export function RentalRow({ r }: { r: Rental }) {
               style={{ color: r.return_time ? "#60a5fa" : "#64748b" }}
               title={r.return_method ? `return via ${r.return_method}` : undefined}
             >
-              <span style={{ fontWeight: 700 }}>↑</span>
+              <span aria-hidden="true" style={{ fontWeight: 700 }}>↑</span>
+              <span className={multipleHandovers ? "text-slate-400" : "sr-only"}>{multipleHandovers ? "Final return" : "Return"}</span>
               {r.return_time ? (
                 <span className="font-medium">{fmtTime(r.return_time)}</span>
               ) : (
@@ -707,7 +719,7 @@ export function RentalRow({ r }: { r: Rental }) {
               )}
             </span>
           )}
-        </div>
+        </div> : <p className="mt-0.5 text-[10px] text-slate-400">Loading website handover times…</p>}
       </div>
 
       {/* Price */}

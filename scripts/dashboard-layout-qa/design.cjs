@@ -3,12 +3,37 @@ const fs=require('node:fs'),assert=require('node:assert/strict');
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
  const receipts=[];
- for(const width of [1440,1024,768,390]) {
+ const cashOnly = process.env.RM_QA_WEBSITE_CASH === "1";
+ for(const width of cashOnly ? [1440,1024,768,390,320] : [1440,1024,768,390]) {
   const c=await connect('about:blank');
   c.on(m=>{if(m.method==='Runtime.exceptionThrown') console.error(JSON.stringify(m.params));});await c.cmd('Runtime.enable');
-  await c.cmd('Emulation.setDeviceMetricsOverride',{width,height:1000,deviceScaleFactor:1,mobile:width===390});
+  await c.cmd('Emulation.setDeviceMetricsOverride',{width,height:1000,deviceScaleFactor:1,mobile:width<768});
   await c.cmd('Page.navigate',{url:process.env.RM_QA_ORIGIN}); await pause(1600);
   const ev=x=>c.evaluate(x);
+  if (cashOnly) {
+    const summary = `[...document.querySelectorAll('summary')].find(el=>el.textContent.trim()==='Website cash by transaction date')`;
+    assert.ok(await ev(`location.origin===${JSON.stringify(process.env.RM_QA_ORIGIN)} && location.pathname==='/' && !!window.__layout && [...document.querySelectorAll('h2,h3')].some(el=>el.textContent==='Lifetime Revenue')`));
+    await ev(`document.fonts.ready.then(()=>true)`);
+    const fonts = await ev(`(()=>{const s=${summary};return {summary:getComputedStyle(s).fontFamily, body:getComputedStyle(document.body).fontFamily, size:getComputedStyle(s).fontSize}})()`);
+    assert.equal(fonts.summary, fonts.body);
+    assert.equal(fonts.size, '12px');
+    assert.equal(await ev(`(${summary}).parentElement.open`), false);
+    await ev(`(${summary}).click();(${summary}).scrollIntoView({block:'start'})`);
+    await pause(200);
+    const cash = await ev(`(()=>{const d=(${summary}).parentElement;return {text:d.innerText,width:d.clientWidth,scrollWidth:d.scrollWidth,pageWidth:document.documentElement.scrollWidth}})()`);
+    assert.match(cash.text, /Oct 26.*£0.00.*£20.00.*-£20.00.*£40.00/s);
+    assert.match(cash.text, /Sep 26.*£70.00.*£0.00.*£70.00/s);
+    assert.match(cash.text, /Undated cash.*Verified net £5.00.*Booking receipts £20.00/s);
+    assert.ok(cash.scrollWidth<=cash.width+1 && cash.pageWidth<=width+1, `Cash table overflows at ${width}px`);
+    assert.ok(await ev(`(()=>{const cell=(${summary}).parentElement.querySelector('tbody tr td:nth-of-type(3)');const range=document.createRange();range.selectNodeContents(cell);return range.getClientRects().length===1})()`), 'Negative amount stays on one line');
+    const shot = await c.cmd('Page.captureScreenshot',{format:'png'});
+    fs.writeFileSync(`${process.env.RM_QA_OUTPUT}/website-cash-${width}.png`,Buffer.from(shot.data,'base64'));
+    await ev(`(${summary}).click()`);
+    assert.equal(await ev(`(${summary}).parentElement.open`), false);
+    receipts.push({width, checks: 9, fonts});
+    await c.close();
+    continue;
+  }
   assert.deepEqual(await ev('window.__layout.DEFAULT_PANEL_ORDER.slice(0,5)'),['stats-grid','lifetime','reply-inbox','live-calendar','return-hub']);
   assert.ok(await ev('window.__layout.DEFAULT_HIDDEN_PANELS.includes("calendar-strip") && window.__layout.stats.includes("conversation_funnel")'));
   assert.equal(await ev('document.querySelector("section[aria-label]").textContent.includes("DB Cinema Web")'),false);

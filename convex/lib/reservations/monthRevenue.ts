@@ -59,6 +59,9 @@ export type AccountScope = string | null | undefined;
 
 /** True if row counts toward the Month Confirmed revenue tile. */
 export function isRealisedMonthRow(r: ReservationRow): boolean {
+  if (r.account_slug === "dbcinema_web" && r.site_rental_revenue) {
+    return isPaidWebsiteRevenue(r) && !!r.start_date && !!r.end_date;
+  }
   if (r.is_obsolete) return false;
   if (isPaidWebsiteRevenue(r) && r.revenue_date) return !!r.start_date && !!r.end_date;
   if (r.status !== "confirmed" && r.status !== "completed") return false;

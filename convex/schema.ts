@@ -14,6 +14,7 @@ import { sentAdditionProposalValidator } from "./lib/renter_sent_proposal";
 import { draftEvidenceValidator } from "./lib/renter_draft_evidence";
 import { draftReviewValidator } from "./lib/draft_review_validator";
 import { invoiceStatsValidator } from "./lib/invoice_stats_fields";
+import { storedStorefrontSubstitution } from "./lib/storefront_substitution_review";
 
 // Phase 1.A schema. Tables with `Empty in this phase` are scaffolding for later phases
 // (renters, reservations, conversations, rules, denial_records).
@@ -214,7 +215,8 @@ const operationalSchema = defineSchema({
   })
     .index("by_canonical_name", ["name_canonical"])
     .index("by_slug", ["slug"])
-    .index("by_kind", ["kind"]),
+    .index("by_kind", ["kind"])
+    .searchIndex("search_substitution_stock", { searchField: "name_canonical", filterFields: ["status", "is_marketing_only"] }),
 
   // Owner-confirmed WallE intake. The single item_id is the physical stock
   // pool; account listings below never create additional units.
@@ -493,6 +495,22 @@ const operationalSchema = defineSchema({
     key: v.literal("dbcinema:v1"), version: v.literal(1), revision: v.number(),
     data: v.bytes(), count: v.number(), sha256: v.string(), packed_sha256: v.string(),
   }).index("by_key", ["key"]),
+  website_cash_receipts: defineTable({
+    reservationId: v.id("reservations"),
+    revision: v.number(),
+    timing: v.object({
+      dated: v.array(v.object({ date: v.string(), receivedPence: v.number(), refundedPence: v.number(), count: v.number() })),
+      undated: v.object({ receivedPence: v.number(), refundedPence: v.number(), count: v.number() }),
+    }),
+  }).index("by_reservation", ["reservationId"]),
+  website_cash_months: defineTable({
+    reservationId: v.id("reservations"),
+    month: v.optional(v.string()),
+    receivedPence: v.number(),
+    refundedPence: v.number(),
+    count: v.number(),
+  }).index("by_reservation", ["reservationId"]).index("by_month", ["month"]),
+
   reservation_revenue_facts: defineTable({
     source_id: v.id("reservations"),
     source_creation_time: v.number(),
@@ -552,6 +570,10 @@ const operationalSchema = defineSchema({
     duration_days: v.optional(v.number()),
     gross_paid_gbp: v.optional(v.number()),
     net_to_owner_gbp: v.optional(v.number()),
+    site_rental_revenue: v.optional(v.union(
+      v.object({ version: v.literal(1), currency: v.literal("GBP"), complete: v.literal(false) }),
+      v.object({ version: v.literal(1), currency: v.literal("GBP"), complete: v.literal(true), cashPence: v.number(), creditPence: v.number() }),
+    )),
     platform_fee_gbp: v.optional(v.number()),
     platform_fee_pct: v.optional(v.number()),
     delivery_fee_gbp: v.optional(v.number()),
@@ -2227,6 +2249,17 @@ const operationalSchema = defineSchema({
   }).index("by_account_product", ["account_slug", "product_id"])
     .index("by_stock_item", ["stock_item_id"]),
 
+  storefront_substitution_reviews: defineTable({
+    accountSlug: v.literal("dbcinema"),
+    productId: v.number(),
+    active: v.boolean(),
+    revision: v.number(),
+    snapshotFingerprint: v.string(),
+    reviewedAt: v.number(),
+    rules: v.array(storedStorefrontSubstitution),
+  }).index("by_account_product", ["accountSlug", "productId"])
+    .index("by_account_active", ["accountSlug", "active", "productId"]),
+
   // ── Phase 3: marketing-listings layer (ADDITIVE — data ingest only) ──────
   // Full Hygglo catalog snapshot per account, synced read-only from the v2
   // private API (GET /v2/my/products[/{id}]) by the `catalog-sync` Trigger
@@ -3184,13 +3217,14 @@ export default defineSchema({
   quick_reply_swaps: defineTable({thread_id:v.string(),request_id:v.string(),snapshot:v.string(),state:v.union(v.literal("running"),v.literal("applied"),v.literal("failed"),v.literal("attention")),at:v.number()}).index("by_thread",["thread_id"]).index("by_request",["request_id"]),
   dbcinema_shared_stock_authority_state: defineTable({key:v.literal("shared-stock:v1"),revision:v.number()}).index("by_key",["key"]),
   dbcinema_shared_stock_claims: defineTable({
-    request_id:v.string(), source:v.literal("website"), operation:v.union(v.literal("acquire"),v.literal("acquirePaidBooking")),
+    request_id:v.string(), source:v.literal("website"), operation:v.union(v.literal("acquire"),v.literal("acquirePaidBooking"),v.literal("dateStockTransfer")),
     fingerprint:v.string(), canonical_request:v.string(), status:v.union(v.literal("prepared"),v.literal("execution_started"),v.literal("released"),v.literal("converted")),
     holds_stock:v.boolean(), items:v.array(v.object({item_id:v.id("items"),start:v.number(),end:v.number(),qty:v.number()})),
     booking_id:v.optional(v.string()), booking_revision:v.optional(v.number()), execution_key:v.optional(v.string()),
-    release_reason:v.optional(v.union(v.literal("withdrawn_before_execution"),v.literal("renter_declined_before_execution"),v.literal("abandoned_before_execution"),v.literal("booking_cancelled"),v.literal("booking_returned"))),
+    release_reason:v.optional(v.union(v.literal("withdrawn_before_execution"),v.literal("renter_declined_before_execution"),v.literal("abandoned_before_execution"),v.literal("booking_cancelled"),v.literal("booking_returned"),v.literal("date_transfer_aborted"))),
     conversion_evidence:v.optional(v.string()), created_at:v.number(), updated_at:v.number(),
-  }).index("by_request_id",["request_id"]).index("by_holds_stock",["holds_stock"]).index("by_booking_id",["booking_id"]),
+  }).index("by_request_id",["request_id"]).index("by_holds_stock",["holds_stock"]).index("by_booking_id",["booking_id"])
+    .index("by_booking_operation_holds_stock",["booking_id","operation","holds_stock"]),
   dbcinema_shared_stock_booking_releases: defineTable({
     booking_id:v.string(), event_id:v.string(), booking_revision:v.number(), reason:v.union(v.literal("booking_cancelled"),v.literal("booking_returned")),
     request_fingerprint:v.string(), released_claims:v.number(), created_at:v.number(),

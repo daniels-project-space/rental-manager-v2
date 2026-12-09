@@ -6,6 +6,8 @@ import { listingDisplayName, shortItemName, shortListingTitle } from "./lib/item
 import { query, type QueryCtx, internalQueryOf } from "./owner_functions";
 import { v } from "convex/values";
 import { infoPoolEnabledAccounts } from "./lib/feature_flags_helper";
+import type { Doc } from "./_generated/dataModel";
+import { websiteCalendarPeriods, websiteWindowUnits } from "./lib/reservations/itemUnits";
 import {
   dedupByLogicalRental,
   dedupKey,
@@ -16,13 +18,14 @@ import {
   isPendingVerification,
   isUpcoming,
   netOf,
+  revenueDate,
   displayPickupDate,
   displayReturnDate,
   logicalGroupIds,
   type ReservationRow,
 } from "./lib/reservations/predicates";
 import { realisedMonthRevenue, rentalMonthProjectionInputs } from "./lib/reservations/monthRevenue";
-import { loadCompletedMonthlyRows } from "./lib/monthly_revenue_rows";
+import { loadCompletedMonthlyRows, loadWebsiteMonthlyRows } from "./lib/monthly_revenue_rows";
 import { confirmedHeadlineOrder, confirmedPickupWindow } from "./lib/confirmed_headline_order";
 import { mergeConfirmedHeadlineWindows, takeRentalHeadlineWindow } from "./lib/confirmed_headline_reads";
 import {
@@ -104,6 +107,7 @@ function groupActiveRentals<T extends ReservationRow>(rows: T[], today: string, 
   return { ongoingRows, upcomingRows };
 }
 
+const ACTIVE_RENTAL_DRAWER_LIMIT = 30;
 const POST_PICKUP_ORDER_STEPS = new Set(["BOOKED_AFTER_VERIFIED", "DELIVERED", "RETURNED", "REVIEWED"]);
 const isPostPickupRental = (row: { order_step?: string }) =>
   typeof row.order_step === "string" && POST_PICKUP_ORDER_STEPS.has(row.order_step);
@@ -250,6 +254,97 @@ export function buildItemTilesShared(args: {
     }
   });
   return Array.from(counts.values());
+}
+
+/** Use the calendar's recorded periods for the two outer handovers. */
+function activeRentalHandover(row: Doc<"reservations">) {
+  const saved = {
+    pickup_date: row.pickup_date ?? row.start_date ?? null,
+    pickup_time: row.pickup_time ?? null,
+    return_date: row.return_date ?? row.end_date ?? null,
+    return_time: row.return_time ?? null,
+    pickup_method: row.pickup_method ?? null,
+    return_method: row.return_method ?? null,
+  };
+  if (row.account_slug !== "dbcinema_web") return saved;
+  if (row.site_item_windows === undefined) return { ...saved, website_handover_period_count: null };
+
+  const periods = websiteCalendarPeriods(row);
+  if (!periods.length) return { ...saved, pickup_time: null, return_time: null, website_handover_period_count: 0 };
+
+  const pickupDate = periods.map(period => period.pickup_date!).sort()[0];
+  const returnDate = periods.map(period => period.return_date!).sort().at(-1)!;
+  const pickupTimes = periods.filter(period => period.pickup_date === pickupDate).map(period => period.pickup_time).sort();
+  const returnTimes = periods.filter(period => period.return_date === returnDate).map(period => period.return_time).sort();
+  return {
+    ...saved,
+    pickup_date: pickupDate,
+    pickup_time: pickupTimes.every(Boolean) ? pickupTimes[0] ?? null : null,
+    return_date: returnDate,
+    return_time: returnTimes.every(Boolean) ? returnTimes.at(-1) ?? null : null,
+    website_handover_period_count: periods.length,
+  };
+}
+
+/** Website kit parts may share one listing ID, so the listing mirror cannot describe the physical allocation. */
+function websiteActiveKit(row: Doc<"reservations">) {
+  if (row.account_slug !== "dbcinema_web" || row.site_item_windows === undefined) return null;
+
+  const namesByItem = new Map<string, string>();
+  for (const item of [...(row.resolved_items ?? []), ...(row.expanded_items ?? [])]) {
+    if (item.item_id && item.item_name_canonical) namesByItem.set(item.item_id, item.item_name_canonical);
+  }
+  const allocations = websiteWindowUnits(row.site_item_windows, undefined, {
+    pickupTime: row.pickup_time,
+    returnTime: row.return_time,
+  });
+  const nameCounts = new Map<string, number>();
+  for (const itemId of allocations.keys()) {
+    const name = namesByItem.get(itemId);
+    if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
+  const imagesByName = new Map<string, string | null>();
+  for (const hint of row.image_hints ?? []) {
+    if (hint.source !== "manual_override") continue;
+    const previous = imagesByName.get(hint.item_name);
+    imagesByName.set(hint.item_name, previous === undefined || previous === hint.image_url ? hint.image_url : null);
+  }
+
+  const itemTiles = Array.from(allocations, ([itemId, qty]) => {
+    const name = namesByItem.get(itemId);
+    return {
+      name: name ?? "Unresolved equipment",
+      qty,
+      image_url: name && nameCounts.get(name) === 1 ? imagesByName.get(name) ?? null : null,
+    };
+  });
+  const imageTiles = new Map<string, { image_url: string; name: string; names_in_group: string[]; qty: number }>();
+  const extraTextItems: string[] = [];
+  const displayName = (item: ItemTile) => item.qty > 1 ? `${item.name} ×${item.qty}` : item.name;
+  for (const tile of itemTiles) {
+    if (!tile.image_url) {
+      extraTextItems.push(displayName(tile));
+      continue;
+    }
+    const existing = imageTiles.get(tile.image_url);
+    if (existing) {
+      existing.names_in_group.push(tile.name);
+      existing.qty += tile.qty;
+    } else {
+      imageTiles.set(tile.image_url, { ...tile, image_url: tile.image_url, names_in_group: [tile.name] });
+    }
+  }
+  const images = [...imageTiles.values()];
+  return {
+    authoritative_website_kit: true as const,
+    items: itemTiles.map((item) => item.name),
+    item_names_summary: itemTiles.map(displayName).join(", ") || "No equipment reserved",
+    item_image_tiles: images,
+    item_tiles: itemTiles,
+    extra_text_items: extraTextItems,
+    photo_url: images[0]?.image_url ?? null,
+    master_image_url: images[0]?.image_url ?? null,
+  };
 }
 
 // Local alias so existing call sites that name the helper *Str stay working.
@@ -571,6 +666,7 @@ export const getStatsDrawerData = query({
       pendingReviewRows,
       activeByEndDate,
       activeByReturnDate,
+      websiteRevenueWindow,
     ] = await Promise.all([
       reservationsByStatusAndEffectiveDate("confirmed", projectionStart),
       reservationsByStatusAndEffectiveDate("completed", projectionStart, monthEnd),
@@ -583,6 +679,7 @@ export const getStatsDrawerData = query({
       ctx.db.query("reservations").withIndex("by_status_return_date", (q) =>
         q.eq("status", "confirmed").gte("return_date", activeToday),
       ).collect(),
+      loadWebsiteMonthlyRows(ctx, projectionStart, monthEnd, accountSlug),
     ]);
     // `isOngoing` uses displayReturnDate (return_date ?? end_date), while
     // `isUpcoming` uses displayPickupDate (pickup_date ?? start_date). These
@@ -628,6 +725,7 @@ export const getStatsDrawerData = query({
     if (accountSlug) {
       allRes = allResRaw.filter((r) => r.account_slug === accountSlug);
     }
+    const monthRevenueRows = mergeConfirmedHeadlineWindows([allRes, websiteRevenueWindow]);
     // The account page still needs a cross-account set for conflict detection,
     // and only active/pending rows can conflict. Reuse the same narrow indexed
     // candidate set rather than rescanning the 365-day reservation history.
@@ -862,11 +960,8 @@ export const getStatsDrawerData = query({
     // chart's current-month per-renter buckets, so the Month Confirmed tile
     // and the live-month bar cannot drift.
     const _currentMonthKey = monthStart.slice(0, 7);
-    const monthBookedRentals = realisedMonthRevenue(
-      allRes as unknown as ResRow[],
-      _currentMonthKey,
-      accountSlug,
-    ).rentals;
+    const bookedRevenue = realisedMonthRevenue(monthRevenueRows, _currentMonthKey, accountSlug);
+    const monthBookedRentals = bookedRevenue.rentals.filter((r) => r.status !== "cancelled");
 
     // Revenue slices — net_to_owner_gbp, deduped per rental.
     //
@@ -1427,7 +1522,8 @@ export const getStatsDrawerData = query({
             product_id?: number;
           }>
         | undefined;
-      const useHygglo = Array.isArray(hyggloItemsRaw) && hyggloItemsRaw.length > 0;
+      const websiteKit = websiteActiveKit(r);
+      const useHygglo = !websiteKit && Array.isArray(hyggloItemsRaw) && hyggloItemsRaw.length > 0;
       if (useHygglo) {
         // INSURANCE already filtered at poll time but defensive-filter here too.
         const hItems = hyggloItemsRaw!.filter(
@@ -1533,12 +1629,7 @@ export const getStatsDrawerData = query({
           account_slug: r.account_slug ?? "",
           start_date: r.start_date ?? null,
           end_date: r.end_date ?? null,
-          pickup_date: r.pickup_date ?? r.start_date ?? null,
-          pickup_time: r.pickup_time ?? null,
-          return_date: (r as any).return_date ?? r.end_date ?? null,
-          return_time: r.return_time ?? null,
-          pickup_method: r.pickup_method ?? null,
-          return_method: r.return_method ?? null,
+          ...activeRentalHandover(r),
           items: hItems.map((i) => i.name),
           photo_url: master_image_url_h,
           master_image_url: master_image_url_h,
@@ -1615,12 +1706,7 @@ export const getStatsDrawerData = query({
         account_slug: r.account_slug ?? "",
         start_date: r.start_date ?? null,
         end_date: r.end_date ?? null,
-        pickup_date: r.pickup_date ?? r.start_date ?? null,
-        pickup_time: r.pickup_time ?? null,
-        return_date: (r as any).return_date ?? r.end_date ?? null,
-        return_time: r.return_time ?? null,
-        pickup_method: r.pickup_method ?? null,
-        return_method: r.return_method ?? null,
+        ...activeRentalHandover(r),
         items: (r.items ?? []).map((i) => i.item_name),
         photo_url: null,
         master_image_url: null,
@@ -1634,6 +1720,7 @@ export const getStatsDrawerData = query({
         order_step: r.order_step ?? null,
           site_verification: r.account_slug === "dbcinema_web" && r.site_verification ? { approved: r.site_verification.approved, documentsApproved: r.site_verification.documentsApproved, status: r.site_verification.status } : null,
         item_tiles: [] as Array<{ name: string; qty: number; image_url: string | null }>,
+        ...(websiteKit ?? {}),
         kind,
         is_ongoing: kind === "ongoing",
       };
@@ -1696,7 +1783,7 @@ export const getStatsDrawerData = query({
         if (ad !== bd) return ad.localeCompare(bd);
         return (a.pickup_time ?? "99:99").localeCompare(b.pickup_time ?? "99:99");
       })
-      .slice(0, 30);
+      .slice(0, ACTIVE_RENTAL_DRAWER_LIMIT);
 
     // ── card: earnings ───────────────────────────────────────────
     const earnings = {
@@ -1705,9 +1792,7 @@ export const getStatsDrawerData = query({
       by_account: byAccount,
     };
 
-    // Month revenue = all non-cancelled (confirmed + completed) net for the month.
-    // v1 parity: "Month Confirmed £X" is total booked, NOT just earned-by-today.
-    const monthBookedRevenue = monthBookedRentals.reduce((s, r) => s + netOf(r), 0);
+    const monthBookedRevenue = bookedRevenue.netGbp;
 
     // ── card: monthly ────────────────────────────────────────────
     // Target is now INDEPENDENT of this month's bookings — it is what a normal
@@ -1715,7 +1800,7 @@ export const getStatsDrawerData = query({
     // to `projected`, which made pct_of_target read exactly 100% forever and
     // made Expected Monthly a duplicate of Month Confirmed at the start of
     // every month. See convex/lib/month_projection.ts for the full write-up.
-    const projectionInputs = rentalMonthProjectionInputs(allRes as ResRow[], today, accountSlug);
+    const projectionInputs = rentalMonthProjectionInputs(monthRevenueRows, today, accountSlug);
     const monthlyBaseline = projectionInputs.baseline;
     const monthProjection = projectCurrentMonth(projectionInputs);
     // Expected Monthly shows failures that occurred this month, regardless of
@@ -1770,7 +1855,7 @@ export const getStatsDrawerData = query({
       expected_additional_gbp: Math.max(0, monthProjection.projected - monthBookedRevenue),
       completed_days: projectionInputs.daysElapsed,
       booked_by_account: Object.fromEntries(ACCOUNT_SLUGS.map((slug) => [slug,
-        realisedMonthRevenue(allRes as ResRow[], monthKey, slug).netGbp])),
+        realisedMonthRevenue(monthRevenueRows, monthKey, slug).netGbp])),
       missed: monthlyLosses,
     };
 
@@ -1838,12 +1923,17 @@ export const getStatsDrawerData = query({
       const i = idxOf(effectiveDateStr(r));
       if (i < 0) return;
       daily[i][key] += 1;
-      daily[i].revenue += netOf(r);
+      if (!r.site_rental_revenue) daily[i].revenue += netOf(r);
     };
     for (const r of monthDone) bumpBucket(r as ResRow, "done");
     for (const r of monthActive) bumpBucket(r as ResRow, "active");
     for (const r of monthUpcoming) bumpBucket(r as ResRow, "upcoming");
     for (const r of monthPending) bumpBucket(r as ResRow, "pending");
+    for (const r of bookedRevenue.rentals) {
+      if (!r.site_rental_revenue) continue;
+      const i = idxOf(revenueDate(r));
+      if (i >= 0) daily[i].revenue += netOf(r);
+    }
     for (const b of daily) b.revenue = Math.round(b.revenue * 100) / 100;
 
     const todayDay = parseInt(today.slice(8, 10), 10);
@@ -1880,11 +1970,11 @@ export const getStatsDrawerData = query({
     {
       const perSlugSum = ACCOUNT_SLUGS.reduce(
         (s, slug) =>
-          s + realisedMonthRevenue(allRes as unknown as ResRow[], currentMonth, slug).netGbp,
+          s + realisedMonthRevenue(monthRevenueRows, currentMonth, slug).netGbp,
         0,
       );
       const totalAll = realisedMonthRevenue(
-        allRes as unknown as ResRow[],
+        monthRevenueRows,
         currentMonth,
         null,
       ).netGbp;
@@ -2631,7 +2721,7 @@ export const getNextRentals = query({
         !r.is_obsolete &&
         r.start_date !== undefined &&
         r.end_date !== undefined,
-    );
+    ).flatMap(row => websiteCalendarPeriods(row));
     const pickupRows = confirmed
       .filter((r) => (r.pickup_date ?? r.start_date) === targetDate);
     const returnRows = confirmed
@@ -2642,7 +2732,8 @@ export const getNextRentals = query({
 
     // Build item-image lookup + shared-image blacklist once for this query.
     // Both feed the shared `buildItemTilesShared` helper (top of file).
-    const items = await readFullInventory(ctx);
+    const legacyRows = [...pickupRows, ...returnRows].filter(row => !row.site_period_key);
+    const items = legacyRows.length ? await readFullInventory(ctx) : [];
     const itemImageById = new Map<string, { name: string; image_url: string | null }>();
     for (const it of items) {
       const id = (it as { item_id?: string }).item_id ?? (it._id as unknown as string);
@@ -2674,28 +2765,33 @@ export const getNextRentals = query({
       });
     };
 
-    const mapForWire = (r: any, role: "pickup" | "return") => ({
-      reservation_id: r.hygglo_order_id ?? r.v1_rental_id ?? (r._id as string),
-      renter_name: r.renter_name ?? null,
-      account_slug: r.account_slug,
-      start_date: r.start_date ?? null,
-      end_date: r.end_date ?? null,
-      pickup_date: r.pickup_date ?? r.start_date ?? null,
-      pickup_time: r.pickup_time ?? null,
-      return_date: r.return_date ?? r.end_date ?? null,
-      return_time: r.return_time ?? null,
-      pickup_method: r.pickup_method ?? null,
-      return_method: r.return_method ?? null,
-      items: (r.items ?? []).map((i: any) => i.item_name),
-      photo_url: (r.photos_urls ?? [])[0] ?? null,
-      net_gbp: r.net_to_owner_gbp ?? null,
-      duration_days: r.duration_days ?? null,
-      role,
-      item_tiles: buildItemTilesLocal(r),
-    });
+    const mapForWire = (r: Doc<"reservations"> & { site_period_key?: string }, role: "pickup" | "return") => {
+      const reservationId = r.hygglo_order_id ?? r.v1_rental_id ?? r._id;
+      const kit = r.site_period_key ? websiteActiveKit(r) : null;
+      return {
+        reservation_id: reservationId,
+        ...(r.site_period_key ? { event_key: JSON.stringify([reservationId, r.site_period_key, role]) } : {}),
+        renter_name: r.renter_name ?? null,
+        account_slug: r.account_slug,
+        start_date: r.start_date ?? null,
+        end_date: r.end_date ?? null,
+        pickup_date: r.pickup_date ?? r.start_date ?? null,
+        pickup_time: r.pickup_time ?? null,
+        return_date: r.return_date ?? r.end_date ?? null,
+        return_time: r.return_time ?? null,
+        pickup_method: r.pickup_method ?? null,
+        return_method: r.return_method ?? null,
+        items: kit?.items ?? (r.items ?? []).map(i => i.item_name),
+        photo_url: kit ? kit.photo_url : (r.photos_urls ?? [])[0] ?? null,
+        net_gbp: kit ? null : r.net_to_owner_gbp ?? null,
+        duration_days: r.duration_days ?? null,
+        role,
+        item_tiles: kit?.item_tiles ?? buildItemTilesLocal(r),
+      };
+    };
 
     const displayProductKeys = new Map<string, { account: string; productId: number }>();
-    for (const rental of [...pickupRows, ...returnRows]) {
+    for (const rental of legacyRows) {
       if (!rental.account_slug) continue;
       for (const item of (rental as typeof rental & { hygglo_items?: Array<{ product_id?: number }> }).hygglo_items ?? []) {
         if (!Number.isSafeInteger(item.product_id)) continue;
@@ -2744,13 +2840,13 @@ export const getNextRentals = query({
       return { ...p, concurrent_returns: matched };
     });
 
-    const pairedReturnIds = new Set(
+    const pairedReturnKeys = new Set(
       pickupsWithReturns.flatMap((p) =>
-        p.concurrent_returns.map((r) => r.reservation_id),
+        p.concurrent_returns.map((r) => r.event_key ?? r.reservation_id),
       ),
     );
     const unpairedReturns = returns.filter(
-      (r) => !pairedReturnIds.has(r.reservation_id),
+      (r) => !pairedReturnKeys.has(r.event_key ?? r.reservation_id),
     );
 
     return {
@@ -3208,7 +3304,6 @@ async function loadRentalHeadlineStats(
   const time = londonTime(now);
   const [year, monthNumber] = today.split("-").map(Number);
   const monthKey = today.slice(0, 7);
-  const monthStart = `${monthKey}-01`;
   const monthEnd = new Date(Date.UTC(year, monthNumber, 0)).toISOString().slice(0, 10);
   const projectionStart = new Date(Date.UTC(year, monthNumber - 4, 1)).toISOString().slice(0, 10);
   // The KPI needs current/ongoing and future rentals plus the short recent
@@ -3296,11 +3391,7 @@ async function loadRentalHeadlineStats(
       : ctx.db.query("reservations").withIndex("by_status_pickup_date", (q) =>
           q.eq("status", "confirmed").gte("pickup_date", projectionStart).lte("pickup_date", monthEnd)),
       "confirmed monthly pickup_date"),
-    !accountSlug || accountSlug === "dbcinema_web"
-      ? takeRentalHeadlineWindow(ctx.db.query("reservations").withIndex("by_account_revenue_date", (q) =>
-          q.eq("account_slug", "dbcinema_web").gte("revenue_date", monthStart).lte("revenue_date", monthEnd)),
-        "website paid-revenue month")
-      : Promise.resolve([]),
+    loadWebsiteMonthlyRows(ctx, projectionStart, monthEnd, accountSlug),
   ]);
   const pickupMonthRows: ReservationRow[] = [...confirmedPickupRows, ...completedMonthRows.pickupRows].sort((a, b) =>
     (a.pickup_date ?? "").localeCompare(b.pickup_date ?? "") || a._creationTime - b._creationTime,
@@ -3339,6 +3430,7 @@ async function loadRentalHeadlineStats(
   const activeRentals = [...ongoingRows.map((row) => ({ row, kind: "ongoing" as const })),
     ...upcomingRows.map((row) => ({ row, kind: "upcoming" as const }))]
     .map(({ row, kind }) => {
+      const websiteKit = websiteActiveKit(row);
       const rowAny = row as typeof row & { hygglo_items?: Array<{ name?: string; qty?: number }> };
       const names = Array.isArray(rowAny.hygglo_items)
         ? rowAny.hygglo_items.filter((item) => item?.name && !/insurance/i.test(item.name)).map((item) =>
@@ -3352,19 +3444,20 @@ async function loadRentalHeadlineStats(
         account_slug: row.account_slug ?? "",
         start_date: row.start_date ?? null,
         end_date: row.end_date ?? null,
-        pickup_date: row.pickup_date ?? row.start_date ?? null,
-        pickup_time: row.pickup_time ?? null,
-        return_date: row.return_date ?? row.end_date ?? null,
-        return_time: row.return_time ?? null,
+        ...activeRentalHandover(row),
         items: names,
         item_names_summary: summary,
         item_image_tiles: [] as Array<{ image_url: string; name: string; names_in_group: string[]; qty: number }>,
         extra_text_items: [] as string[],
         photo_url: null,
         master_image_url: null,
+        ...(websiteKit ?? {}),
         duration_days: row.duration_days ?? (row.start_date && row.end_date ? inclusiveRentalDays(row.start_date, row.end_date) : null),
         net_gbp: row.net_to_owner_gbp ?? null,
         order_step: row.order_step ?? null,
+        site_verification: row.account_slug === "dbcinema_web" && row.site_verification
+          ? { approved: row.site_verification.approved, documentsApproved: row.site_verification.documentsApproved, status: row.site_verification.status }
+          : null,
         kind,
         is_ongoing: kind === "ongoing",
       };
@@ -3430,6 +3523,47 @@ export const getRentalHeadlineCoreStats = query({
 export const getRentalPendingReviewStats = query({
   args: { accountSlug: v.union(v.string(), v.null()) },
   handler: (ctx, { accountSlug }) => loadPendingReviewHeadlineStats(ctx, accountSlug),
+});
+
+/** Recheck only the cached verification rows shown in the open Active Rentals drawer. */
+export const getActiveVerificationStates = query({
+  args: {
+    accountSlug: v.union(v.string(), v.null()),
+    reservationIds: v.array(v.id("reservations")),
+  },
+  handler: async (ctx, { accountSlug, reservationIds }) => {
+    if (reservationIds.length > ACTIVE_RENTAL_DRAWER_LIMIT) {
+      throw new Error("Too many Active Rentals verification rows");
+    }
+    const ids = [...new Set(reservationIds)];
+    return Promise.all(ids.map(async (reservationId) => {
+      const row = await ctx.db.get(reservationId);
+      if (!row || (accountSlug !== null && row.account_slug !== accountSlug)
+        || row.status !== "pending_review" || !isPendingVerification(row)
+        || (row.account_slug === "dbcinema_web" && row.booking_status !== undefined
+          && row.booking_status !== "pending_verification")) {
+        return { reservationId, pending: false as const };
+      }
+
+      // Payment and verification can need follow-up after the website has released the kit.
+      // An explicitly empty physical allocation supersedes any item names or images from the snapshot.
+      const kit = websiteActiveKit(row);
+      const verification = row.site_verification;
+      return {
+        reservationId,
+        pending: true as const,
+        website: row.account_slug === "dbcinema_web" ? {
+          ...activeRentalHandover(row),
+          ...(kit ?? {}),
+          site_verification: verification ? {
+            approved: verification.approved,
+            documentsApproved: verification.documentsApproved,
+            status: verification.status,
+          } : null,
+        } : null,
+      };
+    }));
+  },
 });
 
 export const __service_getStatsDrawerData = internalQueryOf(getStatsDrawerData);

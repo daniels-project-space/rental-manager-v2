@@ -11,7 +11,11 @@ const route=http.lookup('/dbcinema/booking-sync','POST')![0] as any;
 function fixture(){
  const rows=new Map<string,any>();let serial=0;
  const db={normalizeId:(table:string,id:string)=>id.startsWith(table+':')||rows.get(id)?.table===table?id:null,get:async(id:string)=>rows.get(id)??null,delete:async(id:string)=>{rows.delete(id)},insert:async(table:string,value:any)=>{const id=`${table}:${++serial}`;rows.set(id,{...value,_id:id,_creationTime:serial,table});return id},patch:async(id:string,value:any)=>rows.set(id,{...rows.get(id),...value}),query:(table:string)=>{
-  const equalities:Array<[string,any]>=[];const q:any={withIndex:(_:string,select:any)=>{const selector:any={eq:(k:string,v:any)=>{equalities.push([k,v]);return selector}};select(selector);return q},collect:async()=>[...rows.values()].filter(r=>r.table===table&&equalities.every(([k,v])=>r[k]===v)),take:async(n:number)=>(await q.collect()).slice(0,n),first:async()=>(await q.collect())[0]??null,unique:async()=>{const selected=await q.collect();if(selected.length>1)throw Error('Duplicate unique key');return selected[0]??null}};return q;
+  const filters:Array<(row:any)=>boolean>=[];const q:any={withIndex:(_:string,select:any)=>{const selector:any={
+    eq:(k:string,v:any)=>{filters.push(r=>r[k]===v);return selector},
+    gte:(k:string,v:any)=>{filters.push(r=>r[k]>=v);return selector},
+    lte:(k:string,v:any)=>{filters.push(r=>r[k]<=v);return selector},
+  };select?.(selector);return q},collect:async()=>[...rows.values()].filter(r=>r.table===table&&filters.every(filter=>filter(r))),take:async(n:number)=>(await q.collect()).slice(0,n),first:async()=>(await q.collect())[0]??null,unique:async()=>{const selected=await q.collect();if(selected.length>1)throw Error('Duplicate unique key');return selected[0]??null}};return q;
  }};
  const ctx:any={db,scheduler:{runAfter:vi.fn()}};ctx.runMutation=vi.fn(async(_ref,args)=>{expect(args.reconcile).toBe(false);return(upsertSiteBookingsBatch as any)._handler(ctx,args)});return{ctx,rows};
 }
@@ -29,6 +33,26 @@ describe('actual booking-sync HTTP receipts',()=>{
   expect(await(await invoke(ctx,request(b))).json()).toMatchObject({outcome:'stale',receivedRevision:4,appliedRevision:5});
   expect([...rows.values()].find(r=>r.table==='reservations')).toMatchObject({site_revision:5,status:'completed'});
  });
+ it('carries timing on the authenticated webhook without changing the existing stock receipt', async () => {
+  vi.stubEnv('DBCINEMA_WEBHOOK_SECRET', 'receipt-fixture');
+  const { ctx, rows } = fixture();
+  const b = booking({ checkoutPaidAt: Date.UTC(2026, 8, 30, 23, 45),
+    rentalRevenue: { version: 1, complete: true, currency: 'GBP', cashPence: 9500, creditPence: 1000 } });
+  const call = (payload: any) => invoke(ctx, request(payload));
+  await call(b);
+  const row = () => [...rows.values()].find(record => record.table === 'reservations');
+  const before = structuredClone(row());
+  const timing = { version: 1, currency: 'GBP',
+    dated: [{ date: '2026-10-01', receivedPence: 10000, refundedPence: 0, count: 1 }],
+    undated: { receivedPence: 0, refundedPence: 500, count: 1 } };
+  expect(await (await call({ ...b, rentalCashTiming: timing })).json()).toEqual({
+    ok: true, version: 1, bookingId: b.id, receivedRevision: 4, appliedRevision: 4, outcome: 'unchanged',
+  });
+  expect(row()).toEqual(before);
+  expect([...rows.values()].filter(record => record.table === 'website_cash_months')).toHaveLength(2);
+  expect(await (await call({ ...b, revision: 3, rentalCashTiming: timing })).json()).toMatchObject({ outcome: 'stale' });
+  expect([...rows.values()].filter(record => record.table === 'website_cash_receipts')).toHaveLength(1);
+ });
  it('attests only the explicit unpaid skip and refuses unknown records',async()=>{
   vi.stubEnv('DBCINEMA_WEBHOOK_SECRET','receipt-fixture');const{ctx,rows}=fixture();
   expect(await(await invoke(ctx,request(booking({status:'pending_payment'})))).json()).toEqual({ok:true,version:1,bookingId:'web-receipt',receivedRevision:4,appliedRevision:null,outcome:'ignored',reason:'unpaid'});
@@ -44,10 +68,68 @@ describe('actual booking-sync HTTP receipts',()=>{
   expect([...rows.values()].some(row => row.table === 'reservations')).toBe(false);
   expect((await invoke(ctx, request({ ...source, paidPendingTimestampInvalid: true }))).status).toBe(500);
  });
+ it('mirrors one-way delivery without a courier return or a stored address', async () => {
+  vi.stubEnv('DBCINEMA_WEBHOOK_SECRET', 'receipt-fixture');
+  const { ctx, rows } = fixture();
+  const b = booking({ fulfilment: 'delivery', deliveryLegs: 'one_way', deliveryAddress: 'private fixture address' });
+  const response = await invoke(ctx, request(b));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ outcome: 'applied', appliedRevision: 4 });
+  const reservation = [...rows.values()].find(row => row.table === 'reservations');
+  expect(reservation).toMatchObject({ pickup_method: 'delivery', return_method: 'collection' });
+  expect(JSON.stringify(reservation)).not.toContain('private fixture address');
+ });
  it('rejects auth, config and malformed requests before mutation',async()=>{
   const{ctx}=fixture();vi.stubEnv('DBCINEMA_WEBHOOK_SECRET','receipt-fixture');expect((await invoke(ctx,request(booking(),'foreign'))).status).toBe(401);
   vi.stubEnv('DBCINEMA_WEBHOOK_SECRET','');expect((await invoke(ctx,request(booking()))).status).toBe(503);
   vi.stubEnv('DBCINEMA_WEBHOOK_SECRET','receipt-fixture');expect((await invoke(ctx,request(null))).status).toBe(400);expect(ctx.runMutation).not.toHaveBeenCalled();
+ });
+ it.each(["precise", "legacy", "unbuffered"])("rejects a top-level date transfer and processes exact nested %s windows", async mode => {
+  vi.stubEnv("DBCINEMA_WEBHOOK_SECRET", "receipt-fixture");
+  vi.stubEnv("DBCINEMA_DATE_STOCK_TRANSFER_ENABLED", "true");
+  vi.stubEnv("DBCINEMA_SHARED_STOCK_ENABLED", "true");
+  vi.stubEnv("SHARED_STOCK_AUTHORITY_EXPERIMENTAL", "true");
+  const { ctx, rows } = fixture();
+  const itemId = await ctx.db.insert("items", { name_canonical: "Camera", qty: 1, status: "active", is_marketing_only: false });
+  const old = { itemId, start: Date.UTC(2035, 0, 1, 10), end: Date.UTC(2035, 0, 2, 18), quantity: 1 };
+  const next = { itemId, start: Date.UTC(2035, 0, 2, 10), end: Date.UTC(2035, 0, 3, 18), quantity: 1 };
+  const day = 86_400_000, hour = 3_600_000;
+  const physical = (w: typeof old) => mode === "legacy" ? [{
+    rmv2ItemId: itemId, start: Math.floor(w.start / day) * day, end: Math.floor(w.end / day) * day,
+    qty: w.quantity, pickupTime: "10:00", returnTime: "17:00",
+  }] : [{
+    rmv2ItemId: itemId, start: w.start, end: w.end - (mode === "unbuffered" ? hour : 0), qty: w.quantity,
+    endExclusive: true, stockWindowVersion: 2, turnaroundBufferMinutes: mode === "unbuffered" ? 0 : 60,
+  }];
+  const verification = { ...pipeline.paid.verification, status: "verified", approved: true, documentsApproved: true, archiveReady: true, securityReady: true };
+  const original = booking({ verification, physicalReservations: physical(old) });
+  const target = booking({ verification, start: Date.UTC(2035, 0, 2), end: Date.UTC(2035, 0, 3), revision: 5, physicalReservations: physical(next) });
+  const phase = (name: string) => ({ version: 1, phase: name, operationId: "http-date-proof", sourceRevision: 4, oldWindows: [old], newWindows: [next] });
+  const initial = await invoke(ctx, request(original));
+  expect(initial.status, await initial.text()).toBe(200);
+  ctx.runMutation.mockClear();
+  const malformed = new Request("https://manager.example.invalid/dbcinema/booking-sync", {
+    method: "POST", headers: { "content-type": "application/json", "x-dbcinema-sync-token": "receipt-fixture" },
+    body: JSON.stringify({ booking: target, dateStockTransfer: phase("prepare") }),
+  });
+  const rejected = await invoke(ctx, malformed);
+  expect(rejected.status).toBe(400);
+  expect(await rejected.json()).toEqual({ ok: false, error: "invalid_date_stock_transfer_envelope" });
+  expect(ctx.runMutation).not.toHaveBeenCalled();
+  const siteRow = () => [...rows.values()].find(r => r.table === "reservations");
+  expect(siteRow()).toMatchObject({ site_revision: 4, start_date: "2035-01-01" });
+
+  const prepared = await invoke(ctx, request({ ...target, dateStockTransfer: phase("prepare") }));
+  expect(prepared.status, await prepared.clone().text()).toBe(200);
+  const receipt = await prepared.json();
+  expect(receipt).toMatchObject({ ok: true, version: 1, bookingId: original.id, outcome: "date_transfer_prepared", receivedRevision: 5, appliedRevision: 4,
+    dateStockTransferAcknowledgement: { version: 1, state: "prepared", operationId: "http-date-proof", sourceRevision: 4, bookingRevision: 5 } });
+  expect(siteRow()).toMatchObject({ site_revision: 4, start_date: "2035-01-01" });
+  const committed = await invoke(ctx, request({ ...target, dateStockTransfer: phase("commit") }));
+  expect(committed.status, await committed.clone().text()).toBe(200);
+  expect(await committed.json()).toMatchObject({ ok: true, version: 1, bookingId: original.id, outcome: "applied", receivedRevision: 5, appliedRevision: 5,
+    dateStockTransferAcknowledgement: { ...receipt.dateStockTransferAcknowledgement, state: "committed" } });
+  expect(siteRow()).toMatchObject({ site_revision: 5, start_date: "2035-01-02" });
  });
  it('never issues success when real upsert rejects physical evidence',async()=>{
   vi.stubEnv('DBCINEMA_WEBHOOK_SECRET','receipt-fixture');const{ctx}=fixture();const response=await invoke(ctx,request(booking({physicalReservations:[{rmv2ItemId:'missing-master',qty:1,start:1,end:86400001}]})));
@@ -72,13 +154,13 @@ describe('actual website producer -> authenticated receiver -> native stock inqu
   vi.stubEnv('DBCINEMA_WEBHOOK_SECRET','receipt-fixture');const{ctx,rows}=fixture();
   const itemId=await ctx.db.insert('items',{name_canonical:'Sony FX3',qty:1,status:'active',is_marketing_only:false});
   const lookup=async()=>stockForItem(await loadStockSources(ctx),rows.get(itemId),{item_name:'Sony FX3',start_date:'2035-01-01',end_date:'2035-01-01',pickup_time:'10:00',return_time:'11:00'} as any);
-  const pending={...pipeline.paid,status:'pending_verification',checkoutPaidAt:1000,verification:{...pipeline.paid.verification,provider:'didit'}};
+  const pending={...pipeline.paid,status:'pending_verification',checkoutPaidAt:1000,verification:{...pipeline.paid.verification,provider:'didit'},rentalRevenue:{version:1,currency:'GBP',complete:true,cashPence:1700,creditPence:300}};
   for(const bad of [{...pending,checkoutPaidAt:null,paymentEvidence:{status:'succeeded',paymentIntentId:'pi_fixture',paidAt:1000}},{...pending,physicalReservations:undefined},{...pending,physicalReservations:[]},{...pending,verification:{...pending.verification,provider:'stripe'}}]){
    expect((await invoke(ctx,request(bad))).status).toBe(500);expect((await lookup()).free_units).toBe(1);
   }
   expect(await(await invoke(ctx,request(pending))).json()).toMatchObject({outcome:'applied',appliedRevision:1});
   const row=()=>[...rows.values()].find(r=>r.table==='reservations');
-  expect(row()).toMatchObject({status:'pending_review',booking_status:'pending_verification',order_step:'VERIFIED'});
+  expect(row()).toMatchObject({status:'pending_review',booking_status:'pending_verification',order_step:'VERIFIED',net_to_owner_gbp:17,site_rental_revenue:pending.rentalRevenue});
   expect((await lookup()).free_units).toBe(0);
   expect(await(await invoke(ctx,request(pending))).json()).toMatchObject({outcome:'unchanged'});
   const rejected={...pending,revision:2,verification:{...pending.verification,status:'rejected'},physicalReservations:[]};
@@ -86,7 +168,7 @@ describe('actual website producer -> authenticated receiver -> native stock inqu
   expect(row().status).toBe('pending_review');expect((await lookup()).free_units).toBe(1);
   expect(await(await invoke(ctx,request(pending))).json()).toMatchObject({outcome:'stale'});expect((await lookup()).free_units).toBe(1);
  });
- it('uses exact paid physical allocation before verification, excludes cash from income, ignores repeats/stale events and releases returned gear',async()=>{
+ it('reserves paid stock before verification even without income evidence, ignores stale events and releases returned gear',async()=>{
   vi.stubEnv('DBCINEMA_WEBHOOK_SECRET','receipt-fixture');const{ctx,rows}=fixture();
   const itemId=await ctx.db.insert('items',{name_canonical:'Sony FX3',qty:1,status:'active',is_marketing_only:false});expect(itemId).toBe('items:1');
   const lookup=async()=>stockForItem(await loadStockSources(ctx),rows.get(itemId),{item_name:'Sony FX3',start_date:'2035-01-01',end_date:'2035-01-01',pickup_time:'10:00',return_time:'11:00'} as any);
@@ -94,7 +176,7 @@ describe('actual website producer -> authenticated receiver -> native stock inqu
   expect(await(await invoke(ctx,request(pipeline.unpaid))).json()).toMatchObject({outcome:'ignored',reason:'unpaid'});expect((await lookup()).free_units).toBe(1);
   expect((await invoke(ctx,request(pipeline.paid,'wrong-token'))).status).toBe(401);expect((await lookup()).free_units).toBe(1);
   expect(await(await invoke(ctx,request(pipeline.paid))).json()).toMatchObject({outcome:'applied',appliedRevision:1});
-  const row=()=>[...rows.values()].find(r=>r.table==='reservations');expect(row()).toMatchObject({status:'pending_review',net_to_owner_gbp:20,gross_paid_gbp:20});expect(row().site_item_windows[0]).toMatchObject({item_id:itemId,start:Date.UTC(2035,0,1,10),end:Date.UTC(2035,0,2,18),qty:1});expect((await lookup()).free_units).toBe(0);expect(ctx.scheduler.runAfter.mock.calls.some((call:any[])=>call[2]?.force===true&&getFunctionName(call[1])==='mv/reply_queue:refresh' )).toBe(true);
+  const row=()=>[...rows.values()].find(r=>r.table==='reservations');expect(row()).toMatchObject({status:'pending_review',site_rental_revenue:{complete:false},net_to_owner_gbp:undefined,gross_paid_gbp:undefined});expect(row().site_item_windows[0]).toMatchObject({item_id:itemId,start:Date.UTC(2035,0,1,10),end:Date.UTC(2035,0,2,18),qty:1});expect((await lookup()).free_units).toBe(0);expect(ctx.scheduler.runAfter.mock.calls.some((call:any[])=>call[2]?.force===true&&getFunctionName(call[1])==='mv/reply_queue:refresh' )).toBe(true);
   expect(await(await invoke(ctx,request(pipeline.paid))).json()).toMatchObject({outcome:'unchanged'});expect((await lookup()).free_units).toBe(0);
   expect(await(await invoke(ctx,request(pipeline.returned))).json()).toMatchObject({outcome:'applied',appliedRevision:2});expect((await lookup()).free_units).toBe(1);
   expect(await(await invoke(ctx,request(pipeline.paid))).json()).toMatchObject({outcome:'stale',appliedRevision:2});expect((await lookup()).free_units).toBe(1);

@@ -3,6 +3,7 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx, MutationCtx } from "../_generated/server";
 import { cacheByteDigest, canonicalCacheJson, unpackCacheValue } from "./lossless_cache_codec";
 import { sharedStockImplementation } from "./shared_stock_version";
+import { preparedWebsiteDateTransfer } from "./websiteDateTransferFence";
 
 export const STOCK_INPUT_KEY = "inputs:v1" as const;
 export const stockStaticTables = ["items", "hygglo_product_index", "listing_resolution_override", "insurance_claims", "owner_unavailability", "vacation_periods"] as const;
@@ -72,10 +73,12 @@ export async function beforeReservationStockPatch(ctx: MutationCtx, id: Reservat
 }
 export async function beforeReservationStockDelete(ctx: MutationCtx, id: ReservationId) {
   if (ctx.db.normalizeId("reservations", id) === null) return;
-  await invalidateStockWhen(ctx, async () => {
-    const before = await ctx.db.get(id as Id<"reservations">);
-    return !!before && stockReservationStatuses.some((s) => s === before.status);
-  });
+  const before = await ctx.db.get(id as Id<"reservations">);
+  if (before?.account_slug === "dbcinema_web" && before.hygglo_order_id &&
+      await preparedWebsiteDateTransfer(ctx, before.hygglo_order_id)) {
+    throw Error("Finish or abort the prepared website date transfer before deleting this rental.");
+  }
+  await invalidateStockWhen(ctx, () => !!before && stockReservationStatuses.some((s) => s === before.status));
 }
 
 const reads = new WeakMap<object, Promise<StockInputSnapshot | null>>();

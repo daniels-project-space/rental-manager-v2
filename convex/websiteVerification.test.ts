@@ -17,6 +17,21 @@ it('keeps legacy paid bookings unapproved and permits only linked website rental
  const {ctx,row}=fixture();expect(await invoke(context,ctx,args)).toMatchObject({bookingId:'website-booking',verification:null,sourceRevision:2});
  row.account_slug='leo';await expect(invoke(context,ctx,args)).rejects.toThrow('Select a DB Cinema');
 });
+it('provides an exact handover link separately from the chat link for the owner', async () => {
+  const { ctx, row } = fixture();
+  row.pickup_method = 'delivery';
+  row.return_method = 'collection';
+  row.deliveryAddress = 'private fixture address';
+  const handover = await invoke(context, ctx, args);
+  expect(handover).toMatchObject({
+    websiteUrl: 'https://dbcinemarentals.com/admin?rental=website-booking#messages',
+    handoverUrl: 'https://dbcinemarentals.com/admin?rental=website-booking&action=handover',
+    handoverLabel: 'Open delivery handover',
+  });
+  expect(JSON.stringify(handover)).not.toContain('private fixture address');
+  row.pickup_method = 'collection';
+  expect(await invoke(context, ctx, args)).toMatchObject({ handoverLabel: 'Open collection handover' });
+});
 it('rejects unauthenticated reads and refresh before contacting website',async()=>{
  const {ctx}=fixture();ctx.auth.getUserIdentity=vi.fn(async()=>null);const fetcher=vi.fn();vi.stubGlobal('fetch',fetcher);
  await expect(invoke(context,ctx,args)).rejects.toThrow();await expect(invoke(refresh,ctx,args)).rejects.toThrow();expect(fetcher).not.toHaveBeenCalled();
@@ -39,10 +54,10 @@ it('blocks manual website status and return restoration overrides',async()=>{
  row.status='completed';await expect(invoke(adminMarkUnreturned,ctx,{reservationId:row._id})).rejects.toThrow('must be managed in DB Cinema');expect(ctx.db.patch).not.toHaveBeenCalled();
 });
 
-it('legacy raw getters retain rental data but omit private verification traces even with the global owner gate off',async()=>{
- const {ctx,row}=fixture();row.site_verification={accountId:'private-account',sessionId:'private-provider-session',approved:true};row.items=[{item_id:'camera',qty:2}];
+it('legacy raw getters retain rental data but omit private verification and credit details even with the global owner gate off',async()=>{
+ const {ctx,row}=fixture();row.site_verification={accountId:'private-account',sessionId:'private-provider-session',approved:true};row.items=[{item_id:'camera',qty:2}];row.site_rental_revenue={version:1,currency:'GBP',complete:true,cashPence:3000,creditPence:500};row.net_to_owner_gbp=30;
  const q:any={withIndex:()=>q,collect:async()=>[row],first:async()=>null,order:()=>q,take:async()=>[row]};ctx.db.query=(table:string)=>table==='owner_access'?{first:async()=>({auth_user_id:'owner'})}:q;
- const rental=await invoke(getByHygglo,ctx,{hygglo_order_id:row.hygglo_order_id});expect(rental).toMatchObject({_id:row._id,items:row.items});expect(rental).not.toHaveProperty('site_verification');
- const pending=await invoke(listPendingWithoutDecision,ctx,{});expect(pending).toHaveLength(1);expect(pending[0]).not.toHaveProperty('site_verification');expect(row.site_verification.sessionId).toBe('private-provider-session');
+ const rental=await invoke(getByHygglo,ctx,{hygglo_order_id:row.hygglo_order_id});expect(rental).toMatchObject({_id:row._id,items:row.items,net_to_owner_gbp:30});expect(rental).not.toHaveProperty('site_verification');expect(rental).not.toHaveProperty('site_rental_revenue');
+ const pending=await invoke(listPendingWithoutDecision,ctx,{});expect(pending).toHaveLength(1);expect(pending[0]).not.toHaveProperty('site_verification');expect(pending[0]).not.toHaveProperty('site_rental_revenue');expect(row.site_verification.sessionId).toBe('private-provider-session');
  expect((await invoke(context,ctx,args)).verification).toEqual(row.site_verification);
 });

@@ -869,7 +869,7 @@ function MoneyHeadline({
   // Owner EARNINGS only (not what the renter pays), still scaled in £100 steps.
   const earnings = tile.net_to_owner_gbp ?? tile.estimate_earnings_gbp;
   if (earnings == null) return null;
-  const isEstimate = tile.gross_paid_gbp == null;
+  const isEstimate = tile.gross_paid_gbp == null && (tile.source !== "dbcinema_web" || tile.net_to_owner_gbp == null);
   const tier = Math.max(0, Math.min(4, Math.floor(earnings / 100)));
   const T = MONEY_TIERS[tier];
   const size = compact ? Math.round(T.size * 0.82) : T.size;
@@ -927,7 +927,7 @@ function DatePill({ tile }: { tile: ReplyTileData }) {
 function EarningsChip({ tile }: { tile: ReplyTileData }) {
   const earnings = tile.net_to_owner_gbp ?? tile.estimate_earnings_gbp;
   if (earnings == null) return null;
-  const isEst = tile.gross_paid_gbp == null;
+  const isEst = tile.gross_paid_gbp == null && (tile.source !== "dbcinema_web" || tile.net_to_owner_gbp == null);
   return (
     <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/[0.14] border border-emerald-400/30 px-1.5 py-0.5 text-[11.5px] font-bold text-emerald-300 tabular-nums whitespace-nowrap">
       {fmtMoney(earnings, tile.currency)}

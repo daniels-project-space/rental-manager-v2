@@ -3,9 +3,12 @@ import { internalMutation } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { claimHoldsStock } from "./lib/availability";
-import { londonStockInstant, londonStockLabel, TURNAROUND_BUFFER_MS } from "./lib/confirmed_schedule";
-import { loadStockSources, stockOccupancyForItem } from "./lib/renter_stock";
+import { bufferedStockEnd, londonStockInstant, londonStockLabel, TURNAROUND_BUFFER_MS } from "./lib/confirmed_schedule";
+import { loadStockSources, shiftStockDate, stockOccupancyForItem } from "./lib/renter_stock";
 import { invalidateStockWhen, withSourceStockInputs } from "./lib/stock_input_cache";
+import { cacheByteDigest } from "./lib/lossless_cache_codec";
+import { positiveStockOccupancyDelta, type StockOccupancyWindow } from "./lib/stockOccupancyDelta";
+import { preparedWebsiteDateTransfer } from "./lib/websiteDateTransferFence";
 
 const MAX_LINES = 256;
 const MAX_ACTIVE_CLAIMS = 2000;
@@ -107,7 +110,12 @@ function peakFits(existing: Array<{ start: number; end: number; quantity: number
   return true;
 }
 
-async function capacityFor(ctx: MutationCtx, proposed: ClaimItem[], options: { claims?: ClaimDoc[]; excludeRequestId?: string } = {}) {
+async function capacityFor(ctx: MutationCtx, proposed: ClaimItem[], options: {
+  claims?: ClaimDoc[];
+  excludeRequestId?: string;
+  excludeReservationId?: Id<"reservations">;
+  excludeClaimIds?: Id<"dbcinema_shared_stock_claims">[];
+} = {}) {
   if (!proposed.length) return false;
   const requestWindow = {
     start_date: new Date(Date.parse(londonStockLabel(Math.min(...proposed.map(row => row.start))).slice(0, 10) + "T00:00:00Z") - 86400000).toISOString().slice(0, 10),
@@ -115,7 +123,14 @@ async function capacityFor(ctx: MutationCtx, proposed: ClaimItem[], options: { c
   };
   const queryCtx = ctx as unknown as QueryCtx;
   const loaded = await withSourceStockInputs(queryCtx, () => loadStockSources(queryCtx, requestWindow));
-  const sources = { ...loaded, checkoutHolds: [] };
+  const sources = {
+    ...loaded,
+    checkoutHolds: [],
+    reservations: options.excludeReservationId ? loaded.reservations.filter(row => row._id !== options.excludeReservationId) : loaded.reservations,
+    sharedStockClaims: options.excludeClaimIds?.length
+      ? loaded.sharedStockClaims?.filter(row => !options.excludeClaimIds!.includes(row._id))
+      : loaded.sharedStockClaims,
+  };
   const claims = options.claims ?? await currentClaims(ctx);
   const grouped = new Map<string, ClaimItem[]>();
   for (const line of proposed) {
@@ -164,6 +179,195 @@ async function bookingWasReleased(ctx: MutationCtx, bookingId: string): Promise<
     .withIndex("by_booking_id", q => q.eq("booking_id", bookingId))
     .first();
   return release !== null;
+}
+
+type TransferState = "prepared" | "committed" | "aborted";
+export type DateStockTransferAcknowledgement = {
+  version: 1;
+  state: TransferState;
+  operationId: string;
+  sourceRevision: number;
+  bookingRevision: number;
+  oldFingerprint: string;
+  newFingerprint: string;
+};
+type DateTransferSource = Pick<Doc<"reservations">, "site_item_windows" | "pickup_time" | "return_time">;
+
+function canonicalTransferWindows(windows: StockOccupancyWindow[]): StockOccupancyWindow[] {
+  if (!Array.isArray(windows) || windows.length < 1 || windows.length > MAX_LINES) throw Error("Invalid date transfer windows");
+  const grouped = new Map<string, StockOccupancyWindow>();
+  for (const row of windows) {
+    if (!row || Object.keys(row).sort().join(",") !== "end,itemId,quantity,start" ||
+        !validIdentity(row.itemId) || !Number.isSafeInteger(row.start) || row.start < 1 ||
+        !Number.isSafeInteger(row.end) || row.end <= row.start || row.end - row.start > MAX_WINDOW_MS ||
+        !Number.isSafeInteger(row.quantity) || row.quantity < 1) throw Error("Invalid date transfer window");
+    const key = JSON.stringify([row.itemId, row.start, row.end]);
+    const quantity = (grouped.get(key)?.quantity ?? 0) + row.quantity;
+    if (!Number.isSafeInteger(quantity)) throw Error("Invalid date transfer quantity");
+    grouped.set(key, { itemId: row.itemId, start: row.start, end: row.end, quantity });
+  }
+  return [...grouped.values()].sort((a, b) => a.itemId.localeCompare(b.itemId) || a.start - b.start || a.end - b.end);
+}
+
+function transferFingerprint(windows: StockOccupancyWindow[]): string {
+  return JSON.stringify(windows.map(row => [row.itemId, row.start, row.end, row.quantity]));
+}
+
+function dateTransferSourceWindows(source: DateTransferSource): StockOccupancyWindow[] {
+  return canonicalTransferWindows((source.site_item_windows ?? []).map(window => {
+    if (window.endExclusive === true && window.stockWindowVersion === 2) {
+      return {
+        itemId: String(window.item_id), start: window.start,
+        end: window.end + TURNAROUND_BUFFER_MS - (window.turnaroundBufferMinutes ?? 0) * 60_000,
+        quantity: window.qty,
+      };
+    }
+    const pickup = new Date(window.start).toISOString().slice(0, 10);
+    const returnDate = new Date(window.end).toISOString().slice(0, 10);
+    const pickupTime = window.pickupTime === undefined ? source.pickup_time : window.pickupTime;
+    const returnTime = window.returnTime === undefined ? source.return_time : window.returnTime;
+    const end = returnTime ? `${returnDate}T${returnTime}` : `${shiftStockDate(returnDate, 1)}T00:00`;
+    return {
+      itemId: String(window.item_id), start: londonStockInstant(`${pickup}T${pickupTime ?? "00:00"}`, "start"),
+      end: bufferedStockEnd(end).endInstant, quantity: window.qty,
+    };
+  }));
+}
+
+function transferQuantities(windows: StockOccupancyWindow[]): string {
+  const totals = new Map<string, number>();
+  for (const row of windows) {
+    const total = (totals.get(row.itemId) ?? 0) + row.quantity;
+    if (!Number.isSafeInteger(total)) throw Error("Invalid date transfer quantity");
+    totals.set(row.itemId, total);
+  }
+  return JSON.stringify([...totals]);
+}
+
+export async function dateTransferBlocksOrdinaryMirror(ctx: MutationCtx, bookingId: string, revision: number, storedRevision: number) {
+  return revision > storedRevision && !!await preparedWebsiteDateTransfer(ctx, bookingId);
+}
+
+export async function processDateStockTransfer(ctx: MutationCtx, args: {
+  bookingId: string;
+  bookingRevision: number;
+  transfer: unknown;
+  original: Doc<"reservations"> | undefined;
+  proposed: DateTransferSource;
+  targetPayload: unknown;
+  sameRental: boolean;
+}): Promise<{ reason: string } | { acknowledgement: DateStockTransferAcknowledgement; apply: boolean }> {
+  if (!args.transfer || typeof args.transfer !== "object" || Array.isArray(args.transfer)) return { reason: "date_transfer_conflict" };
+  if (process.env.DBCINEMA_SHARED_STOCK_ENABLED !== "true" || process.env.SHARED_STOCK_AUTHORITY_EXPERIMENTAL !== "true")
+    return { reason: "date_transfer_unavailable" };
+  const request = args.transfer as Record<string, unknown>;
+  const { phase, operationId, sourceRevision } = request;
+  if (Object.keys(request).sort().join(",") !== "newWindows,oldWindows,operationId,phase,sourceRevision,version" ||
+      request.version !== 1 || phase !== "prepare" && phase !== "commit" && phase !== "abort" ||
+      !validIdentity(args.bookingId) || !validIdentity(operationId) ||
+      typeof sourceRevision !== "number" || !Number.isSafeInteger(sourceRevision) || sourceRevision < 1 ||
+      !Number.isSafeInteger(args.bookingRevision) || args.bookingRevision <= sourceRevision) return { reason: "date_transfer_conflict" };
+
+  let oldWindows: StockOccupancyWindow[], newWindows: StockOccupancyWindow[], oldFingerprint: string, newFingerprint: string;
+  try {
+    oldWindows = canonicalTransferWindows(request.oldWindows as StockOccupancyWindow[]);
+    newWindows = canonicalTransferWindows(request.newWindows as StockOccupancyWindow[]);
+    oldFingerprint = transferFingerprint(oldWindows);
+    newFingerprint = transferFingerprint(newWindows);
+    if (oldFingerprint === newFingerprint || !validFingerprint(oldFingerprint) || !validFingerprint(newFingerprint) ||
+        transferQuantities(oldWindows) !== transferQuantities(newWindows) ||
+        transferFingerprint(dateTransferSourceWindows(args.proposed)) !== newFingerprint) return { reason: "date_transfer_conflict" };
+  } catch {
+    return { reason: "date_transfer_conflict" };
+  }
+  const requestId = JSON.stringify(["date_transfer", args.bookingId, operationId]);
+  const payloadDigest = await cacheByteDigest(new TextEncoder().encode(canonicalJson(args.targetPayload)).buffer);
+  const canonicalRequest = canonicalJson({ operationId, sourceRevision, bookingRevision: args.bookingRevision, oldFingerprint, newFingerprint, payloadDigest });
+  const reply = (state: TransferState, apply = false) => ({
+    acknowledgement: { version: 1 as const, state, operationId, sourceRevision, bookingRevision: args.bookingRevision, oldFingerprint, newFingerprint },
+    apply,
+  });
+  const previous = await findClaim(ctx, requestId);
+  if (!previous && phase === "prepare" && process.env.DBCINEMA_DATE_STOCK_TRANSFER_ENABLED !== "true")
+    return { reason: "date_transfer_unavailable" };
+  await serializeWriters(ctx);
+  if (await bookingWasReleased(ctx, args.bookingId) || args.original?.status === "cancelled" ||
+      args.original?.status === "completed" || args.original?.order_step === "REVIEWED") return { reason: "date_transfer_terminal" };
+  if (previous && (previous.operation !== "dateStockTransfer" || previous.booking_id !== args.bookingId ||
+      !sameRequest(previous, newFingerprint, canonicalRequest))) return { reason: "date_transfer_conflict" };
+  if (previous?.status === "converted") {
+    if (phase === "abort" || previous.holds_stock || (args.original?.site_revision ?? 0) < args.bookingRevision) return { reason: "date_transfer_conflict" };
+    return reply(phase === "prepare" ? "prepared" : "committed");
+  }
+  if (previous?.status === "released") {
+    return phase === "abort" && previous.release_reason === "date_transfer_aborted" && !previous.holds_stock
+      ? reply("aborted") : { reason: "date_transfer_conflict" };
+  }
+  if (!previous && phase === "commit") return { reason: "date_transfer_not_prepared" };
+  if (previous && (previous.status !== "prepared" || !previous.holds_stock)) return { reason: "date_transfer_conflict" };
+  if (previous && phase === "abort") {
+    await invalidateStockWhen(ctx, () => true);
+    await ctx.db.patch(previous._id, { status: "released", holds_stock: false, release_reason: "date_transfer_aborted", updated_at: Date.now() });
+    return reply("aborted");
+  }
+  const original = args.original;
+  if (!original || original.status !== "confirmed" || original.is_obsolete || original.site_revision !== sourceRevision || !args.sameRental)
+    return { reason: "date_transfer_conflict" };
+  try {
+    if (transferFingerprint(dateTransferSourceWindows(original)) !== oldFingerprint) return { reason: "date_transfer_conflict" };
+  } catch {
+    return { reason: "date_transfer_conflict" };
+  }
+  if (!previous && phase === "abort") {
+    const now = Date.now();
+    await ctx.db.insert("dbcinema_shared_stock_claims", {
+      request_id: requestId, source: "website", operation: "dateStockTransfer", fingerprint: newFingerprint,
+      canonical_request: canonicalRequest, status: "released", holds_stock: false, items: [],
+      booking_id: args.bookingId, booking_revision: args.bookingRevision, release_reason: "date_transfer_aborted",
+      created_at: now, updated_at: now,
+    });
+    return reply("aborted");
+  }
+  if (previous && phase === "prepare") return reply("prepared");
+  if (!previous && await preparedWebsiteDateTransfer(ctx, args.bookingId)) return { reason: "date_transfer_conflict" };
+
+  const linked = await ctx.db.query("dbcinema_shared_stock_claims")
+    .withIndex("by_booking_id", q => q.eq("booking_id", args.bookingId)).take(MAX_ACTIVE_CLAIMS + 1);
+  if (linked.length > MAX_ACTIVE_CLAIMS) return { reason: "date_transfer_conflict" };
+  const duplicates = linked.filter(claim => claim.holds_stock && claim._id !== previous?._id);
+  if (duplicates.length > 1 || duplicates.some(claim => claim.operation !== "acquirePaidBooking" || claim.status !== "execution_started" ||
+      claim.request_id !== `booking_${args.bookingId}` || claim.execution_key !== `booking_execution_${args.bookingId}` ||
+      claim.booking_revision === undefined || claim.booking_revision > sourceRevision ||
+      transferFingerprint(canonicalTransferWindows(claim.items.map(row => ({
+        itemId: String(row.item_id), start: row.start, end: row.end, quantity: row.qty,
+      })))) !== oldFingerprint)) return { reason: "date_transfer_conflict" };
+  const toClaim = (windows: StockOccupancyWindow[]): ClaimItem[] => windows.map(row => {
+    const item_id = ctx.db.normalizeId("items", row.itemId);
+    if (!item_id) throw Error("Invalid date transfer item");
+    return { item_id, start: row.start, end: row.end, qty: row.quantity };
+  });
+  const proposed = toClaim(newWindows);
+  const active = await currentClaims(ctx);
+  if (!previous && active.length >= MAX_ACTIVE_CLAIMS) return { reason: "date_transfer_conflict" };
+  const excludeClaimIds = [...duplicates.map(claim => claim._id), ...(previous ? [previous._id] : [])];
+  if (!await capacityFor(ctx, proposed, { claims: active, excludeReservationId: original._id, excludeClaimIds }))
+    return { reason: "date_transfer_capacity_conflict" };
+  const now = Date.now();
+  await invalidateStockWhen(ctx, () => true);
+  if (!previous) {
+    const items = toClaim(positiveStockOccupancyDelta(oldWindows, newWindows));
+    await ctx.db.insert("dbcinema_shared_stock_claims", {
+      request_id: requestId, source: "website", operation: "dateStockTransfer", fingerprint: newFingerprint,
+      canonical_request: canonicalRequest, status: "prepared", holds_stock: true, items,
+      booking_id: args.bookingId, booking_revision: args.bookingRevision, created_at: now, updated_at: now,
+    });
+    return reply("prepared");
+  }
+  for (const claim of [...duplicates, previous]) {
+    await ctx.db.patch(claim._id, { status: "converted", holds_stock: false, conversion_evidence: requestId, updated_at: now });
+  }
+  // The caller must write the destination mirror in this same Convex transaction.
+  return reply("committed", true);
 }
 
 function sameRequest(claim: ClaimDoc, fingerprint: string, canonicalRequest: string): boolean {
@@ -269,7 +473,7 @@ async function beginOrCheckExecution(ctx: MutationCtx, args: { id: string; finge
   if (!validIdentity(args.id) || !validFingerprint(args.fingerprint) || !validIdentity(args.executionKey)) return { status: "invalid_request" as const };
   await serializeWriters(ctx);
   const claim = await findClaim(ctx, args.id);
-  if (!claim || claim.fingerprint !== args.fingerprint || !claim.holds_stock) return { status: "not_found" as const };
+  if (!claim || claim.operation === "dateStockTransfer" || claim.fingerprint !== args.fingerprint || !claim.holds_stock) return { status: "not_found" as const };
   if (claim.status === "execution_started") {
     if (claim.execution_key !== args.executionKey) return { status: "request_conflict" as const };
     if (checkOnly && !await capacityFor(ctx, claim.items, { excludeRequestId: claim.request_id })) return { status: "capacity_conflict" as const };
@@ -285,7 +489,7 @@ export async function releasePreparedStockClaim(ctx: MutationCtx, args: { id: st
   if (!validIdentity(args.id) || !validFingerprint(args.fingerprint) || !["withdrawn_before_execution", "renter_declined_before_execution", "abandoned_before_execution"].includes(args.reason)) return { status: "invalid_request" as const };
   await serializeWriters(ctx);
   const claim = await findClaim(ctx, args.id);
-  if (!claim || claim.fingerprint !== args.fingerprint) return { status: "not_found" as const };
+  if (!claim || claim.operation === "dateStockTransfer" || claim.fingerprint !== args.fingerprint) return { status: "not_found" as const };
   if (claim.status === "released" && !claim.holds_stock) return claim.release_reason === args.reason
     ? { status: "confirmed" as const, result: result("released", true) }
     : { status: "request_conflict" as const };
@@ -306,7 +510,15 @@ async function releaseBooking(ctx: MutationCtx, args: { bookingId: string; booki
     : { status: "request_conflict" as const };
   const claims = await ctx.db.query("dbcinema_shared_stock_claims").withIndex("by_booking_id", q => q.eq("booking_id", args.bookingId)).take(MAX_ACTIVE_CLAIMS + 1);
   if (claims.length > MAX_ACTIVE_CLAIMS) throw Error("shared_stock_booking_claim_limit");
-  if (claims.some(claim => claim.holds_stock && claim.booking_revision !== undefined && claim.booking_revision > args.bookingRevision)) return { status: "request_conflict" as const };
+  if (claims.some(claim => (claim.holds_stock || claim.operation === "dateStockTransfer" && claim.status === "converted") &&
+      claim.booking_revision !== undefined && claim.booking_revision > args.bookingRevision)) return { status: "request_conflict" as const };
+  if (claims.some(claim => claim.operation === "dateStockTransfer")) {
+    const mirrors = await ctx.db.query("reservations").withIndex("by_hygglo_order_id", q => q.eq("hygglo_order_id", args.bookingId)).take(11);
+    const website = mirrors.filter(row => row.account_slug === "dbcinema_web");
+    const requiredStatus = args.reason === "booking_returned" ? "completed" : "cancelled";
+    if (mirrors.length > 10 || website.length !== 1 || website[0].site_revision !== args.bookingRevision || website[0].status !== requiredStatus)
+      return { status: "request_conflict" as const };
+  }
   const active = claims.filter(claim => claim.holds_stock);
   if (active.length) await invalidateStockWhen(ctx, () => true);
   for (const claim of active) {

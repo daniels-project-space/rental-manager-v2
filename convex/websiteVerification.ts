@@ -7,9 +7,13 @@ export const context = query({ args, handler: async (ctx, { reservationId }) => 
   await requireOwner(ctx, true);
   const row = await ctx.db.get(reservationId);
   if (!row || row.account_slug !== "dbcinema_web" || !row.hygglo_order_id) throw Error("Select a DB Cinema website rental");
+  const rentalUrl = `https://dbcinemarentals.com/admin?rental=${encodeURIComponent(row.hygglo_order_id)}`;
+  const handoverLabel = row.pickup_method === "delivery" || row.return_method === "delivery"
+    ? "Open delivery handover"
+    : row.pickup_method === "collection" ? "Open collection handover" : "Open handover plan";
   return { bookingId: row.hygglo_order_id, bookingStatus: row.booking_status ?? null, verification: row.site_verification ?? null,
     sourceRevision: row.site_revision ?? 0, syncedAt: row.last_polled_at ?? null,
-    websiteUrl: `https://dbcinemarentals.com/admin?rental=${encodeURIComponent(row.hygglo_order_id)}#messages` };
+    websiteUrl: `${rentalUrl}#messages`, handoverUrl: `${rentalUrl}&action=handover`, handoverLabel };
 } });
 export const binding = internalQuery({ args, handler: async (ctx, { reservationId }) => {
   const row = await ctx.db.get(reservationId);

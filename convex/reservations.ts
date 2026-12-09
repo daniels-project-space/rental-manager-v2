@@ -4,7 +4,7 @@ import { loadVisibleClosePending } from "./lib/current_close_pending";
 
 import { patchRevenueReservation } from "./lib/reservation_revenue";
 import { loadCanonicalListingAllocation, reservedListingKeys } from "./lib/canonical_listing_allocation";
-import { withoutWebsiteVerification } from "./lib/websiteVerification";
+import { withoutPrivateWebsiteData } from "./lib/websiteVerification";
 import { action, internalAction, internalMutation, internalQuery, mutation, query, internalQueryOf, internalMutationOf } from "./owner_functions";
 import { anyApi } from "convex/server";
 import type { Id } from "./_generated/dataModel";
@@ -972,7 +972,7 @@ export const getByHygglo = query({
         q.eq("hygglo_order_id", hygglo_order_id)
       )
       .collect();
-    return rows[0] ? withoutWebsiteVerification(rows[0]) : null;
+    return rows[0] ? withoutPrivateWebsiteData(rows[0]) : null;
   },
 });
 
@@ -1415,7 +1415,7 @@ export const listPendingWithoutDecision = query({
         .first();
       if (!decided) out.push(r);
     }
-    return out.map(withoutWebsiteVerification);
+    return out.map(withoutPrivateWebsiteData);
   },
 });
 

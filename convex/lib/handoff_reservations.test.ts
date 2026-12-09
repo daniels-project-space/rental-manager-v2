@@ -84,8 +84,11 @@ describe("indexed handoff candidates", () => {
     }));
     const { ctx, reads } = fixture({ reservations: [...rows, ...unrelated] });
     await loadHandoffReservations(ctx, today, cutoff, null);
-    expect(reads).toHaveLength(4);
-    expect(reads.every((r) => r.index.startsWith("by_status_"))).toBe(true);
+    expect(reads).toHaveLength(5);
+    expect(reads.filter(r => r.index.startsWith("by_status_"))).toHaveLength(4);
+    expect(reads.find(r => r.index === "by_account_status_start_date")).toMatchObject({
+      equals: { account_slug: "dbcinema_web", status: "confirmed" }, rows: 0,
+    });
     expect(reads.reduce((n, r) => n + r.rows, 0)).toBeLessThan(35);
   });
 
