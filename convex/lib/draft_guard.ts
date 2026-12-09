@@ -4,17 +4,19 @@ import {type ReplacementValueComparison} from "./replacement_value_comparison";
 import {rentalReplyPermissions} from "./rental_stage";
 import { unsupportedRenterCameraClaims } from "./renter_camera_identity";
 import { hasSingleBookingRecord, type BookingRecord } from "./booking_record";
-import {assertsOutsideConditional,claimsCurrentOwnerApproval,claimsBookingConfirmation,hasPickupDisclosure,unsupportedBookingDateClaims,type BookingDateAuthority} from "./booking_reply_claims";
+import {assertsOutsideConditional,claimsCurrentOwnerApproval,claimsBookingConfirmation,hasPickupDisclosure,invitesBookingNextStep,unsupportedBookingDateClaims,type BookingDateAuthority} from "./booking_reply_claims";
 import type { MinimumRentalContext } from "./minimum_rental";
 import { unsupportedCatalogueReadinessClaims, type CatalogueReadinessEvidence } from "./catalogue_readiness";
 import { unsupportedSensorIdentityClaims } from "./camera_sensor_comparisons";
 import { forbiddenFulfillmentClaims } from "./fulfillment_claims";
 import { unsupportedPriceClaims, incompleteSetupQuotes, type PriceEvidence } from "./price_claims";
-import { supportsRentalEligibilityDecline, rentalRefusalSubject, unsupportedStockClaims, type StockReceipt, type StockRequest } from "./stock_claims";
-import { unsupportedKitClaims, type KitEvidence } from "./kit_claims";
+import { isPickupLocationAvailabilityBoundaryClaim, supportsRentalEligibilityDecline, rentalRefusalSubject, unsupportedStockClaims, type StockReceipt, type StockRequest } from "./stock_claims";
+import { requestedIncludedKitEntries, unsupportedKitClaims, type KitEvidence } from "./kit_claims";
 import { unsupportedCameraModeClaims, unsupportedBuiltInNDClaims, type CameraEvidence } from "./camera_mode_claims";
 import { unsupportedLensFocusClaims, type LensFocusEvidence } from "./lens_focus_claims";
 import { renterItemNames } from "./renter_item_names";
+import { assessTravelCompensation, hasPickupAreaAcceptance, hasPickupAreaDisclosure, hasPickupAreaMismatchExplanation, isDiscountConcessionOffer, isPickupListingLocationQuestion, isPickupLocationIntent, isTravelCompensationOffer, isTravelConcern, isUnsafePickupLocationClaim, mentionsPickupArea, replaceTravelCompensationOffers, stripPrematureDiscountDiscussion, stripTravelCompensationOffers, verifiedRentalChargeGbp, withoutAuthorizedTravelCompensationClaim } from "./travel_compensation";
+import { stripCrossAccountReferenceSentences } from "./cross_account_references";
 /**
  * Draft guard — output policing for AI-generated owner replies (Phase 1).
  *
@@ -83,6 +85,17 @@ export interface GuardOpts {
   hasPairingData?: boolean;
   /** Owner-configured pickup/return windows, "HH:MM". Empty = skip time checks. */
   pickupWindows?: { start: string; end: string }[];
+  /** Per-account vague pickup area; exact address remains separately gated. */
+  pickupArea?: string | null;
+  /** Current, owner-verified item-specific reason; never inferred from prose. */
+  pickupReason?: string | null;
+  /** Exact meeting point; only shared when pickupConfirmed is true. */
+  pickupAddress?: string | null;
+  pickupConfirmed?: boolean;
+  /** Current account's delivery capability, established by a scoped tool receipt. */
+  deliveryCapability?: "pickup_only";
+  /** Verified rental charge excluding delivery; unknown means no travel offer. */
+  rentalChargeGbp?: number | null;
   /** Accounts that speak in the first person singular ("I", not "we"). */
   firstPerson?: boolean;
   /** Grounding facts (Phase 2). Optional — price/model checks no-op without it. */
@@ -91,7 +104,7 @@ export interface GuardOpts {
       itemPrices?: { name: string; min: number; max: number }[];
       /** Add-on prices the fact pack itself offered — see the check below. */
       offeredPrices?: number[];
-      /** A REAL delivery fee, if we ever hold one. Today we never do. */
+      /** Verified account-and-basket-specific round-trip delivery fee. */
       deliveryFeeGbp?: number | null;
     };
     verifiedListingItem?: string;
@@ -185,8 +198,9 @@ const SEVERITY: Record<string, FlagSeverity> = {
   CAMERA_FEATURE_HALLUCINATION: "critical",
   // High, not critical: it misleads but does not create a wrong booking.
   INVENTED_POPULARITY: "high",
-  // High: it is a money commitment, but escalating beats withholding the reply.
-  UNGROUNDED_DELIVERY_FEE: "high",
+  // Delivery is a material booking cost; a mismatch must stop the draft.
+  UNGROUNDED_DELIVERY_FEE: "critical",
+  DELIVERY_QUOTE_MISREPRESENTATION: "critical",
   CHAIN_OF_THOUGHT: "critical",
   PRICE_HALLUCINATION: "critical",
   // Same class as a hallucinated price: the renter plans around it and turns
@@ -206,6 +220,9 @@ const SEVERITY: Record<string, FlagSeverity> = {
   UNGROUNDED_PRICE: "critical",
   VERIFICATION_CIRCUMVENTION: "critical",
   LOCATION_ASK_FOR_DISCOUNT: "high",
+  TRAVEL_COMPENSATION_GATE: "high",
+  PICKUP_LOCATION_CORRECTED: "high",
+  CROSS_ACCOUNT_REFERENCE: "high",
   UNGROUNDED_SPEC: "high",
   LENS_FOCUS_HALLUCINATION: "high",
   RENTER_CAMERA_IDENTITY_UNVERIFIED: "high",
@@ -241,7 +258,8 @@ const sev = (type: string): FlagSeverity =>
 function hhmmToMin(s: string): number | null {
   const m = s.trim().match(/^(\d{1,2}):(\d{2})$/);
   if (!m) return null;
-  return parseInt(m[1]) * 60 + parseInt(m[2]);
+  const hours = Number(m[1]), minutes = Number(m[2]);
+  return hours < 24 && minutes < 60 ? hours * 60 + minutes : null;
 }
 
 /** Build [startMin,endMin] ranges from owner pickup windows. */
@@ -268,9 +286,78 @@ function parseTimeToMinutes(timeStr: string): number | null {
   let hours = parseInt(match[1]);
   const minutes = match[2] ? parseInt(match[2]) : 0;
   const meridiem = match[3];
+  if (minutes > 59 || (meridiem ? hours < 1 || hours > 12 : hours > 23)) return null;
   if (meridiem === "pm" && hours < 12) hours += 12;
   if (meridiem === "am" && hours === 12) hours = 0;
   return hours * 60 + minutes;
+}
+
+/** A model may render continuous opening ranges as comma-separated times.
+ * Repair only a parenthesized pickup-hours list whose pairs exactly match the
+ * configured windows; individual appointments and unknown hours stay intact. */
+function clarifyPickupWindowPairs(text:string,ranges:[number,number][]) {
+ if (!ranges.length) return text;
+ return text.replace(/\(([^()\n]+)\)/g,(whole:string,inner:string,offset:number)=>{
+  const prefix=text.slice(Math.max(0,offset-180),offset).split(/(?<=[.!?])\s+/).at(-1)??"";
+  if(!/\b(?:pickup|pick[ -]?up|collect(?:ion)?|return|drop[ -]?off|opening|windows?|hours)\b/i.test(prefix))return whole;
+  const time="(?:\\d{1,2}(?::\\d{2})?\\s*(?:am|pm)|\\d{1,2}:\\d{2})";
+  const pair=new RegExp(`(${time})\\s*,\\s*(${time})`,"gi");
+  let invalid=false,count=0;
+  const replaced=inner.replace(pair,(_pair:string,start:string,end:string)=>{
+   const a=parseTimeToMinutes(start),b=parseTimeToMinutes(end);
+   if(a===null||b===null||!ranges.some(([x,y])=>x===a&&y===b)){invalid=true;return _pair;}
+   count++;return `${start.trim()} to ${end.trim()}`;
+  });
+  const remainder=inner.replace(pair,"").replace(/\b(?:and|or)\b|[,;\s]/gi,"");
+  return count>0 && !invalid && !remainder ? `(${replaced})` : whole;
+ });
+}
+
+type ScheduleEndpoint = "pickup" | "return";
+
+const SCHEDULE_ENDPOINT_WORDS: Record<ScheduleEndpoint, string> = {
+  pickup: String.raw`(?:pick(?:ing)?(?:\s+it)?\s+up|pickup|collect(?:ing|ion)?)`,
+  return: String.raw`(?:return(?:ing)?|drop(?:ping)?(?:\s+(?:it\s+)?)?off|dropoff)`,
+};
+
+const VAGUE_TIME_OF_DAY = String.raw`(?:early\s+morning|late\s+morning|morning|early\s+afternoon|late\s+afternoon|afternoon|early\s+evening|late\s+evening|evening|tonight|midday|noon|lunch(?:time)?|later(?:\s+in)?\s+the\s+day|after\s+lunch|before\s+lunch)`;
+const EXPLICIT_CLOCK_TIME = String.raw`(?:\d{1,2}:\d{2}\s*(?:a\.?m\.?|p\.?m\.?)?|\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?))`;
+
+/**
+ * A broad period such as "morning" or "late afternoon" is not a handoff
+ * appointment. Keep this check at the shared draft boundary so production
+ * replies and Lab replies follow the same exact-time contract.
+ */
+function vagueScheduleEndpoints(message:string):ScheduleEndpoint[] {
+  return (Object.keys(SCHEDULE_ENDPOINT_WORDS) as ScheduleEndpoint[]).filter(endpoint=>{
+    const action=SCHEDULE_ENDPOINT_WORDS[endpoint];
+    const vagueWithAction=new RegExp(
+      String.raw`(?:\b${action}\b[^.!?\n]{0,80}\b${VAGUE_TIME_OF_DAY}\b|\b${VAGUE_TIME_OF_DAY}\b[^.!?\n]{0,80}\b${action}\b)`,
+      "i",
+    );
+    if(!vagueWithAction.test(message))return false;
+    const exactWithAction=new RegExp(
+      String.raw`(?:\b${action}\b[^.!?\n]{0,80}\b${EXPLICIT_CLOCK_TIME}\b|\b${EXPLICIT_CLOCK_TIME}\b[^.!?\n]{0,80}\b${action}\b)`,
+      "i",
+    );
+    return !exactWithAction.test(message);
+  });
+}
+
+function replyAsksExactScheduleTime(text:string,endpoint:ScheduleEndpoint):boolean {
+  const action=SCHEDULE_ENDPOINT_WORDS[endpoint];
+  const exactRequest=/\bexact\b|\bspecific\s+(?:clock\s+)?time\b/i;
+  const requestLanguage=/\b(?:what|which|please|could you|can you|would you|let me know|tell me|send me|share|provide|i need|we need)\b/i;
+  return text.split(/(?<=[.!?])\s+(?=[A-Z“"'(])|\n+/).some(sentence=>
+    exactRequest.test(sentence)&&requestLanguage.test(sentence)&&new RegExp(String.raw`\b${action}\b`,"i").test(sentence),
+  );
+}
+
+function exactSchedulePrompt(endpoints:ScheduleEndpoint[],windowText:string):string {
+  const requested=endpoints.map(endpoint=>`the exact ${endpoint} time`).join(" and ");
+  if(windowText)
+    return `Our configured pickup and return windows are ${windowText}. Please confirm ${requested} for your rental dates within those windows; they are availability windows, not confirmed handoff times.`;
+  return `Please confirm ${requested} for your rental dates and within our opening hours; a broad time of day does not confirm the handoff.`;
 }
 
 // ── Main entry ────────────────────────────────────────────────────
@@ -279,6 +366,7 @@ export function guardDraft(draft: string, opts: GuardOpts): GuardResult {
   const flags: DraftFlag[] = [];
   const permissions=opts.rentalPermissions??(opts.stage?rentalReplyPermissions(opts.stage):undefined);
   let text = draft;
+  const crossAccountReferenceWasPresent = stripCrossAccountReferenceSentences(draft).removed;
   const push = (type: string, detail: string, action: FlagAction) =>
     flags.push({ type, detail, severity: sev(type), action });
 
@@ -307,6 +395,8 @@ export function guardDraft(draft: string, opts: GuardOpts): GuardResult {
   const stage = opts.stage?.toLowerCase();
   const message = deSmart(opts.lastRenterMessage ?? "");
   const ranges = windowRanges(opts.pickupWindows);
+  const clarifiedHours=clarifyPickupWindowPairs(text,ranges);
+  if(clarifiedHours!==text){text=clarifiedHours;push("PICKUP_WINDOWS_CLARIFIED","Clarified confirmed continuous pickup windows", "rewritten");}
   const factPack = opts.factPack;
   // V1 filter expects user/assistant roles.
   const history = opts.history.map((m) => ({
@@ -574,7 +664,7 @@ export function guardDraft(draft: string, opts: GuardOpts): GuardResult {
         // blackouts and vacation are already deducted from the receipt capacity.
         const checkedAvailable = statedUnits != null && typeof it.free_units === "number"
           ? it.free_units >= statedUnits : it.available;
-        const negative = /\b(not available|unavailable|isn'?t available|aren'?t available|out of stock|booked out|fully booked|already booked|currently rented|all booked|none (?:left|available))\b/i.test(clause);
+        const negative = !isPickupLocationAvailabilityBoundaryClaim(clause) && /\b(not available|unavailable|isn'?t available|aren'?t available|out of stock|booked out|fully booked|already booked|currently rented|all booked|none (?:left|available))\b/i.test(clause);
         const positive = !negative && /\b(available|in stock|i'?ve got|i have|free for|ready for|can do|yep,? got)\b/i.test(clause);
         if ((checkedAvailable && negative) || (!checkedAvailable && positive)) push(
           "AVAILABILITY_CONTRADICTION",
@@ -599,6 +689,7 @@ const ASSERTS_AVAIL_RE =
     if (refusal) return !supportsRentalEligibilityDecline(sentence,opts.stockRequest ?? {items:[]},marketingItems);
     const match = negativeStock.exec(sentence);
     if (!match) return false;
+    if (isPickupLocationAvailabilityBoundaryClaim(sentence)) return false;
     const subject = sentence.slice(0, match.index);
     // Equipment stock is separate from a recording feature or pickup policy.
     // "4K isn't available on the A7 II" is not a claim that its body is out.
@@ -611,7 +702,12 @@ const ASSERTS_AVAIL_RE =
   }
 
   if (opts.stockEvidence !== undefined || text.split(/(?<=[.!?])\s+|\n+|;\s*|,\s+/).some(sentence=>rentalRefusalSubject(sentence))) {
-    for (const failure of unsupportedStockClaims(nativeInformationForText({replacement_value_comparisons:opts.replacementValueComparisons,budget_price_checks:opts.budgetPriceChecks},text,text).claim_text, opts.stockEvidence ?? [], nativeInformationClaimRequest(opts.stockRequest ?? { items: [] },opts.budgetPriceChecks), marketingItems, opts.lastRenterMessage)) {
+    // Travel-adjustment sentences are rewritten or removed below. Checking
+    // their raw wording as equipment stock first misreads "£5 towards travel
+    // from Shoreditch" as an item available from Shoreditch and blocks the
+    // whole reply before the policy rewrite can run.
+    const stockClaimText = isTravelConcern(opts.lastRenterMessage) ? stripTravelCompensationOffers(text) : text;
+    for (const failure of unsupportedStockClaims(nativeInformationForText({replacement_value_comparisons:opts.replacementValueComparisons,budget_price_checks:opts.budgetPriceChecks},stockClaimText,stockClaimText).claim_text, opts.stockEvidence ?? [], nativeInformationClaimRequest(opts.stockRequest ?? { items: [] },opts.budgetPriceChecks), marketingItems, opts.lastRenterMessage)) {
       push(failure.negative ? "UNGROUNDED_UNAVAILABILITY" : "UNGROUNDED_AVAILABILITY", failure.detail, "flagged");
     }
   }
@@ -823,14 +919,10 @@ const ASSERTS_AVAIL_RE =
   }
 
   // 10b. LOCATION ASK FOR DISCOUNT PURPOSES — STRIP
-  // Found live via the Lab (2026-08-17): asked about a non-central-area
-  // discount, the draft replied "I'd need to know your postcode... What's
-  // your area?" — DANIEL RULE 7 (distance discount = LISTING_LOCATION only)
-  // is explicit: "NEVER ask renter location". Renter-location questions are
-  // legitimate for a DELIVERY quote (a different rule requires the postcode
-  // there), so this only fires when the draft ties the location-ask to a
-  // discount/benefit in the same breath — a bare delivery-postcode ask is
-  // untouched.
+  // The renter's postcode is not evidence for travel compensation. The
+  // eligibility sequence is based on disclosing this account's pickup area,
+  // then receiving an explicit travel objection. Postcodes remain valid for
+  // a separate delivery quote.
   if (/\b(discounts?|% off|percent off|reduced rates?|special rates?|better rates?|benefits?)\b/i.test(text)) {
     // Only the direct interrogative form — a declarative mention like "I'd
     // need your postcode to work that out" in an earlier sentence is left
@@ -846,7 +938,7 @@ const ASSERTS_AVAIL_RE =
         text = cleaned.join(" ").trim();
         push(
           "LOCATION_ASK_FOR_DISCOUNT",
-          "Stripped renter-location question tied to a discount/benefit (DANIEL RULE 7: distance discount is listing-location only, never ask the renter's location)",
+          "Stripped a renter-postcode question tied to travel compensation; delivery-postcode requests remain separate",
           "stripped",
         );
       }
@@ -862,10 +954,325 @@ const ASSERTS_AVAIL_RE =
       // flag for Daniel to edit rather than guess at a rewrite.
       push(
         "LOCATION_ASK_FOR_DISCOUNT",
-        "Draft ties a discount/benefit to needing the renter's postcode/area (DANIEL RULE 7: distance discount is listing-location only, never ask the renter's location) — phrased as a statement, left in for manual edit",
+        "Draft ties travel compensation to needing the renter's postcode/area; eligibility must use the disclosed pickup area and the renter's objection",
         "flagged",
       );
     }
+  }
+
+  // 10c. ACCOUNT PICKUP LOCATION + TRAVEL COMPENSATION — enforce the owner's
+  // sequence against the generated text, not just the model prompt. A pickup
+  // area must be disclosed before a renter can qualify for travel relief. An
+  // explicit objection after disclosure qualifies even before the renter
+  // accepts the area; accepting it is still required before booking proceeds.
+  const effectiveRentalChargeGbp = verifiedRentalChargeGbp({
+    rentalChargeGbp: opts.rentalChargeGbp,
+    priceEvidence: opts.priceEvidence,
+    priceRequest: opts.priceRequest,
+  });
+  const travelCompensation = assessTravelCompensation({
+    history: opts.history,
+    lastRenterMessage: opts.lastRenterMessage,
+    pickupArea: opts.pickupArea,
+    rentalChargeGbp: effectiveRentalChargeGbp,
+  });
+  const asksPickupLocation = isPickupLocationIntent(opts.lastRenterMessage);
+  const asksTravel = isTravelConcern(opts.lastRenterMessage);
+  const independentKitEntries = asksPickupLocation
+    ? requestedIncludedKitEntries(message, factPack?.kitEvidence ?? []) : [];
+  const independentKitAnswer = independentKitEntries.length
+    ? `The kit includes ${independentKitEntries.join(", ")}.` : null;
+  // A single renter message can ask about collection AND delivery. A pickup
+  // correction must not erase a separate, verified delivery quote (or silently
+  // drop the delivery question when a quote cannot be established).
+  const asksDelivery = /\b(?:deliver(?:y|ed)?|courier|shipping|ship)\b/i.test(message);
+  const deliveryFee = factPack?.pricing?.deliveryFeeGbp;
+  const pickupOnlyDeliveryAnswer = "For this account, I can arrange collection only, so delivery isn't available.";
+  const renterProvidedPostcode = [...opts.history.filter(turn => turn.role === "renter").map(turn => turn.content), message]
+    .some(content => /\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b/i.test(content));
+  const independentDeliveryAnswer = asksPickupLocation && asksDelivery
+    ? typeof deliveryFee === "number" && Number.isFinite(deliveryFee) && deliveryFee > 0
+      ? `Delivery and collection would cost £${deliveryFee.toFixed(2).replace(/\.00$/, "")} in total.`
+      : opts.deliveryCapability === "pickup_only"
+        ? null
+      : renterProvidedPostcode
+        ? "I can check delivery and the charge for you."
+        : "I can check delivery and the charge for you. What is the full delivery postcode?"
+    : null;
+  const asksCurrentRentalPrice = !asksDelivery &&
+    /\b(?:how much|price|cost|quote|total)\b/i.test(message) &&
+    /\b(?:rental|hire|booking|current (?:item|basket)|this (?:camera|item|kit)|the camera)\b/i.test(message) &&
+    !/\b(?:another|different|alternative|extra|additional|instead|add(?:ing)?)\b/i.test(message);
+  const verifiedCurrentRentalTotal = verifiedRentalChargeGbp({
+    priceEvidence: opts.priceEvidence?.filter(e => e.kind === "basket" && !e.proposal && !e.date_proposal &&
+      e.quote_role !== "inquiry" && e.quote_role !== "addition" && e.quote_role !== "proposed_line"),
+    priceRequest: opts.priceRequest,
+  });
+  const independentRentalAnswer = asksPickupLocation && asksCurrentRentalPrice && verifiedCurrentRentalTotal != null
+    ? `Your rental total is £${verifiedCurrentRentalTotal.toFixed(2).replace(/\.00$/, "")}.` : null;
+  const requestedTime = /\b(?:collect|pick[ -]?up|pickup|return|drop[ -]?off)(?:\s+(?:it|the (?:camera|equipment|kit)))?\s+(?:at|around|by)\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})\b/i.exec(message);
+  const proposedMinutes = requestedTime ? parseTimeToMinutes(requestedTime[1]) : null;
+  const asksHours = (proposedMinutes !== null || /\b(?:hours|opening times|time windows?|time slots?|what times?|when can (?:i|we)|(?:pickup|pick[ -]?up|collection|return|drop[ -]?off)(?:\s+and\s+(?:pickup|pick[ -]?up|collection|return|drop[ -]?off))?\s+(?:times?|windows?|hours))\b/i.test(message)) &&
+    /\b(?:pickup|pick[ -]?up|collection|collect|return|drop[ -]?off|opening)\b/i.test(message);
+  const asksAboutListedLocation = isPickupListingLocationQuestion(opts.lastRenterMessage);
+  const timeLabel = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+  const windowText = ranges.map(([start, end]) => `${timeLabel(start)} to ${timeLabel(end)}`).join(" or ");
+  const independentHoursAnswer = asksPickupLocation && asksHours
+    ? ranges.length
+      ? proposedMinutes === null
+        ? asksAboutListedLocation ? `Pickup and return windows: ${windowText}.` : `Pickup and return windows are ${windowText}. What exact times work within your rental dates?`
+        : inAnyWindow(proposedMinutes, ranges)
+          ? asksAboutListedLocation ? `${timeLabel(proposedMinutes)} falls within these windows (${windowText}).` : `${timeLabel(proposedMinutes)} is within our usual windows (${windowText}); I'll check that exact time.`
+          : asksAboutListedLocation ? `${timeLabel(proposedMinutes)} is outside these windows (${windowText}).` : `${timeLabel(proposedMinutes)} is outside our pickup and return windows: ${windowText}. What exact times work within your rental dates?`
+      : proposedMinutes === null ? "I'll check the pickup and return hours for your rental."
+        : `I'll check whether ${timeLabel(proposedMinutes)} works and confirm the pickup and return hours.`
+    : null;
+  const withIndependentAnswer = (location: string) =>
+    [independentKitAnswer, location, independentDeliveryAnswer, independentRentalAnswer, independentHoursAnswer].filter(Boolean).join(" ");
+  const retainIndependentAnswers = (draft: string) => {
+    let result = draft.trim();
+    if (independentKitAnswer) {
+      const includedKitClaim = /\b(?:the|this) kit (?:includes|comes with)\b[^.!?\n]*[.!?]?/i;
+      if (includedKitClaim.test(result)) result = result.replace(includedKitClaim, independentKitAnswer);
+      else if (!result.includes(independentKitAnswer)) result = `${independentKitAnswer} ${result}`.trim();
+    }
+    for (const answer of [independentDeliveryAnswer, independentRentalAnswer]) {
+      if (answer && !result.includes(answer)) result = `${result} ${answer}`.trim();
+    }
+    if (independentHoursAnswer) {
+      const hasRequestedTime = proposedMinutes !== null && result.includes(timeLabel(proposedMinutes));
+      const timeToken = String.raw`(?:\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)|\d{1,2}:\d{2})`;
+      const hasExplicitTimeRange = new RegExp(String.raw`\b${timeToken}\s*(?:to|until|through|[-–])\s*${timeToken}\b`, "i").test(result);
+      const hasWindowAnswer = /\b(?:pickup|collection|return)\b.{0,35}\b(?:windows?|hours|time slots?)\b/i.test(result) || hasExplicitTimeRange;
+      if (!hasRequestedTime && !hasWindowAnswer) result = `${result} ${independentHoursAnswer}`.trim();
+    }
+    return result;
+  };
+  const pickupAreaWasAccepted = (area: string) => hasPickupAreaAcceptance(
+    opts.history,
+    opts.lastRenterMessage,
+    area,
+  );
+  // A generic “Would that work for you?” often refers to the discount amount,
+  // not the pickup area. Only treat it as location acceptance when the same
+  // question names collection, return, or the area itself.
+  const asksPickupAreaConfirmation = (draft: string) =>
+    /\b(?:would|does|will|could|if|whether)\b[^.!?\n]{0,180}\b(?:pickup|pick[ -]?up|collection|collecting|return(?:ing)?|area|location|place)\b[^.!?\n]{0,120}\b(?:work(?:s|able)?|suit(?:s)?|okay|fine|comfortable)\b/i.test(draft) ||
+    /\bif\b[^.!?\n]{0,100}\b(?:you(?:['’]re|\s+are)\s+)?(?:happy|comfortable|fine)\s+to\b[^.!?\n]{0,120}\b(?:collect(?:ion|ing)?|pickup|pick[ -]?up|return(?:ing)?)\b[^.!?\n]{0,120}\b(?:area|location)\b/i.test(draft);
+  const usesBluntHandoffBoundary = (draft: string) =>
+    /\b(?:can't|cannot|won't|unable to|not able to)\b[^.!?\n]{0,55}\barrange\s+(?:a\s+)?handoff\s+from\b/i.test(draft);
+  const priorListingAreaDisclosure = (area: string) => opts.history.some(turn =>
+    turn.role === "owner" && hasPickupAreaMismatchExplanation(turn.content, area),
+  );
+  const pickupAreaDisclosure = (area: string) => {
+    const exactDetailsRequested = /\b(?:address|postcode|exact|map|meeting point)\b/i.test(opts.lastRenterMessage);
+    const acknowledgesNegativeQuestion = /\b(?:so|then)\s+not\b/i.test(opts.lastRenterMessage);
+    const preface = asksAboutListedLocation
+      ? priorListingAreaDisclosure(area)
+        ? "The area shown on the listing can differ from the handover point for a particular item. "
+        : "I can see why the listing location is confusing. "
+      : acknowledgesNegativeQuestion ? "That's right. " : "";
+    const accepted = pickupAreaWasAccepted(area);
+    const verifiedReason = opts.pickupReason?.trim();
+    const pickupExplanation = verifiedReason
+      ? verifiedReason.toLowerCase().includes(area.toLowerCase())
+        ? verifiedReason
+        : `${verifiedReason.replace(/[.!?]+$/, "")}. Pickup and return are set up from the ${area} pickup point.`
+      : asksAboutListedLocation
+        ? `For this rental, pickup and return are set up from the ${area} pickup point.`
+        : asksHours
+        ? `For this rental, pickup and return are set up from the ${area} pickup point.`
+        : `For this rental, pickup and return are arranged from the ${area}.`;
+    const confirmation = accepted ? "" : asksAboutListedLocation && asksHours
+      ? " Would that area and one of these windows work for your dates?"
+      : asksAboutListedLocation
+        ? ` Would collecting and returning in the ${area} work for your dates?`
+      : " Would that work for your dates?";
+    const exactDetails = exactDetailsRequested && !opts.pickupConfirmed ? " I'll share the exact point once the booking is confirmed." : "";
+    return `${preface}${pickupExplanation}${confirmation}${exactDetails}`;
+  };
+  // Location questions and travel objections are separate conversational
+  // states. A pickup-location follow-up may need a grounded area answer, but
+  // it must not trigger the travel-compensation state machine by itself.
+  // Keep location questions in the discount gate so an unsolicited offer is
+  // still removed; only an explicit travel concern or a proposed travel offer
+  // can trigger compensation-specific rewrites below.
+  const pickupConversationContext = asksPickupLocation || asksTravel || isTravelCompensationOffer(text);
+  const travelCompensationContext = asksTravel || isTravelCompensationOffer(text);
+  const verificationFailed = opts.stage === "VERIFICATION_FAILED";
+  const firstLocationAndDiscountRequest = asksPickupLocation && !travelCompensation.pickupAreaDisclosed &&
+    /\b(?:discount|\boff\b|price break|cheaper|reduce|lower (?:the|my) (?:price|rate)|travel.{0,20}(?:cost|adjustment|compensation|credit|discount)|compensation|credit)\b/i.test(opts.lastRenterMessage) &&
+    (/\b(?:discount|\boff\b|price break|cheaper|travel.{0,20}(?:cost|adjustment|compensation|credit|discount)|compensation|price adjustment|credit)\b/i.test(text) ||
+      /\b(?:can't|cannot|won't|unable to|not able to|fixed (?:rate|price)|rates? (?:are|is) fixed|not possible|not an option)\b[^.!?]{0,60}\b(?:offer|give|apply|take|reduce|lower|discount|off|travel|compensation|credit|price)\b/i.test(text));
+  let travelCompensationAuthorized = false;
+  if (firstLocationAndDiscountRequest && opts.pickupArea) {
+    const originalText = text.trim();
+    const pickupAnswer = stripPrematureDiscountDiscussion(text);
+    const groundedPickupAnswer = mentionsPickupArea(pickupAnswer, opts.pickupArea) &&
+      hasPickupAreaDisclosure(pickupAnswer, opts.pickupArea) &&
+      (!asksAboutListedLocation || hasPickupAreaMismatchExplanation(pickupAnswer, opts.pickupArea)) &&
+      (!asksAboutListedLocation || !usesBluntHandoffBoundary(pickupAnswer)) &&
+      !isUnsafePickupLocationClaim(pickupAnswer);
+    text = withIndependentAnswer(groundedPickupAnswer ? pickupAnswer : pickupAreaDisclosure(opts.pickupArea));
+    if (text.trim() !== originalText) {
+      push("TRAVEL_COMPENSATION_GATE", "Deferred discount discussion until the renter responds to the confirmed pickup area", "rewritten");
+    }
+  } else if ((verificationFailed || pickupConversationContext) && isDiscountConcessionOffer(text)) {
+    if (verificationFailed || !travelCompensation.eligible || travelCompensation.maximumGbp == null) {
+      text = stripTravelCompensationOffers(text);
+      if (verificationFailed) {
+        if (!text) text = "Your rental request was cancelled because verification failed, so I can't share a pickup point for this booking.";
+      } else if ((asksPickupLocation || asksTravel) && !travelCompensation.pickupAreaDisclosed && opts.pickupArea) {
+        text = withIndependentAnswer(pickupAreaDisclosure(opts.pickupArea));
+        push(
+          "PICKUP_LOCATION_CORRECTED",
+          "Replaced an unverified pickup explanation with this account's confirmed pickup area before discussing travel compensation",
+          "rewritten",
+        );
+      } else if (!text && asksTravel && travelCompensation.renterObjected && travelCompensation.maximumGbp == null) {
+        text = "I understand. I'll check the verified rental total and confirm what one-time travel adjustment can be applied.";
+      } else if (!text && opts.pickupArea) {
+        text = pickupAreaDisclosure(opts.pickupArea);
+      }
+      push(
+        "TRAVEL_COMPENSATION_GATE",
+        "Removed travel compensation because the pickup area was not first disclosed, the renter has not yet objected to that disclosed area, the offer was already used, or the verified rental amount is missing",
+        "rewritten",
+      );
+    } else {
+      text = replaceTravelCompensationOffers(text, travelCompensation.maximumGbp);
+      if (!travelCompensation.pickupAreaAccepted && opts.pickupArea &&
+          !asksPickupAreaConfirmation(text)) {
+        // Remove generic acceptance prompts such as “Let me know if that
+        // works for you.” The amount and pickup area are different decisions;
+        // ask one clear question that names the location condition.
+        const hasPickupTerms = (sentence: string) =>
+          /\b(?:pickup|pick[ -]?up|collection|collecting|return(?:ing)?|area|location|place|handoff|hand[ -]?over)\b/i.test(sentence);
+        const withoutGenericAcceptance = text
+          .split(/(?<=[.!?])\s+|\n+/)
+          .filter((sentence) => {
+            const genericAcceptance =
+              /\b(?:let me know|tell me|would|does|will|could|if|whether)\b/i.test(sentence) &&
+              /\b(?:that|this|it)\b/i.test(sentence) &&
+              /\b(?:work(?:s|able)?|suit(?:s)?|okay|fine|comfortable|acceptable)\b/i.test(sentence);
+            return !genericAcceptance || hasPickupTerms(sentence);
+          })
+          .join(" ")
+          .trim();
+        text = `${withoutGenericAcceptance} Would that make collecting and returning from ${opts.pickupArea} workable for your dates?`;
+      }
+      travelCompensationAuthorized = true;
+      push(
+        "TRAVEL_COMPENSATION_GATE",
+        `Capped the one-time travel adjustment at £${travelCompensation.maximumGbp.toFixed(2)} for this verified rental amount`,
+        "rewritten",
+      );
+    }
+  }
+
+  // Pickup acceptance is durable conversation state. A later travel-cost
+  // message must not erase an earlier “that area works”. If the renter objects
+  // before accepting it, keep the compensation offer and ask whether it makes
+  // this disclosed pickup workable rather than restarting the disclosure.
+  if (!verificationFailed && travelCompensationContext && opts.pickupArea &&
+      travelCompensation.pickupAreaDisclosed && !travelCompensation.pickupAreaAccepted &&
+      !travelCompensation.renterObjected) {
+    text = withIndependentAnswer(pickupAreaDisclosure(opts.pickupArea));
+    push(
+      "TRAVEL_COMPENSATION_GATE",
+      "Asked the renter to confirm this account's pickup area before discussing a travel adjustment",
+      "rewritten",
+    );
+    if (asksPickupLocation || asksAboutListedLocation) {
+      push(
+        "PICKUP_LOCATION_CORRECTED",
+        "Restated the account's confirmed pickup area and asked the renter to confirm it",
+        "rewritten",
+      );
+    }
+  }
+
+  // If asked about a listing area, always answer with this account's confirmed
+  // pickup area. Never invent a move, deny the place exists, or collapse the
+  // three accounts into a generic central pickup. Exact details are gated.
+  const asksAboutTravelBeforeDisclosure = asksTravel && !travelCompensation.pickupAreaDisclosed;
+  if (!verificationFailed && (asksPickupLocation || asksAboutTravelBeforeDisclosure) && !opts.pickupArea) {
+    text = withIndependentAnswer("I'll confirm the pickup area for this account before you decide, then share the exact meeting point once the booking is confirmed.");
+    push(
+      "PICKUP_LOCATION_CORRECTED",
+      "Replaced an unverified pickup-location answer because this account has no owner-confirmed pickup area in context",
+      "rewritten",
+    );
+  } else if (!verificationFailed && (asksPickupLocation || asksAboutTravelBeforeDisclosure) && opts.pickupArea) {
+    const areaMentioned = mentionsPickupArea(text, opts.pickupArea);
+    const unsafeLocationClaim = isUnsafePickupLocationClaim(text);
+    const privacySources = opts.pickupPrivacySources?.length
+      ? opts.pickupPrivacySources
+      : opts.pickupAddress ? [opts.pickupAddress] : [];
+    const renterDeliveryMessages = [...opts.history.filter(message => message.role === "renter").map(message => message.content), opts.lastRenterMessage];
+    const leakedExactAddress = !opts.pickupConfirmed && hasPickupDisclosure(text, privacySources, opts.pickupArea, renterDeliveryMessages);
+    const missingRequiredExact = opts.pickupConfirmed && !!opts.pickupAddress && !text.toLowerCase().includes(opts.pickupAddress.toLowerCase());
+    const missingPickupDisclosure = !opts.pickupConfirmed &&
+      (!hasPickupAreaDisclosure(text, opts.pickupArea) ||
+        (asksAboutListedLocation && (!hasPickupAreaMismatchExplanation(text, opts.pickupArea) || usesBluntHandoffBoundary(text))) ||
+        (asksAboutListedLocation && priorListingAreaDisclosure(opts.pickupArea) && opts.history.some(turn =>
+          turn.role === "owner" && turn.content.trim().toLowerCase() === text.trim().toLowerCase(),
+        )));
+    if (!areaMentioned || unsafeLocationClaim || leakedExactAddress || missingRequiredExact || missingPickupDisclosure) {
+      text = withIndependentAnswer(opts.pickupConfirmed && opts.pickupAddress
+        ? `For this confirmed booking, pickup is ${opts.pickupAddress}`
+        : pickupAreaDisclosure(opts.pickupArea));
+      push(
+        "PICKUP_LOCATION_CORRECTED",
+        `Replaced pickup answer: ${[
+          !areaMentioned && "confirmed area missing",
+          unsafeLocationClaim && "unsupported location claim",
+          leakedExactAddress && "exact location disclosed too early",
+          missingRequiredExact && "confirmed meeting point missing",
+          missingPickupDisclosure && "pickup/return area disclosure or listed-location boundary missing",
+        ].filter(Boolean).join(", ")}`,
+        "rewritten",
+      );
+    }
+  }
+  // A valid pickup-area sentence must not suppress separate item, delivery,
+  // rental-total, or requested-time answers from the same renter message.
+  if (asksPickupLocation) text = retainIndependentAnswers(text);
+
+  // Before inviting a renter to submit or complete a booking, establish that
+  // they accepted this account's collection area. Keep the quote and other
+  // independently checked answers; replace only the premature next step.
+  if(!verificationFailed && !opts.pickupConfirmed && opts.pickupArea){
+    const turns=[...opts.history];
+    if(turns.at(-1)?.role!=="renter" || turns.at(-1)?.content!==opts.lastRenterMessage)
+      turns.push({role:"renter",content:opts.lastRenterMessage});
+    let disclosure=-1;
+    for(let i=0;i<turns.length;i++)if(turns[i].role==="owner" && mentionsPickupArea(turns[i].content,opts.pickupArea))disclosure=i;
+    const subsequent=disclosure<0?[]:turns.slice(disclosure+1).filter(t=>t.role==="renter");
+    const locationAccepted=hasPickupAreaAcceptance(turns,opts.lastRenterMessage,opts.pickupArea);
+    const locationRejected=subsequent.some(t=>/\b(?:too far|doesn['’]?t work|not (?:okay|ok|fine)|cannot collect|can['’]?t collect)\b/i.test(t.content));
+    const steps=text.split(/(?<=[.!?])\s+|\n+/);
+    const isPremature=(s:string)=>invitesBookingNextStep(s);
+    if((!locationAccepted || locationRejected) && steps.some(isPremature)){
+      const removedChecks=steps.filter(isPremature).some(s=>/\b(?:verification|payment|approval)\b/i.test(s));
+      text=steps.filter(s=>!isPremature(s)).join(" ").trim();
+      const alreadyAsks=/\b(?:does|would|will|is)\b[^?!.]{0,55}\b(?:location|area|collection|pickup|that)\b[^?!.]{0,35}\b(?:work|okay|ok|fine|suit)\b[^?!.]*\?/i.test(text);
+      if(!mentionsPickupArea(text,opts.pickupArea))text+=` ${pickupAreaDisclosure(opts.pickupArea)}`;
+      else if(!alreadyAsks)text+=" Does that collection area work for you?";
+      if(removedChecks)text+=" Your request will still need its own platform approval, payment and verification checks.";
+      push("PICKUP_AREA_CONFIRMATION_REQUIRED","Asked the renter to confirm the collection area before inviting them to complete the booking.","rewritten");
+    }
+  } else if(!verificationFailed && !opts.pickupConfirmed && !opts.pickupArea && invitesBookingNextStep(text)){
+    text=text.split(/(?<=[.!?])\s+|\n+/).filter(s=>!invitesBookingNextStep(s)).join("\n").trim()+" I'll confirm the collection area before you decide.";
+    push("PICKUP_AREA_CONFIRMATION_REQUIRED","The collection area must be established before inviting booking.","rewritten");
+  }
+
+  const crossAccountStrip = stripCrossAccountReferenceSentences(text);
+  if (crossAccountStrip.removed) {
+    text = crossAccountStrip.text;
+    push("CROSS_ACCOUNT_REFERENCE", "Removed a reference linking this account to other rental accounts or their listings", "stripped");
+  } else if (crossAccountReferenceWasPresent) {
+    push("CROSS_ACCOUNT_REFERENCE", "Removed a reference linking this account to other rental accounts or their listings during a grounded rewrite", "stripped");
   }
 
   // A below-value prospective quote explicitly permits a shoot question when
@@ -1043,7 +1450,8 @@ const ASSERTS_AVAIL_RE =
   }
 
   if(opts.bookingRecord&&!hasSingleBookingRecord(text,opts.bookingRecord))push("BOOKING_RECORD_UNVERIFIED","The historical financial record was edited, omitted or duplicated.","flagged");
-  if (opts.priceEvidence !== undefined) for (const detail of unsupportedPriceClaims(nativeInformationForText({replacement_value_comparisons:opts.replacementValueComparisons,budget_price_checks:opts.budgetPriceChecks},text,text).claim_text, opts.priceEvidence, opts.priceRequest ?? opts.stockRequest ?? {items:[]}, opts.lastRenterMessage,opts.bookingRecord)) {
+  const priceValidationText=withoutAuthorizedTravelCompensationClaim(text,travelCompensation.maximumGbp,travelCompensationAuthorized);
+  if (opts.priceEvidence !== undefined) for (const detail of unsupportedPriceClaims(nativeInformationForText({replacement_value_comparisons:opts.replacementValueComparisons,budget_price_checks:opts.budgetPriceChecks},priceValidationText,priceValidationText).claim_text, opts.priceEvidence, opts.priceRequest ?? opts.stockRequest ?? {items:[]}, opts.lastRenterMessage,opts.bookingRecord,opts.factPack?.pricing?.deliveryFeeGbp,opts.newInquiry)) {
     push("PRICE_HALLUCINATION", detail, "flagged");
   }
   if (opts.priceEvidence !== undefined) for (const detail of incompleteSetupQuotes(nativeInformationForText({replacement_value_comparisons:opts.replacementValueComparisons,budget_price_checks:opts.budgetPriceChecks},text,text).claim_text, opts.priceEvidence)) {
@@ -1221,7 +1629,8 @@ const ASSERTS_AVAIL_RE =
       (opts.rentalPermissions?.booking_dates||opts.newInquiry) && unsupportedBookingDateClaims(text,opts.rentalPermissions?.booking_dates??{},opts.newInquiry).length>0)) {
     push("PREMATURE_CONFIRMATION", "Claims confirmation or acceptance outside the current platform order's authority", "flagged");
   }
-  if ((opts.newInquiry || permissions && !permissions.can_share_pickup_address) && hasPickupDisclosure(text,opts.pickupPrivacySources)) {
+  const renterDeliveryMessages = [...opts.history.filter(message => message.role === "renter").map(message => message.content), opts.lastRenterMessage];
+  if ((opts.newInquiry || permissions && !permissions.can_share_pickup_address) && hasPickupDisclosure(text,opts.pickupPrivacySources,opts.pickupArea,renterDeliveryMessages)) {
     push("PICKUP_DETAILS_EARLY", "Shares pickup details without a current confirmed platform order", "flagged");
   }
 
@@ -1256,7 +1665,7 @@ const ASSERTS_AVAIL_RE =
   if (!opts.bookingModified) {
     const editPatterns = [
       /\bI(?:'?ve| have)?\s*(?:just\s+)?(?:added|removed|taken off|put)\s+(?:the|it|that|those|them)\b/gi,
-      /\b(?:added|removed|updated|changed|moved)\s+(?:it|the|your|this)\s*(?:booking|order|dates?|reservation)\b/gi,
+      /\b(?:added|removed|updated|changed|moved)\s+(?:it|the|your|this)\s*(?:booking|order|request|basket|rental|dates?|reservation)\b/gi,
       /\byour (?:booking|order) (?:now )?(?:includes|has been updated|is updated)\b/gi,
     ];
     const claimedEdit = editPatterns.some(pattern => [...text.matchAll(pattern)].some(match =>
@@ -1289,24 +1698,109 @@ const ASSERTS_AVAIL_RE =
       );
   }
 
-  // 22d. INVENTED DELIVERY FEE. We hold no delivery rate, and the policy is to
-  // get a courier quote — so a figure here is a commercial commitment on a
-  // price we do not know. Live-caught: "to E1 6AN it's typically around £15,
-  // £25 each way at direct cost." The renter plans around that number and
-  // either we honour it or correct it after they have committed.
-  if (factPack?.pricing?.deliveryFeeGbp == null) {
-    const deliverySentence = text
-      .split(/(?<=[.!?])\s+|\n+/)
-      .find(
-        (x: string) =>
-          /\b(deliver\w*|courier|drop.?off|addison)\b/i.test(x) && /£\s?\d/.test(x),
+  // 22d. A delivery price must come from the current account + basket quote,
+  // and must match it exactly. Avoid treating an unrelated daily rental price
+  // in the same sentence as a delivery fee.
+  const deliveryTerms = /\b(?:deliver\w*|courier|drop[\s-]?off|postage|shipping)\b/i;
+  let deliverySentences = text
+    .split(/(?<=[.!?])\s+|\n+/)
+    .filter((sentence) => deliveryTerms.test(sentence));
+  if (opts.deliveryCapability === "pickup_only" && asksDelivery) {
+    const deliveryPromise = /\b(?:can|could|will|would|able to|happy to|check|confirm|quote|arrange|offer|provide|available|possible)\b[^.!?\n]{0,65}\b(?:delivery|deliver\w*|courier|shipping|charge|fee|quote)\b|\b(?:delivery|deliver\w*|courier|shipping)\b[^.!?\n]{0,30}\b(?:available|possible|offered)\b/i;
+    const negativeDelivery = /\b(?:can't|cannot|won't|wouldn't|not able to|unable to|don't|do not|isn't|is not|unavailable|not available)\b[^.!?\n]{0,50}\b(?:delivery|deliver\w*|courier|shipping)\b|\b(?:delivery|deliver\w*|courier|shipping)\b[^.!?\n]{0,35}\b(?:isn't|is not|unavailable|not available)\b/i;
+    const sentences = text.split(/(?<=[.!?])\s+|\n+/);
+    const kept = sentences.filter((sentence) => {
+      if (!deliveryTerms.test(sentence)) return true;
+      const clauses = sentence.split(/[,;]|\bbut\b|\bhowever\b/i);
+      const promisesInPositiveClause = clauses.some((clause) =>
+        deliveryPromise.test(clause) && !negativeDelivery.test(clause),
       );
-    if (deliverySentence)
+      return !promisesInPositiveClause;
+    });
+    if (kept.length !== sentences.length) {
+      text = kept.join(" ").trim();
       push(
-        "UNGROUNDED_DELIVERY_FEE",
-        `States a delivery price we do not hold — the rate comes from a courier quote: "${deliverySentence.trim().slice(0, 110)}"`,
-        "flagged",
+        "DELIVERY_CAPABILITY_CORRECTED",
+        "Removed a delivery promise contradicted by the current account-scoped pickup-only check",
+        "rewritten",
       );
+    }
+    const alreadyExplainsPickupOnly = /\b(?:don't|do not|can't|cannot|isn't|is not|unavailable|not available)\b[^.!?\n]{0,50}\b(?:delivery|deliver\w*|courier|shipping)\b|\b(?:delivery|deliver\w*|courier|shipping)\b[^.!?\n]{0,35}\b(?:isn't|is not|unavailable|not available)\b/i.test(text);
+    if (!alreadyExplainsPickupOnly) text = `${text} ${pickupOnlyDeliveryAnswer}`.trim();
+    deliverySentences = text
+      .split(/(?<=[.!?])\s+|\n+/)
+      .filter((sentence) => deliveryTerms.test(sentence));
+  }
+  const deliveryAmountClaims = deliverySentences.flatMap((sentence) => {
+    const terms = [...sentence.matchAll(/\b(?:deliver\w*|courier|drop[\s-]?off|postage|shipping)\b/gi)]
+      .map((match) => ({ start: match.index ?? 0, end: (match.index ?? 0) + match[0].length }));
+    const amounts = [...sentence.matchAll(/£\s?(\d+(?:\.\d{1,2})?)|\bGBP\s?(\d+(?:\.\d{1,2})?)/gi)]
+      .map((match) => ({
+        value: Number(match[1] ?? match[2]),
+        start: match.index ?? 0,
+        end: (match.index ?? 0) + match[0].length,
+      }));
+    const linkedClaims = amounts.flatMap((amount) => {
+      const linked = terms
+        .map((term) => {
+          const gap = term.end <= amount.start
+            ? sentence.slice(term.end, amount.start)
+            : sentence.slice(amount.end, term.start);
+          return { gap, distance: gap.length };
+        })
+        .filter(({ gap, distance }) =>
+          distance <= 28 &&
+          !/\b(?:plus|excluding|without|not including|in addition|total|subtotal|camera|lens|rental|equipment|per day|daily)\b|\/\s?(?:day|hour|rental)/i.test(gap),
+        )
+        .sort((a, b) => a.distance - b.distance)[0];
+      return linked ? [{ value: amount.value, distance: linked.distance }] : [];
+    });
+    if (linkedClaims.length) return linkedClaims;
+    // Some fabricated quotes put the price far from the word "delivery" in
+    // the same sentence. Fall back only when there is no clear rental/item
+    // price in that sentence to confuse with the delivery amount.
+    if (
+      amounts.length &&
+      !/\b(?:camera|lens|rental|equipment|per day|daily|item|kit|hire)\b/i.test(sentence)
+    ) {
+      return [{ value: amounts[0].value, distance: 100 }];
+    }
+    return [];
+  });
+  const verifiedDeliveryFee = factPack?.pricing?.deliveryFeeGbp;
+  const mismatchedDeliveryAmount = deliveryAmountClaims.find(({ value }) =>
+    verifiedDeliveryFee == null || Math.round(value * 100) !== Math.round(verifiedDeliveryFee * 100),
+  )?.value;
+  if (
+    mismatchedDeliveryAmount != null
+  ) {
+    push(
+      "UNGROUNDED_DELIVERY_FEE",
+      verifiedDeliveryFee == null
+        ? `States a delivery price without a current account-and-basket quote: £${mismatchedDeliveryAmount}.`
+        : `States a delivery price that differs from the verified round-trip quote of £${verifiedDeliveryFee}: £${mismatchedDeliveryAmount}.`,
+      "flagged",
+    );
+  }
+  const unsupportedDeliveryProcess = deliverySentences.find((sentence) =>
+    /\blive\s+(?:courier|delivery)\s+(?:quote|price|pricing)\b|\b(?:courier|delivery)(?:\s+(?:fee|charge|cost|price|pricing|quote))?\s+(?:depends?|varies?|is subject to)\s+(?:on\s+)?[^.!?]{0,55}\b(?:pickup|collection|drop[\s-]?off|return|time|traffic)\b|\b(?:get|provide|confirm|pull)\s+(?:an?\s+)?(?:exact\s+)?(?:courier|delivery)?\s*(?:quote|rate|price)\s+(?:only\s+)?(?:once|after)\s+(?:the\s+)?(?:booking|reservation)\b|\b(?:exact\s+)?(?:delivery\s+)?(?:rate|price|quote)\s+(?:only\s+)?(?:once|after)\s+(?:the\s+)?(?:booking|reservation)\b/i.test(sentence),
+  );
+  if (unsupportedDeliveryProcess) {
+    push(
+      "DELIVERY_QUOTE_MISREPRESENTATION",
+      `Misstates the checkout quote as live/time-dependent or unavailable until booking: "${unsupportedDeliveryProcess.trim().slice(0, 110)}"`,
+      "flagged",
+    );
+  }
+  const freeDeliveryClaim = deliverySentences.find((sentence) =>
+    /\b(?:free|included|no charge|no extra cost|at no cost)\b/i.test(sentence),
+  );
+  if (freeDeliveryClaim && verifiedDeliveryFee !== 0) {
+    push(
+      "UNGROUNDED_DELIVERY_FEE",
+      `Claims delivery is free or included without a verified zero-fee quote: "${freeDeliveryClaim.trim().slice(0, 110)}"`,
+      "flagged",
+    );
   }
 
   const adminActionText = text.replace(/[’‘]/g, "\'");
@@ -1358,15 +1852,43 @@ const ASSERTS_AVAIL_RE =
 
   // 24. LOW-VALUE RENTAL ACCEPTED WITHOUT UPSELL — FLAG (factPack-gated)
   if (opts.commercialContext?.status === "below" || (opts.commercialContext === undefined && factPack?.lowValueInstruction)) {
-    const accepts = !/\b(?:not available|isn't available|unavailable|booked out)\b/i.test(text) &&
-      /\b(available|free for|sorted|confirmed|all set|booked for you|good to go|locked in|reserved for you)\b/i.test(
-        text,
-      );
+    // Pickup availability is a location/logistics fact, not acceptance of a
+    // below-minimum rental. Evaluate short clauses so a later pickup clause
+    // does not hide a separate affirmative rental-availability claim.
+    const acceptanceClauses = text
+      .split(/(?<=[.!?;])\s+|,\s*|\b(?:and|but|though|while)\b/i)
+      .map((clause) => clause.trim())
+      .filter(Boolean);
+    const accepts = acceptanceClauses.some((clause) => {
+      // Future conditions such as "I'll share the point once the booking is
+      // confirmed" do not claim that the current booking was accepted.
+      const currentClaim = clause.split(/\b(?:once|when|if|after|before|until|as soon as|the moment)\b/i, 1)[0].trim();
+      const explicitlyConfirmedBooking =
+        /\b(?:your|the|this)\s+(?:booking|rental|request|order|reservation)\s+(?:is\s+)?confirmed\b|\bconfirmed\s+(?:booking|rental|request|order|reservation)\b/i.test(currentClaim);
+      return !!currentClaim &&
+        !/\b(?:collection|pickup|pick[ -]?up|handover)\b/i.test(currentClaim) &&
+        !/\b(?:not available|isn't available|unavailable|booked out)\b/i.test(currentClaim) &&
+        (/\b(available|free for|sorted|all set|booked for you|good to go|locked in|reserved for you)\b/i.test(currentClaim) || explicitlyConfirmedBooking);
+    });
     const hasUpsell =
       /\b(also|add|pair|bundle|minimum|booking total|complement|together with|suggest|recommend)\b/i.test(
         text,
       ) || commercialShootQuestion;
-    if (accepts && !hasUpsell)
+    // A failed verification creates a narrow recovery case: if the renter then
+    // asks for a cheaper option, show a verified alternative for consideration.
+    // Availability plus a question is a proposal, not acceptance of a below-
+    // minimum booking. Keep the ordinary minimum guard for unsolicited options
+    // and for any turn that actually changes the basket or confirms a booking.
+    const failedVerificationLowValueProposal =
+      opts.stage?.toUpperCase() === "VERIFICATION_FAILED" &&
+      opts.bookingModified !== true &&
+      /\b(?:cheaper|less expensive|lower[- ]value|less valuable|lower[- ]cost|lower cost|lower price)\b/i.test(
+        opts.lastRenterMessage,
+      ) &&
+      /\b(?:would you like|do you want|would you consider|could you consider|would that work|if you(?:'d| would) like)\b/i.test(text) &&
+      !opts.bookingModified &&
+      !/\b(?:your|the|this)\s+(?:booking|rental|request|order|reservation)\s+(?:is\s+)?(?:confirmed|booked|accepted|reserved)\b/i.test(text);
+    if (accepts && !hasUpsell && !failedVerificationLowValueProposal)
       push("LOW_VALUE_BLOCK", "Offers a prospective low-value booking without a relevant optional add-on", "flagged");
   }
 
@@ -1411,6 +1933,35 @@ const ASSERTS_AVAIL_RE =
       push(`CONTRACT:${v.label}`, v.detail, "flagged");
   }
 
+  if (!verificationFailed && travelCompensation.eligible && travelCompensation.maximumGbp != null &&
+      opts.pickupArea &&
+      !isDiscountConcessionOffer(text)) {
+    text = `${text.trim()}${text.trim() ? " " : ""}I can offer a one-time £${travelCompensation.maximumGbp.toFixed(2)} travel adjustment on this rental if that would make collecting and returning from ${opts.pickupArea} workable for your dates.`;
+    travelCompensationAuthorized = true;
+    push("TRAVEL_COMPENSATION_GATE", `Offered the authorized one-time travel adjustment after the renter objected to the disclosed pickup area; capped the offer at £${travelCompensation.maximumGbp.toFixed(2)}`, "rewritten");
+  }
+
+  // A vague period can start a useful scheduling exchange, but it cannot
+  // confirm either appointment. Replace any answer that only accepts a
+  // window with a request for the missing exact clock time(s). This is shared
+  // by the real reply path and the isolated Lab path through guardDraft().
+  const missingExactScheduleEndpoints=vagueScheduleEndpoints(message)
+    .filter(endpoint=>!replyAsksExactScheduleTime(text,endpoint));
+  if(missingExactScheduleEndpoints.length){
+    const endpointMention=(sentence:string,endpoint:ScheduleEndpoint)=>
+      new RegExp(String.raw`\b${SCHEDULE_ENDPOINT_WORDS[endpoint]}\b`,"i").test(sentence);
+    const hasTimeReference=(sentence:string)=>
+      new RegExp(String.raw`\b(?:${VAGUE_TIME_OF_DAY}|window|hours?|time)\b|${EXPLICIT_CLOCK_TIME}`,"i").test(sentence);
+    const acceptsBroadWindow=(sentence:string)=>
+      /\b(?:window|slot|time range)\b[^.!?\n]{0,60}\b(?:work|suit|okay|fine|acceptable)\b|\b(?:work|suit|okay|fine|acceptable)\b[^.!?\n]{0,60}\b(?:window|slot|time range)\b/i.test(sentence);
+    const scheduleClauses=text.split(/(?<=[.!?])\s+(?=[A-Z“"'(])|\n+/);
+    const retainedClauses=scheduleClauses.filter(sentence=>!missingExactScheduleEndpoints.some(endpoint=>
+      endpointMention(sentence,endpoint)&&hasTimeReference(sentence)&&!replyAsksExactScheduleTime(sentence,endpoint),
+    )&&!acceptsBroadWindow(sentence));
+    text=[retainedClauses.join(" ").trim(),exactSchedulePrompt(missingExactScheduleEndpoints,windowText)].filter(Boolean).join(" ");
+    push("EXACT_SCHEDULE_TIME_REQUIRED","Replaced a broad time-window acceptance with a request for the missing exact handoff time(s)","rewritten");
+  }
+
   if (!text.trim()) push("EMPTY_DRAFT", "Cleanup left no renter-facing reply", "flagged");
 
   // Dedup identical flags (the same issue can match more than one pattern).
@@ -1438,6 +1989,20 @@ const ASSERTS_AVAIL_RE =
   confidence = Math.max(0.1, Math.min(1, Number(confidence.toFixed(2))));
 
   return { text, flags: deduped, confidence, modified: text !== draft };
+}
+
+/** A rewrite can remove the sentence that caused a critical flag. Recheck
+ * the entire resulting reply before deciding whether that flag still applies.
+ * If another rewrite occurs, retain the conservative first-pass result. */
+export function guardFinalDraft(draft: string, opts: GuardOpts): GuardResult {
+  const first = guardDraft(draft, opts);
+  if (!first.modified || !first.flags.some(f => f.action === "flagged" && f.severity === "critical")) return first;
+  const checked = guardDraft(first.text, opts);
+  if (checked.text !== first.text) return first;
+  const flags = [...first.flags.filter(f => f.action !== "flagged"), ...checked.flags];
+  const unique = flags.filter((flag, index) => flags.findIndex(other =>
+    other.type === flag.type && other.detail === flag.detail && other.action === flag.action) === index);
+  return { ...checked, flags: unique, modified: first.modified };
 }
 
 // ── Intent classifier (compact port of classify.ts INTENT_PATTERNS) ─
@@ -1553,7 +2118,9 @@ const CONTRACTS: Partial<Record<ContractIntent, Contract>> = {
   // want to...") completely unflagged. GREETING is the MOST common stage for
   // a first "is X available" message, so this was the widest-open gap.
   GREETING: {
-    maxLength: 350,
+    // A fully grounded first inquiry can include the item, dates, priced line,
+    // basket total and a next-step question; 350 chars flagged valid quotes.
+    maxLength: 400,
     mustNot: [
       { pattern: /£\d+[\s\S]*£\d+[\s\S]*£\d+/, label: "price-dump-on-greeting" },
       ...UPSELL_PATTERNS,

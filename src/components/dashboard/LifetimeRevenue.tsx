@@ -41,9 +41,49 @@ const SERIES = [
   { key: "diogoOrganic",        label: "Diogo Valdivieso",        color: "#f97316", fill: "url(#grad-diogo)",       roundTop: false },
   { key: "damageClaims",        label: "Claims",                  color: "#ffffff", fill: "url(#grad-damage)",      roundTop: true  },
   { key: "bookedNext",          label: "Confirmed ahead",        color: "#94a3b8", fill: "url(#grad-booked)",      roundTop: true  },
-  { key: "predictedRemainder",  label: "Expected additional bookings",               color: "#94a3b8", fill: "url(#grad-predicted)",   roundTop: true  },
+  { key: "predictedRemainder",  label: "Forecast total",                             color: "#94a3b8", fill: "url(#grad-predicted)",   roundTop: true  },
 ] as const;
 
+
+type WebsiteCashBreakdown = {
+  months: { month: string; receivedPence: number; refundedPence: number; netPence: number; legacyAllocatedCashPence: number; count: number }[];
+  undated: { receivedPence: number; refundedPence: number; netPence: number; count: number };
+  legacyUndatedCashPence: number;
+};
+
+const cashFormat = new Intl.NumberFormat("en-GB", { style: "currency", currency: "GBP" });
+const cashPounds = (pence: number) => cashFormat.format(pence / 100);
+
+function WebsiteCashDetails({ data }: { data: WebsiteCashBreakdown }) {
+  if (!data.months.length && !data.undated.count && !data.legacyUndatedCashPence) return null;
+  return <details className="relative my-3 rounded-xl border border-white/10 bg-white/[.04] text-xs text-[#b8bdcb]">
+    <summary className="cursor-pointer rounded-xl px-3 py-2.5 font-medium text-[#e4e6eb] focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-300">
+      Website cash by transaction date
+    </summary>
+    <div className="border-t border-white/10 px-3 py-2.5">
+      <p className="mb-2">The revenue chart groups website income by booking. This breakdown uses verified cash dates where available.</p>
+      {data.months.length > 0 && <div className="max-h-64 overflow-auto">
+        <table className="w-full border-collapse text-right tabular-nums">
+          <thead className="sticky top-0 bg-[#1a1c24] text-[#cbd0dc]">
+            <tr><th scope="col" className="px-2 py-1 text-left">Month</th><th scope="col" className="px-2 py-1">Receipts</th><th scope="col" className="px-2 py-1">Refunds</th><th scope="col" className="px-2 py-1">Dated net</th><th scope="col" className="px-2 py-1">Booking only</th></tr>
+          </thead>
+          <tbody>{[...data.months].reverse().map(month => <tr key={month.month} className="border-t border-white/5">
+            <th scope="row" className="whitespace-nowrap px-2 py-1.5 text-left font-normal">{fmtMonth(month.month)}</th>
+            <td className="whitespace-nowrap px-2 py-1.5">{month.count ? cashPounds(month.receivedPence) : "—"}</td>
+            <td className="whitespace-nowrap px-2 py-1.5">{month.count ? cashPounds(month.refundedPence) : "—"}</td>
+            <td className="whitespace-nowrap px-2 py-1.5">{month.count ? cashPounds(month.netPence) : "—"}</td>
+            <td className="whitespace-nowrap px-2 py-1.5">{month.legacyAllocatedCashPence ? cashPounds(month.legacyAllocatedCashPence) : "—"}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>}
+      {(data.undated.count > 0 || data.legacyUndatedCashPence !== 0) && <p className="mt-2 border-t border-white/10 pt-2">
+        Undated cash stays outside the monthly breakdown.
+        {data.undated.count > 0 && <> Verified net <strong>{cashPounds(data.undated.netPence)}</strong>.</>}
+        {data.legacyUndatedCashPence !== 0 && <> Booking receipts <strong>{cashPounds(data.legacyUndatedCashPence)}</strong>.</>}
+      </p>}
+    </div>
+  </details>;
+}
 
 function fmtK(v: number) {
   if (v >= 1000) return "£" + (v / 1000).toFixed(1).replace(/\.0$/, "") + "k";
@@ -91,7 +131,7 @@ export function LifetimeRevenue() {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   type RawRow = Record<string, any>;
   const raw = useStableQuery(api.revenue.getLifetimeByMonth, { accountSlug: activeAccountSlug }) as
-    | { months: RawRow[]; forecast: RawRow[]; currentMonth?: string; [k: string]: unknown }
+    | { months: RawRow[]; forecast: RawRow[]; currentMonth?: string; websiteCash?: WebsiteCashBreakdown | null; [k: string]: unknown }
     | undefined;
   // Single source of truth for the current-month target: the Expected Monthly
   // stat card (data.monthly.target_gbp). The lifetime chart mirrors that value
@@ -190,6 +230,7 @@ export function LifetimeRevenue() {
   const {
     totalRevenue,
     avgMonthly,
+    allTimeAvgMonthly,
     strongest,
     weakest,
     boostPct,
@@ -204,6 +245,8 @@ export function LifetimeRevenue() {
       return { month: row.month, sum };
     });
     const total = perMonth.filter((m) => m.month <= (rawCurrentMonth ?? "9999-12")).reduce((acc, m) => acc + m.sum, 0);
+    const allTimeMonths = perMonth.filter((m) => m.month <= (rawCurrentMonth ?? "9999-12"));
+    const allTimeAvg = allTimeMonths.length > 0 ? Math.round(total / allTimeMonths.length) : 0;
 
     // Trailing-window boundaries relative to today (auto-shifts each month).
     const now = new Date();
@@ -246,6 +289,7 @@ export function LifetimeRevenue() {
     return {
       totalRevenue: total,
       avgMonthly: avg,
+      allTimeAvgMonthly: allTimeAvg,
       strongest: best,
       weakest: worst,
       boostPct: boost,
@@ -280,6 +324,7 @@ export function LifetimeRevenue() {
         />
 
         <CardHeader title="Lifetime Revenue" />
+        {raw?.websiteCash && <WebsiteCashDetails data={raw.websiteCash} />}
 
         {/* Stats bar */}
         {raw !== undefined && (
@@ -290,6 +335,9 @@ export function LifetimeRevenue() {
               )}
             </span>
             <span>Avg/mo: <b style={{ color: "#e4e6eb" }}>{"£"}{avgMonthly.toLocaleString("en-GB")}</b></span>
+            <span title="Lifetime realized revenue divided by every calendar month in the chart through the current month. Zero-revenue months count; forecasts and Leo's takeover date do not affect this average.">
+              All-time avg/mo: <b style={{ color: "#c4b5fd" }}>{"£"}{allTimeAvgMonthly.toLocaleString("en-GB")}</b>
+            </span>
             {leoTakeover.afterMonths > 0 && (
               <span
                 title={`After Leo uses only ${LEO_TAKEOVER_MONTH} onward (${leoTakeover.afterMonths} completed calendar month${leoTakeover.afterMonths === 1 ? "" : "s"}); the comparison uses the preceding ${leoTakeover.beforeMonths} completed calendar months. Zero-revenue months count. The current partial month is EXCLUDED from both sides — same rule as Avg/mo, Best and Weakest.`}
@@ -591,7 +639,7 @@ export function LifetimeRevenue() {
                   // Filter zero/null entries; sort biggest first; collapse the predicted &
                   // cumulative-area duplicates the same series renders to keep tooltip tight.
                   const barData = payload[0]?.payload as Record<string, unknown> | undefined;
-                  const barTotal = SERIES.reduce((sum, series) => sum + (typeof barData?.[series.key] === "number" ? Number(barData[series.key]) : 0), 0);
+                  const barTotal = ACTUAL_KEYS.reduce((sum, key) => sum + (typeof barData?.[key] === "number" ? Number(barData[key]) : 0), 0);
                   const seen = new Set<string>();
                   const numValue = (p: { value?: ValueType }): number => {
                     const x = p.value;
@@ -626,13 +674,13 @@ export function LifetimeRevenue() {
                       }}
                     >
                       <div style={{ color: "#e4e6eb", marginBottom: 6, fontWeight: 600 }}>{label}</div>
-                      {chartMode === "bars" && <div data-revenue-bar-total style={{ display: "flex", justifyContent: "space-between", gap: 16, paddingBottom: 6, marginBottom: 6, borderBottom: "1px solid rgba(255,255,255,0.12)", color: "#fff", fontWeight: 700 }}><span>Bar total</span><span>{fmtGbp(barTotal)}</span></div>}
+                      {chartMode === "bars" && <div data-revenue-bar-total style={{ display: "flex", justifyContent: "space-between", gap: 16, paddingBottom: 6, marginBottom: 6, borderBottom: "1px solid rgba(255,255,255,0.12)", color: "#fff", fontWeight: 700 }}><span>Actual revenue</span><span>{fmtGbp(barTotal)}</span></div>}
                       {rows.map((p, i) => {
                         const series = SERIES.find((s) => s.key === p.name);
                         const niceLabel =
                           p.name === "cumulative" ? "Cumulative" :
                           p.name === "cumulative-area" ? null :
-                          p.name === "forecastLine" ? "Forecast" :
+                          p.name === "forecastLine" ? "Forecast total" :
                           p.name === "predictedRemainder" ? "Expected additional bookings" :
                           series?.label ?? String(p.name);
                         if (niceLabel === null) return null;
@@ -668,31 +716,41 @@ export function LifetimeRevenue() {
                   }}
                 />
               )}
-              {/* Stacked bars — bottom to top per SERIES order. Only segments that can
-                  cap the stack (aiBoost / damage / booked / pending / predictedRemainder)
+              {/* Stacked bars — actual revenue only. Forecast is a separate dashed line
+                  so the current-month bar stays comparable to Month Confirmed. Only segments that can
+                  cap the stack (aiBoost / damage / booked / pending)
                   get a rounded top, matching V1's borderRadius:3 selection.
                   Animated toggle: legend click → Recharts fades opacity over 350ms. */}
-              {chartMode === "bars" && SERIES.map((s) => {
-                const isPredicted = s.key === "predictedRemainder";
-                return (
-                  <Bar
-                    key={s.key}
-                    yAxisId="right"
-                    dataKey={s.key}
-                    name={s.key}
-                    stackId="monthly"
-                    fill={s.fill}
-                    stroke={isPredicted ? s.color : "none"}
-                    strokeWidth={isPredicted ? 1 : 0}
-                    strokeDasharray={isPredicted ? "4 3" : undefined}
-                    radius={s.roundTop ? [4, 4, 0, 0] : 0}
-                    maxBarSize={28}
-                    isAnimationActive
-                    animationDuration={650}
-                    animationEasing="ease-in-out"
-                  />
-                );
-              })}
+              {chartMode === "bars" && SERIES.filter((s) => s.key !== "predictedRemainder").map((s) => (
+                <Bar
+                  key={s.key}
+                  yAxisId="right"
+                  dataKey={s.key}
+                  name={s.key}
+                  stackId="monthly"
+                  fill={s.fill}
+                  radius={s.roundTop ? [4, 4, 0, 0] : 0}
+                  maxBarSize={28}
+                  isAnimationActive
+                  animationDuration={650}
+                  animationEasing="ease-in-out"
+                />
+              ))}
+              {chartMode === "bars" && !hidden.predictedRemainder && (
+                <Line
+                  yAxisId="right"
+                  type="monotone"
+                  dataKey="forecastLine"
+                  name="forecastLine"
+                  stroke="#94a3b8"
+                  strokeWidth={2}
+                  strokeDasharray="5 5"
+                  dot={{ r: 3, fill: "#94a3b8" }}
+                  activeDot={{ r: 4, stroke: "#94a3b8", fill: "#0f1115", strokeWidth: 2 }}
+                  isAnimationActive
+                  animationDuration={650}
+                />
+              )}
               {chartMode === "lines" && SERIES.filter((s) => s.key !== "predictedRemainder").map((s) => (
                 <Area
                   key={s.key}

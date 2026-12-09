@@ -1,4 +1,4 @@
-
+import { deleteWebsiteCashTiming, parseWebsiteCashTiming, syncWebsiteCashTiming } from "./lib/websiteCashTiming";
 import { deleteRevenueReservation, insertRevenueReservation, patchRevenueReservation } from "./lib/reservation_revenue";
 import { deleteWeeklyMetric } from "./lib/weekly_input_cache";
 import { parseWebsiteVerification, type WebsiteVerification } from "./lib/websiteVerification";
@@ -19,9 +19,8 @@ import { parseWebsiteVerification, type WebsiteVerification } from "./lib/websit
  *     writing expanded_items/resolved_items so availability + conflict detection
  *     count the website rentals against the SAME physical stock as Hygglo.
  *
- * Revenue: the storefront is direct (no Hygglo ~36% fee), so net_to_owner_gbp =
- * subtotal − discount (the rental income; refundable deposit + delivery
- * pass-through excluded), platform_fee_pct = 0.
+ * The storefront's reconciled cash receipt supplies direct revenue.
+ * Account credit is recorded separately and isn't collected cash.
  *
  * Cron: every 30 min (convex/crons.ts). Env required on Convex prod:
  *   DBCINEMA_CONVEX_URL   (e.g. https://veracious-wombat-196.convex.cloud)
@@ -31,12 +30,13 @@ import { syncWebsiteCases, validateWebsiteCases } from "./lib/websiteCases";
 import { internalAction, internalMutation } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
-import { Id } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import { computePollHash } from "./hygglo";
 import { queueNotificationEvents } from "./notifications";
 import { websiteWindowUnits } from "./lib/reservations/itemUnits";
 import { buildConfirmedBookingNotificationCopy } from "./lib/notification_events";
 import { rentalTimeChangedEvent, syncRentalReminders } from "./lib/rental_timing_notifications";
+import { dateTransferBlocksOrdinaryMirror, processDateStockTransfer, type DateStockTransferAcknowledgement } from "./dbcinema_shared_stock";
 
 const upsertBatchRef = internal.sync_dbcinema_web.upsertSiteBookingsBatch;
 
@@ -52,6 +52,25 @@ const WEB_SLUG = "dbcinema_web";
 // The storefront's gear is DB Cinema's gear; its product IDs live in the
 // hygglo_product_index under the "dbcinema" Hygglo account.
 const STOCK_ACCOUNT = "dbcinema";
+const SITE_PROJECTION_VERSION = 7;
+
+type WebsiteRentalRevenue = NonNullable<Doc<"reservations">["site_rental_revenue"]>;
+function websiteRentalRevenue(input: unknown): WebsiteRentalRevenue {
+  const unavailable = { version: 1, currency: "GBP", complete: false } as const;
+  if (!input || typeof input !== "object") return unavailable;
+  const { version, currency, complete, cashPence, creditPence } = input as Record<string, unknown>;
+  if (version !== 1 || currency !== "GBP" || complete !== true ||
+      typeof cashPence !== "number" || !Number.isSafeInteger(cashPence) || cashPence < 0 ||
+      typeof creditPence !== "number" || !Number.isSafeInteger(creditPence) || creditPence < 0) return unavailable;
+  return { version, currency, complete, cashPence, creditPence };
+}
+
+function websitePaymentDate(paidAt: number | null | undefined) {
+  if (typeof paidAt !== "number" || !Number.isSafeInteger(paidAt) || paidAt <= 0 ||
+      paidAt > 8_640_000_000_000_000) return undefined;
+  const date = londonCalendarDate(paidAt);
+  return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : undefined;
+}
 
 type SiteUnit = { hyggloProductId: number; qty: number };
 type SiteLine = { title: string; qty: number; start: number; end: number; units: SiteUnit[] };
@@ -63,9 +82,12 @@ type SiteBooking = {
   checkoutPaidAt?: number | null;
   paidPendingTimestampInvalid?: boolean;
   paymentEvidence?: unknown;
+  rentalRevenue?: unknown;
+  rentalCashTiming?: unknown;
   customerName: string | null;
   customerEmail: string | null;
   fulfilment: string;
+  deliveryLegs?: "one_way" | "round_trip" | null;
   pickupTime: string | null;
   returnTime: string | null;
   start: number;
@@ -79,6 +101,9 @@ type SiteBooking = {
   createdAt: number;
   lineItems: SiteLine[];
   damageCases?: import("./lib/websiteCases").WebsiteCase[];
+  dateStockTransfer?: unknown;
+  stockReconciliation?: unknown;
+  stockApplicationReceipt?: unknown;
   physicalReservations?: Array<{rmv2ItemId: string | null; hyggloProductId?: number | null; qty: number; start: number; end: number; pickupTime?: string | null; returnTime?: string | null; endExclusive?: boolean; stockWindowVersion?: number; turnaroundBufferMinutes?:number; pickupDate?:string; returnDate?:string}>;
 };
 
@@ -208,7 +233,11 @@ export const upsertSiteBookingsBatch = internalMutation({
       );
     }
 
-    const receipts: Array<{bookingId: string; receivedRevision: number; appliedRevision: number | null; outcome: "applied" | "unchanged" | "stale" | "ignored"; reason?: string}> = [];
+    const receipts: Array<{
+      bookingId: string; receivedRevision: number; appliedRevision: number | null;
+      outcome: "applied" | "unchanged" | "stale" | "ignored" | "date_transfer_prepared" | "date_transfer_aborted";
+      reason?: string; dateStockTransferAcknowledgement?: DateStockTransferAcknowledgement;
+    }> = [];
     let upserted = 0;
     let skipped = 0;
     let mappedUnits = 0;
@@ -216,6 +245,7 @@ export const upsertSiteBookingsBatch = internalMutation({
     // Units whose listing is deliberately backed by no inventory (RULE 18).
     let marketingUnits = 0;
     let revenueProjectionChanged = false;
+    let handoverMethodsChanged = false;
     const incomingIds = new Set(
       (bookings as SiteBooking[]).map((b) => b?.id).filter(Boolean),
     );
@@ -262,13 +292,10 @@ export const upsertSiteBookingsBatch = internalMutation({
       if (b.damageCases !== undefined) validateWebsiteCases(b.damageCases);
       const startISO = new Date(b.start).toISOString().slice(0, 10);
       const endISO = new Date(b.end).toISOString().slice(0, 10);
-      const paidWebsiteBooking = ["confirmed", "active", "returned"].includes(b.status);
-      const paidAt = Number.isFinite(b.checkoutPaidAt) && (b.checkoutPaidAt ?? 0) > 0
-        ? b.checkoutPaidAt!
-        : b.createdAt;
-      const revenueDate = paidWebsiteBooking && Number.isFinite(paidAt) && paidAt > 0
-        ? londonCalendarDate(paidAt)
-        : undefined;
+      let revenueReceipt = websiteRentalRevenue(b.rentalRevenue);
+      const cashTiming = parseWebsiteCashTiming(b.rentalCashTiming, revenueReceipt.complete ? revenueReceipt.cashPence : undefined);
+      const revenueDate = ["confirmed", "active", "returned", "pending_verification", "cancelled"].includes(b.status)
+        ? websitePaymentDate(b.checkoutPaidAt) : undefined;
       const order_step =
         b.status === "active" ? "DELIVERED"
         : b.status === "returned" ? "REVIEWED"
@@ -372,9 +399,11 @@ export const upsertSiteBookingsBatch = internalMutation({
           ? expanded_items.map((e) => ({ item_name: e.item_name_canonical, qty: e.qty }))
           : (b.lineItems ?? []).map((li) => ({ item_name: li.title, qty: li.qty }));
 
-      const method = b.fulfilment === "delivery" ? "delivery" : "collection";
-      const net = Math.max(0, (b.subtotal ?? 0) - (b.discount ?? 0));
-      const gross = Math.max(0, (b.total ?? 0) - (b.depositAmount ?? 0));
+      const pickupMethod = b.fulfilment === "delivery" ? "delivery" : "collection";
+      const returnMethod = pickupMethod === "collection" || b.deliveryLegs === "one_way"
+        ? "collection"
+        : b.deliveryLegs === "round_trip" ? "delivery" : "unknown";
+      let cash = revenueReceipt.complete ? revenueReceipt.cashPence / 100 : undefined;
       const durationDays = Math.max(1, Math.round((b.end - b.start) / 86_400_000) + 1);
 
       const fields: Record<string, unknown> = {
@@ -386,8 +415,8 @@ export const upsertSiteBookingsBatch = internalMutation({
         pickup_date: startISO,
         revenue_date: revenueDate,
         return_date: endISO,
-        pickup_method: method,
-        return_method: method,
+        pickup_method: pickupMethod,
+        return_method: returnMethod,
         renter_name: b.customerName ?? b.customerEmail ?? "Website customer",
         items: itemsDisplay,
         resolved_items,
@@ -395,8 +424,10 @@ export const upsertSiteBookingsBatch = internalMutation({
         photos_urls,
         hygglo_items,
         order_step,
-        gross_paid_gbp: gross,
-        net_to_owner_gbp: net,
+        // The v1 receipt reports retained cash. It cannot prove the original gross.
+        gross_paid_gbp: undefined,
+        net_to_owner_gbp: cash,
+        site_rental_revenue: revenueReceipt,
         platform_fee_gbp: 0,
         platform_fee_pct: 0,
         delivery_fee_gbp: b.deliveryFee ?? 0,
@@ -410,7 +441,7 @@ export const upsertSiteBookingsBatch = internalMutation({
         source_filter: "dbcinema_web_site",
         booking_status: b.status,
         platform_close_pending:false,
-        site_projection_version: verification?.documentsApproved === undefined ? 4 : 5,
+        site_projection_version: SITE_PROJECTION_VERSION,
         site_revision: b.revision ?? 0,
         site_verification: verification,
         site_item_windows,
@@ -427,54 +458,137 @@ export const upsertSiteBookingsBatch = internalMutation({
       // already in the hash) plus a volatile captured_at — and skip the row
       // entirely when unchanged. last_polled_at + poll_hash only advance when
       // the row is new or something actually changed (2026-07-12).
-      const newPollHash = computePollHash(JSON.stringify({ ...fields, ...(b.damageCases !== undefined ? { damageCases: b.damageCases } : {}) }));
-
+      const sourceMoneySnapshot = {
+        checkoutPaidAt: b.checkoutPaidAt, subtotal: b.subtotal, discount: b.discount,
+        total: b.total, depositAmount: b.depositAmount, receiptMissing: b.rentalRevenue === undefined,
+      };
+      const cases = b.damageCases === undefined ? {} : { damageCases: b.damageCases };
       const existing = await ctx.db
         .query("reservations")
         .withIndex("by_hygglo_order_id", (q) => q.eq("hygglo_order_id", b.id))
         .collect();
       const mine = existing.find((r) => r.account_slug === WEB_SLUG);
+      let dateStockTransferAcknowledgement: DateStockTransferAcknowledgement | undefined;
+      if (b.dateStockTransfer !== undefined) {
+        const { dateStockTransfer, rentalCashTiming: _cashTiming, ...targetPayload } = b;
+        const transfer = await processDateStockTransfer(ctx, {
+          bookingId: b.id, bookingRevision: b.revision ?? 0, transfer: dateStockTransfer, original: mine,
+          proposed: { site_item_windows, pickup_time: b.pickupTime || undefined, return_time: b.returnTime || undefined },
+          targetPayload,
+          sameRental: !!mine && existing.filter(row => row.account_slug === WEB_SLUG).length === 1 &&
+            b.status === "confirmed" && mine.booking_status === b.status && mine.status === status &&
+            b.stockReconciliation !== "needs_review" && b.stockApplicationReceipt === undefined &&
+            mine.renter_name === fields.renter_name && mine.currency === fields.currency && mine.delivery_fee_gbp === fields.delivery_fee_gbp &&
+            mine.pickup_method === pickupMethod && mine.return_method === returnMethod &&
+            mine.net_to_owner_gbp === fields.net_to_owner_gbp && mine.site_rental_revenue?.complete === revenueReceipt.complete &&
+            (!mine.site_rental_revenue?.complete || revenueReceipt.complete && mine.site_rental_revenue.creditPence === revenueReceipt.creditPence),
+        });
+        if ("reason" in transfer) {
+          receipts.push({ bookingId: b.id, receivedRevision: b.revision ?? 0, appliedRevision: mine?.site_revision ?? null, outcome: "ignored", reason: transfer.reason });
+          skipped++;
+          continue;
+        }
+        dateStockTransferAcknowledgement = transfer.acknowledgement;
+        if (!transfer.apply) {
+          const state = dateStockTransferAcknowledgement.state;
+          receipts.push({
+            bookingId: b.id, receivedRevision: dateStockTransferAcknowledgement.bookingRevision,
+            appliedRevision: state === "committed" ? dateStockTransferAcknowledgement.bookingRevision : dateStockTransferAcknowledgement.sourceRevision,
+            outcome: state === "prepared" ? "date_transfer_prepared" : state === "aborted" ? "date_transfer_aborted" : "unchanged",
+            dateStockTransferAcknowledgement,
+          });
+          skipped++;
+          continue;
+        }
+      } else if (mine && await dateTransferBlocksOrdinaryMirror(ctx, b.id, b.revision ?? 0, mine.site_revision ?? 0)) {
+        receipts.push({ bookingId: b.id, receivedRevision: b.revision ?? 0, appliedRevision: mine.site_revision ?? 0, outcome: "ignored", reason: "date_transfer_pending" });
+        skipped++;
+        continue;
+      }
+      if (b.rentalRevenue === undefined && mine?.site_rental_revenue?.complete &&
+          mine.site_projection_version === SITE_PROJECTION_VERSION) {
+        const previousCash = mine.site_rental_revenue.cashPence / 100;
+        const originalFields = {
+          ...fields, net_to_owner_gbp: previousCash,
+          site_rental_revenue: mine.site_rental_revenue, site_revision: mine.site_revision ?? 0,
+        };
+        // An older sender may omit the receipt on a replay. Retain the proven
+        // receipt only if every other authenticated field matches its write-set.
+        const originalMoney = { ...sourceMoneySnapshot, receiptMissing: false };
+        if (mine.poll_hash === computePollHash(JSON.stringify({ ...originalFields, ...cases, sourceMoneySnapshot: originalMoney }))) {
+          revenueReceipt = originalFields.site_rental_revenue;
+          cash = previousCash;
+          sourceMoneySnapshot.receiptMissing = false;
+          fields.net_to_owner_gbp = cash;
+          fields.site_rental_revenue = revenueReceipt;
+        }
+      }
+      const newPollHash = computePollHash(JSON.stringify({ ...fields, ...cases, sourceMoneySnapshot }));
       let reservationId = mine?._id;
       if (mine) {
-        if ((b.revision ?? 0) < (mine.site_revision ?? 0)) {
+        if (!dateStockTransferAcknowledgement && (b.revision ?? 0) < (mine.site_revision ?? 0)) {
           receipts.push({ bookingId: b.id, receivedRevision: b.revision ?? 0, appliedRevision: mine.site_revision ?? 0, outcome: "stale" });
           skipped++; continue;
         }
-        if ((mine as { poll_hash?: string }).poll_hash === newPollHash) {
+        if (!dateStockTransferAcknowledgement && (mine as { poll_hash?: string }).poll_hash === newPollHash) {
+          if (cashTiming && await syncWebsiteCashTiming(ctx, mine._id, b.revision ?? 0, cashTiming)) revenueProjectionChanged = true;
           receipts.push({ bookingId: b.id, receivedRevision: b.revision ?? 0, appliedRevision: mine.site_revision ?? 0, outcome: "unchanged" });
           skipped++;
           continue;
         }
-        if ((b.revision ?? 0) === (mine.site_revision ?? 0) && (b.revision ?? 0) > 0) {
+        if (!dateStockTransferAcknowledgement && (b.revision ?? 0) === (mine.site_revision ?? 0) && (b.revision ?? 0) > 0) {
           // Upgrade a prior receiver projection only when recomputing its exact
           // old write-set proves the authenticated source otherwise unchanged.
           const priorVersion = mine.site_projection_version;
-          const upgradingProjection = priorVersion === 2 || priorVersion === 3 || priorVersion === 4;
-          if (priorVersion !== undefined && !upgradingProjection) throw Error("Conflicting website rental revision");
-          const legacyFields: Record<string, unknown> = { ...fields };
-          if (priorVersion === undefined || priorVersion === 2 || priorVersion === 3) delete legacyFields.revenue_date;
+          const legacyProjection = priorVersion === undefined || [2, 3, 4, 5, 6].includes(priorVersion);
+          const addingDocumentsApproval = priorVersion === SITE_PROJECTION_VERSION &&
+            mine.site_verification?.documentsApproved === undefined && verification?.documentsApproved !== undefined;
+          const hydratingReceipt = priorVersion === SITE_PROJECTION_VERSION && revenueReceipt.complete && !mine.site_rental_revenue?.complete;
+          if (!legacyProjection && !addingDocumentsApproval && !hydratingReceipt) throw Error("Conflicting website rental revision");
+          const legacyFields = { ...fields };
+          if (legacyProjection) {
+            if (priorVersion !== 6) legacyFields.return_method = pickupMethod;
+            delete legacyFields.site_rental_revenue;
+            legacyFields.gross_paid_gbp = Math.max(0, (b.total ?? 0) - (b.depositAmount ?? 0));
+            legacyFields.net_to_owner_gbp = Math.max(0, (b.subtotal ?? 0) - (b.discount ?? 0));
+            const legacyPaidAt = Number.isFinite(b.checkoutPaidAt) && (b.checkoutPaidAt ?? 0) > 0 ? b.checkoutPaidAt : b.createdAt;
+            legacyFields.revenue_date = priorVersion !== undefined && priorVersion >= 4 &&
+              ["confirmed", "active", "returned"].includes(b.status) ? websitePaymentDate(legacyPaidAt) : undefined;
+          }
           if (priorVersion === undefined) {
             delete legacyFields.site_projection_version;
             legacyFields.status = sourceStatus;
             legacyFields.order_step = b.status === "active" ? "DELIVERED" : b.status === "returned" ? "REVIEWED" : undefined;
-          } else {
+          } else if (legacyProjection || addingDocumentsApproval) {
             legacyFields.site_projection_version = priorVersion;
-            const legacyApproved = priorVersion === 3
-              ? (verification?.documentsApproved ?? verification?.approved ?? false)
+            const legacyApproved = [3, 5, 6].includes(priorVersion)
+              ? documentsApproved
               : (verification?.approved ?? false);
             legacyFields.status = b.status === "confirmed" && !legacyApproved ? "pending_review" : sourceStatus;
             legacyFields.order_step = b.status === "confirmed" ? legacyApproved ? "BOOKED_AFTER_VERIFIED" : "VERIFIED" : order_step;
           }
-          if (verification) {
+          if (verification && (addingDocumentsApproval || (legacyProjection && priorVersion !== 5 && priorVersion !== 6))) {
             const legacyVerification = { ...verification };
             delete legacyVerification.documentsApproved;
             legacyFields.site_verification = legacyVerification;
           }
-          const legacyHash = computePollHash(JSON.stringify({ ...legacyFields, ...(b.damageCases !== undefined ? { damageCases: b.damageCases } : {}) }));
-          if (mine.poll_hash !== legacyHash) throw Error("Conflicting website rental revision");
+          const legacyHash = computePollHash(JSON.stringify({
+            ...legacyFields, ...cases, ...(legacyProjection ? {} : { sourceMoneySnapshot }),
+          }));
+          if (mine.poll_hash !== legacyHash) {
+            if (!hydratingReceipt) throw Error("Conflicting website rental revision");
+            const missingReceiptHash = computePollHash(JSON.stringify({
+              ...legacyFields, gross_paid_gbp: undefined, net_to_owner_gbp: undefined,
+              site_rental_revenue: websiteRentalRevenue(undefined), ...cases,
+              sourceMoneySnapshot: { ...sourceMoneySnapshot, receiptMissing: true },
+            }));
+            if (mine.poll_hash !== missingReceiptHash) throw Error("Conflicting website rental revision");
+          }
         }
         const revenueKeys = ["status", "booking_status", "start_date", "pickup_date", "revenue_date", "end_date", "account_slug", "is_obsolete", "order_step", "gross_paid_gbp", "net_to_owner_gbp"] as const;
-        if (revenueKeys.some((key) => (mine as Record<string, unknown>)[key] !== (fields as Record<string, unknown>)[key])) revenueProjectionChanged = true;
+        if (mine.site_rental_revenue?.complete !== revenueReceipt.complete ||
+            revenueKeys.some((key) => (mine as Record<string, unknown>)[key] !== fields[key])) revenueProjectionChanged = true;
+        if (mine.pickup_method !== pickupMethod || mine.return_method !== returnMethod) handoverMethodsChanged = true;
         await patchRevenueReservation(ctx, mine._id, {
           ...fields,
           image_hints,
@@ -483,6 +597,7 @@ export const upsertSiteBookingsBatch = internalMutation({
         });
       } else {
         revenueProjectionChanged = true;
+        if (pickupMethod === "delivery") handoverMethodsChanged = true;
         reservationId = await insertRevenueReservation(ctx, {
           ...fields,
           image_hints,
@@ -491,6 +606,10 @@ export const upsertSiteBookingsBatch = internalMutation({
           created_at: Date.now(),
         } as never);
       }
+      // Signed date-only snapshots deliberately omit financial timing. They
+      // prove unchanged revenue and only the ordinary mirror updates its facts.
+      if (!dateStockTransferAcknowledgement &&
+          await syncWebsiteCashTiming(ctx, reservationId!, b.revision ?? 0, cashTiming)) revenueProjectionChanged = true;
       await syncWebsiteCases(ctx, b, reservationId, itemById);
       await syncRentalReminders(ctx, { ...mine, ...fields, _id: reservationId! });
       if (mine) {
@@ -500,12 +619,13 @@ export const upsertSiteBookingsBatch = internalMutation({
       // Notify new/upcoming confirmations, never a historical import or a repeat poll.
       const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/London", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
       if (status === "confirmed" && startISO >= today && (!mine || mine.status !== "confirmed")) {
-        const copy_data = { renter_name: b.customerName ?? undefined, item_name: itemsDisplay[0]?.item_name, gross, net, currency: b.currency ?? "GBP" };
-        const copy = buildConfirmedBookingNotificationCopy({ renterName: copy_data.renter_name, itemName: copy_data.item_name, gross, net, currency: copy_data.currency, accountSlug: WEB_SLUG });
+        const copy_data = { renter_name: b.customerName ?? undefined, item_name: itemsDisplay[0]?.item_name, net: cash, currency: b.currency ?? "GBP" };
+        const copy = buildConfirmedBookingNotificationCopy({ renterName: copy_data.renter_name, itemName: copy_data.item_name, net: cash, currency: copy_data.currency, accountSlug: WEB_SLUG });
         const thread_id = `dbcinema:${b.id}`;
         await queueNotificationEvents(ctx, [{ type: "booking_confirmed", event_key: `dbcinema:paid:${b.id}`, thread_id, account_slug: WEB_SLUG, title: copy.title, body: `Website · ${copy.body}`, copy_data, url: `/?thread=${encodeURIComponent(thread_id)}&account=dbcinema_web` }]);
       }
-      receipts.push({ bookingId: b.id, receivedRevision: b.revision ?? 0, appliedRevision: b.revision ?? 0, outcome: "applied" });
+      receipts.push({ bookingId: b.id, receivedRevision: b.revision ?? 0, appliedRevision: b.revision ?? 0, outcome: "applied",
+        ...(dateStockTransferAcknowledgement ? { dateStockTransferAcknowledgement } : {}) });
       upserted++;
     }
 
@@ -526,6 +646,7 @@ export const upsertSiteBookingsBatch = internalMutation({
         if (r.account_slug !== WEB_SLUG) continue;
         const oid = (r as { hygglo_order_id?: string }).hygglo_order_id;
         if (oid && incomingIds.has(oid)) continue;
+        if (oid && await dateTransferBlocksOrdinaryMirror(ctx, oid, (r.site_revision ?? 0) + 1, r.site_revision ?? 0)) continue;
         revenueProjectionChanged = true;
         await patchRevenueReservation(ctx, r._id, {
           status: "cancelled",
@@ -550,6 +671,9 @@ export const upsertSiteBookingsBatch = internalMutation({
     }
     if (revenueProjectionChanged) {
       await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.refresh, {});
+    }
+    if (handoverMethodsChanged) {
+      await ctx.scheduler.runAfter(0, internal.mv.calendar.requestRefresh, {});
     }
 
     return {
@@ -583,6 +707,7 @@ export const adminPurgeWebData = internalMutation({
         .collect();
       for (const r of rows) {
         if (r.account_slug !== WEB_SLUG) continue;
+        await deleteWebsiteCashTiming(ctx, r._id);
         await deleteRevenueReservation(ctx, r._id);
         reservations++;
       }
@@ -607,6 +732,7 @@ export const adminDeleteSiteBooking = internalMutation({
     let deleted = 0;
     for (const r of rows) {
       if (r.account_slug !== WEB_SLUG) continue;
+      await deleteWebsiteCashTiming(ctx, r._id);
       await deleteRevenueReservation(ctx, r._id);
       deleted++;
     }

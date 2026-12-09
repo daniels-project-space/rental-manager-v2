@@ -19,6 +19,7 @@ import {
   sortableKeyboardCoordinates,
 } from "@dnd-kit/sortable";
 import { api } from "../../../convex/_generated/api";
+import type { Id } from "../../../convex/_generated/dataModel";
 import { useQuery } from "convex/react";
 import { makeFunctionReference } from "convex/server";
 import { useAccount } from "@/lib/account-context";
@@ -343,6 +344,21 @@ function StatsGridDetails() {
     api.mv.stats_drawer.getRentals,
     needsRentals ? { account: activeAccountSlug ?? "all" } : "skip",
   ) as { rentals?: { active?: unknown[]; ongoing?: unknown[]; upcoming?: unknown[]; confirmed?: unknown[] } } | undefined | null;
+  const embeddedActiveRows = (rawData as { active?: { rentals?: unknown } } | undefined)?.active?.rentals;
+  const cachedActiveRows = rentalsRow?.rentals?.active ?? (Array.isArray(embeddedActiveRows) ? embeddedActiveRows : undefined);
+  const cachedVerificationIds = useMemo(() => {
+    if (expandedId !== "active" || !Array.isArray(cachedActiveRows)) return [];
+    return [...new Set(cachedActiveRows.flatMap((entry) => {
+      const row = entry as { kind?: string; calendar_reservation_id?: Id<"reservations"> };
+      return row.kind === "pending" && row.calendar_reservation_id ? [row.calendar_reservation_id] : [];
+    }))];
+  }, [cachedActiveRows, expandedId]);
+  // The pending-reply inbox omits bookings the team has already responded to.
+  // Check the lifecycle of the cached rows directly, even beyond the live headline's display limit.
+  const liveVerificationStates = useQuery(
+    api.dashboard.getActiveVerificationStates,
+    cachedVerificationIds.length ? { accountSlug: activeAccountSlug, reservationIds: cachedVerificationIds } : "skip",
+  );
   // Scanner freshness pill data — live (re-reads 3 sync_state docs per poll).
   // Falls back to the MV snapshot's scanner block until the first result lands.
   const scannerLive = useStableQuery(scannerFreshnessRef, {}) as ScannerFreshness | undefined;
@@ -437,14 +453,25 @@ function StatsGridDetails() {
     //      that included the embedded rentals → use those.
     const r = rentalsRow?.rentals;
     const rawAsAny = rawData as any;
-    const pickRentals = (card: "active" | "ongoing" | "upcoming" | "confirmed") => {
+    const pickRentals = (card: "ongoing" | "upcoming" | "confirmed") => {
       if (r?.[card]) return r[card];
       // Cold-start safety: live-compute fallback embeds rentals inline.
       if (Array.isArray(rawAsAny?.[card]?.rentals)) return rawAsAny[card].rentals;
       return [];
     };
-    const snapshotActiveRentals = (pickRentals("active") as Array<Record<string, any> & { reservation_id?: string; kind?: string }>)
-      .filter((row) => row.kind !== "review");
+    const verificationById = new Map(liveVerificationStates?.map((row) => [row.reservationId, row]));
+    const snapshotActiveRentals = ((cachedActiveRows ?? []) as Array<Record<string, any> & {
+      reservation_id?: string;
+      calendar_reservation_id?: Id<"reservations">;
+      kind?: string;
+    }>).flatMap((row) => {
+      if (row.kind === "review") return [];
+      if (row.kind !== "pending" || !row.calendar_reservation_id) return [row];
+      const current = verificationById.get(row.calendar_reservation_id);
+      if (!current) return [row];
+      if (!current.pending) return [];
+      return [current.website ? { ...row, ...current.website } : row];
+    });
     const liveActiveRentals = rentalHeadlines?.active.rentals;
     const livePendingReviewRentals = rentalPendingReview?.rentals ?? [];
     const cachedActiveById = new Map(
@@ -452,7 +479,7 @@ function StatsGridDetails() {
     );
     const displayedLiveActiveRentals = liveActiveRentals?.map((live) => {
       const cached = cachedActiveById.get(live.reservation_id);
-      if (!cached) return live;
+      if (!cached || live.authoritative_website_kit) return live;
       const liveFields = live as typeof live & Record<string, any>;
       return {
         ...cached,
@@ -468,7 +495,8 @@ function StatsGridDetails() {
           ...(displayedLiveActiveRentals ?? []),
           ...snapshotActiveRentals.filter((row) =>
             row.kind === "pending" &&
-            !liveActiveRentals.some((live) => live.reservation_id === row.reservation_id),
+            !liveActiveRentals.some((live) => live.reservation_id === row.reservation_id ||
+              live.calendar_reservation_id === row.calendar_reservation_id),
           ),
         ]
       : snapshotActiveRentals;
@@ -965,7 +993,7 @@ function StatsGridDetails() {
       walle: <WallE accountSlug={activeAccountSlug} />,
       todos: <TodoWidget />,
     };
-  }, [rawData, rentalsRow, scannerLive, verificationLosses, rentalHeadlines, rentalPendingReview, expandedId, activeAccountSlug, catVolExpanded]);
+  }, [rawData, rentalsRow, cachedActiveRows, liveVerificationStates, scannerLive, verificationLosses, rentalHeadlines, rentalPendingReview, expandedId, activeAccountSlug, catVolExpanded]);
 
   if (!cards) {
     return <StatsGridSkeleton />;

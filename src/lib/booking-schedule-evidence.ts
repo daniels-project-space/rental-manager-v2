@@ -1,4 +1,4 @@
-import { contextualScheduleMessages, scheduleAcceptance as acceptance, scheduleRejection as rejection, scheduleClockPattern, literalScheduleTime, type PriorScheduleClock } from "./booking-schedule-context";
+import { contextualScheduleMessages, scheduleAcceptance as acceptance, scheduleRejection as rejection, scheduleClockPattern, scheduleContextForClock, literalScheduleTime, type PriorScheduleClock } from "./booking-schedule-context";
 import type { BookingTimeMessage } from "./booking-time-transcript";
 export type ScheduleProof = {
   source: "agreed_chat" | "provider_booking" | "website_contract";
@@ -8,6 +8,32 @@ export type ScheduleProof = {
   evidenceHash?: string;
   precision?: "approximate";
 };
+const scheduleEndpointContexts = () => /\b(pick\s*up|collect(?:ion)?|return|drop\s*(?:off|of)|back)\b/gi;
+const restatedScheduleAcceptance = /\bworks?\s+(?:perfectly|well|for me)\b/i;
+function restatesAcceptedClock(text: string, endpoint: "pickup" | "return", time: string, date: string) {
+  if (!restatedScheduleAcceptance.test(text) || /\b(?:today|tomorrow)\b/i.test(text)) return false;
+  const isoDates = [...text.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)].map(match => match[0]);
+  if (isoDates.some(value => value !== date)) return false;
+  const namedDate = /\b(\d{1,2})(?:st|nd|rd|th)?\s+(january|february|march|april|may|june|july|august|september|october|november|december)(?:\s+(\d{4}))?\b/i.exec(text);
+  if (namedDate) {
+    const month = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"].indexOf(namedDate[2].toLowerCase());
+    const year = Number(namedDate[3] ?? date.slice(0, 4));
+    const day = Number(namedDate[1]);
+    const normalized = new Date(Date.UTC(year, month, day)).toISOString().slice(0, 10);
+    if (normalized !== date) return false;
+  }
+  const weekday = /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i.exec(text)?.[0];
+  if (weekday && new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/London", weekday: "long" }).format(new Date(date + "T12:00:00Z")).toLowerCase() !== weekday.toLowerCase()) return false;
+
+  const contexts = [...text.matchAll(scheduleEndpointContexts())];
+  for (const clock of text.matchAll(scheduleClockPattern())) {
+    const context = scheduleContextForClock(text, contexts, clock.index!, clock.index! + clock[0].length);
+    if (!context) continue;
+    const side = /^(?:return|drop|back)/i.test(context[0]) ? "return" : "pickup";
+    if (side === endpoint && literalScheduleTime(clock[0]) === time) return true;
+  }
+  return false;
+}
 /** Corroborate exact model candidates against a literal schedule proposal and the other party's acceptance.
  * Broad morning/evening, ETAs, lone renter requests and model confidence cannot establish an agreement. */
 function corroborateChatClock(
@@ -37,7 +63,7 @@ function corroborateChatClock(
       index > proposal.index &&
       index <= proposal.index + 3 &&
       m.sender !== proposal.sender &&
-      acceptance.test(text.trim()) &&
+      (acceptance.test(text.trim()) || restatesAcceptedClock(text, endpoint, time, date)) &&
       !rejection.test(text)
     ) {
       if (proposal.dateProven)
@@ -63,18 +89,29 @@ function corroborateChatClock(
       if(side===endpoint && !/\d{1,2}(?:[:.]\d{2}|\s*[ap]\.?m)|noon|midday|midnight/i.test(clause) && /morning|evening|afternoon|during the day|tonight|tomorrow|\d+(?:st|nd|rd|th)/i.test(clause)){agreement=undefined;proposal=undefined;}
     }
     for (const clock of text.matchAll(scheduleClockPattern())) {
-      const preceding = context.filter((c) => c.index! <= clock.index!).at(-1),
-        following = context.find((c) => c.index! > clock.index!);
-      const c = preceding ?? following;
+      const c = scheduleContextForClock(
+        text,
+        context,
+        clock.index!,
+        clock.index! + clock[0].length,
+      );
       if (!c) continue;
       const side = /^(?:return|drop|back)/i.test(c[0]) ? "return" : "pickup";
       if (side !== endpoint) continue;
       const explicit = literalScheduleTime(clock[0]);
       if (!explicit) continue;
+      const sentenceStart = Math.max(
+        text.lastIndexOf(".", clock.index!),
+        text.lastIndexOf("!", clock.index!),
+        text.lastIndexOf("?", clock.index!),
+        text.lastIndexOf(";", clock.index!),
+        text.lastIndexOf("\n", clock.index!),
+      ) + 1;
       const clause = text.slice(
-        c.index!>clock.index!?Math.max(0,clock.index!-15):c.index!,
-        context.find((next) => next.index! > clock.index!)?.index ??
-          text.length,
+        c.index! > clock.index!
+          ? Math.max(sentenceStart, clock.index! - 24)
+          : c.index!,
+        context.find((next) => next.index! > c.index!)?.index ?? text.length,
       );
       if (
         /\b(?:before|after|by|not|cannot|can't)\b/i.test(clause) ||

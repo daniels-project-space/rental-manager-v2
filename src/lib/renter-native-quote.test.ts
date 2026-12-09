@@ -1,8 +1,8 @@
 import {inquiryOffersForText,monetaryProse} from "../../convex/lib/native_inquiry_offer";
 import { REFERRAL_RESTORE_OFFER } from "../../convex/lib/referral_offer";
-import {stockRequestForInquiryQuote} from "../../convex/lib/stock_claims";
+import {priceRequestForInquiryQuote,stockRequestForInquiryQuote} from "../../convex/lib/stock_claims";
 import {describe,it,expect} from "vitest";
-import {nativeInquiryQuote,nativeBookingRecord,nativeReplacementValueComparisons,nativeBudgetPriceChecks,renderNativeQuoteReply,reviewNativeQuoteReply} from "./renter-native-quote";
+import {nativeInquiryQuote,nativeCompleteLabBasketQuote,nativeBookingRecord,nativeReplacementValueComparisons,nativeBudgetPriceChecks,renderNativeQuoteReply,reviewNativeQuoteReply,explicitRenterQuoteRequest} from "./renter-native-quote";
 import {bookingRecordText,type BookingRecord} from "../../convex/lib/booking_record";
 import {renterPriceEvidence} from "./renter-price-evidence";
 import {renterToolReceipts,stockReceipts} from "./renter-tool-evidence";
@@ -32,6 +32,116 @@ describe("Native monetary prose classification",()=>{
 });
 const parts=(key=nativeInquiryQuote(fixtures.first,scope)!.quote_key):RenterBotOutput=>({...base,reply_parts:[{type:"text",text:"The R5 kit isn't available, but I can offer this Sony setup:"},{type:"quote",quote_key:key},{type:"text",text:"Would this work for your shoot?"}]});
 describe("Native inquiry quote rendering",()=>{
+ it("binds date-change replies to the same checked dates for downstream stock and price guards",()=>{
+  const context={...scope,threadId:"__probe__date-change",rentalStage:"CONFIRMED_UPCOMING"};
+  const quote={start_date:"2026-12-12",end_date:"2026-12-13",days:2,total_gbp:100,lines:[{name:"BMPCC 6K Full Frame",qty:1,product_id:1173042,item_id:"bmpcc-6k-ff",daily_price_gbp:50,effective_rate_gbp:50,line_total_gbp:100}]};
+  const baseQuote={...quote,start_date:"2026-12-11",end_date:"2026-12-11",days:1,total_gbp:50,lines:quote.lines.map(line=>({...line,line_total_gbp:50}))};
+  const physical=[{item_id:"bmpcc-6k-ff",item_name:"BMPCC 6K Full Frame",requested_units:1,start_date:quote.start_date,end_date:quote.end_date,
+   available:true,free_units:1,owned:true,source:"shared_inventory_confirmed_rentals",checked_at:1790850651000}];
+  const result={thread_id:context.threadId,ok:true,preview_only:true,source:"native_lab_date_proposal",before_context_key:"order-revision-4",
+   physical_identity_key:JSON.stringify([["bmpcc-6k-ff","BMPCC 6K Full Frame",1]]),quote,base_quote:baseQuote,price_delta_gbp:50,stock_receipts:physical};
+  const rendered=renderNativeQuoteReply({...base,draft:"Moving your BMPCC 6K Full Frame rental to 12–13 December is available and would bring the total to £100."},
+   [{tool:"quote_booking_dates",call_id:"date-change-quote",result}],context);
+  expect(rendered.ok).toBe(true);if(!rendered.ok)return;
+  expect(rendered.stock_quotes).toMatchObject([{proposed_basket:true,start_date:quote.start_date,end_date:quote.end_date,
+   listing_quote:{total_gbp:100,lines:[{product_id:1173042,name:"BMPCC 6K Full Frame",quantity:1,total_gbp:100}]},items:[{item_id:"bmpcc-6k-ff",quantity:1}]}]);
+  expect(rendered.stock_quotes[0].complete_basket_amendment).toBeUndefined();
+  const ambiguous=renderNativeQuoteReply({...base,draft:"Moving it to those dates."},[{tool:"quote_booking_dates",call_id:"date-change-quote",result},
+   {tool:"quote_booking_addition",call_id:"another-proposal",result:{ok:true}}],context);
+  expect(ambiguous.ok&&ambiguous.stock_quotes).toEqual([]);
+ });
+ it("renders one complete Lab amendment quote and archives it as a proposed basket",()=>{
+  const context={...scope,threadId:"__probe__confirmed-amendment",rentalStage:"CONFIRMED_UPCOMING"};
+  const source=clone();
+  const pricedQuote={...source.quote!,subtotal_gbp:source.quote!.total_gbp,travel_compensation_gbp:8,total_gbp:source.quote!.total_gbp-8};
+  const result={ok:true,complete_basket:true,source:"native_lab_proposal",thread_id:context.threadId,account_slug:context.accountSlug,rental_stage:context.rentalStage,
+    physical_identity_key:source.physical_identity_key,quote:pricedQuote,stock_receipts:source.components,technical_qualification:source.technical_qualification};
+  expect(nativeInquiryQuote({...source,thread_id:context.threadId,rental_stage:context.rentalStage,booking_use:"proposed"},context)).not.toBeNull();
+  const quote=nativeCompleteLabBasketQuote(result,context);
+  expect(quote).not.toBeNull();if(!quote)return;
+  const toolReceipt={tool:"quote_booking_amendment",call_id:"complete-amendment",result:{...result,renter_quote:quote}};
+  const rendered=renderNativeQuoteReply(parts(quote.quote_key),[toolReceipt],context);
+  expect(rendered.ok).toBe(true);if(!rendered.ok)return;
+  expect(rendered.stock_quotes).toMatchObject([{proposed_basket:true,complete_basket_amendment:true,start_date:source.start_date,end_date:source.end_date,travel_compensation_gbp:8,listing_quote:{total_gbp:pricedQuote.total_gbp}}]);
+  expect(rendered.draft).toContain("One-time travel adjustment: -£8");expect(rendered.draft).toContain("Total: £130");
+  expect(renterPriceEvidence([{tool:"quote_booking_amendment",call_id:"complete-amendment",result}],[],context.threadId)).toEqual(expect.arrayContaining([
+    expect.objectContaining({kind:"basket",source:"native_inquiry_basket",quote_role:"inquiry",total_gbp:130}),
+    expect.objectContaining({kind:"rental",source:"native_inquiry_basket",total_gbp:98}),
+  ]));
+  expect(nativeCompleteLabBasketQuote({...result,thread_id:"real-thread"},{...context,threadId:"real-thread"})).toBeNull();
+ });
+ it("renders a complete proposal for an isolated simulated request awaiting owner approval",()=>{
+  const context={...scope,threadId:"__probe__lab-proposal",rentalStage:"AWAITING_OWNER_APPROVAL"};
+  const result={...clone(),thread_id:context.threadId,rental_stage:context.rentalStage,booking_use:"proposed"};
+  const quote=nativeInquiryQuote(result,context);
+  expect(quote).not.toBeNull();if(!quote)return;
+  const rendered=renderNativeQuoteReply(parts(quote.quote_key),[receipt(result as typeof fixtures.first,context)],context);
+  expect(rendered.ok).toBe(true);if(!rendered.ok)return;
+  expect(rendered.stock_quotes[0]).toMatchObject({start_date:result.start_date,end_date:result.end_date,listing_quote:{total_gbp:result.quote.total_gbp}});
+  expect(rendered.stock_quotes[0].proposed_basket).toBe(true);
+  const scopedRequest=stockRequestForInquiryQuote({start_date:"2026-10-20",end_date:"2026-10-20",items:[{name:"Sony FX3",quantity:1}]},rendered.stock_quotes);
+  expect(scopedRequest.start_date).toBe(result.start_date);expect(scopedRequest.end_date).toBe(result.end_date);
+  expect(scopedRequest.items.map(line=>line.name).sort()).toEqual(rendered.stock_quotes[0].items.map(line=>line.name).sort());
+  expect(rendered.draft).toContain("Total:");
+  const real={...result,thread_id:"real-thread"};
+  expect(nativeInquiryQuote(real,{...context,threadId:"real-thread"})).toBeNull();
+ });
+ it("renders a fresh current inquiry quote without marking it as a proposed change",()=>{
+  const result={...clone(),rental_stage:"INQUIRY",booking_use:"current"};
+  const quote=nativeInquiryQuote(result,scope);
+  expect(quote).not.toBeNull();if(!quote)return;
+  const rendered=renderNativeQuoteReply(parts(quote.quote_key),[receipt(result,scope)],scope);
+  expect(rendered.ok).toBe(true);if(!rendered.ok)return;
+  expect(rendered.draft).toContain("Total:");
+  expect(rendered.stock_quotes[0].proposed_basket).toBeUndefined();
+ });
+ it("renders a single verified quote when the model repeats its exact total in prose",()=>{
+  const context={...scope,threadId:"__probe__lab-proposal",rentalStage:"AWAITING_OWNER_APPROVAL"};
+  const result={...clone(),thread_id:context.threadId,rental_stage:context.rentalStage,booking_use:"proposed"};
+  const quote=nativeInquiryQuote(result,context)!;
+  const modelOutput={...base,draft:`I checked the selected setup for those dates.\n\n${quote.display_text}\n\nWould you like me to update the request?`};
+  const reviewed=reviewNativeQuoteReply(modelOutput,[receipt(result as typeof fixtures.first,context)],context);
+  expect(reviewed.needs_human_reason).toBeNull();
+  expect(reviewed.renderedReply.draft).toContain(quote.display_text);
+  expect(reviewed.renderedReply.stock_quotes[0].proposed_basket).toBe(true);
+  const wrongAmount=reviewNativeQuoteReply({...modelOutput,draft:modelOutput.draft.replace(/£\d+(?:\.\d+)?/g,"£999")},[receipt(result as typeof fixtures.first,context)],context);
+  expect(wrongAmount.needs_human_reason).toBe("native_quote_selection");
+ });
+ it("server-selects the sole current Native quote when the renter explicitly asked for it",()=>{
+  const context={...scope,threadId:"__probe__lab-proposal",rentalStage:"AWAITING_OWNER_APPROVAL"};
+  const result={...clone(),thread_id:context.threadId,rental_stage:context.rentalStage,booking_use:"proposed"};
+  const quote=nativeInquiryQuote(result,context)!;
+  const before=structuredClone(result);
+  const reviewed=reviewNativeQuoteReply({...base,draft:"I checked that for you."},[receipt(result as typeof fixtures.first,context)],context,{explicitQuoteRequest:true});
+  expect(reviewed.needs_human_reason).toBeNull();
+  expect(reviewed.renderedReply.quote_keys).toEqual([quote.quote_key]);
+  expect(reviewed.renderedReply.draft).toContain(quote.display_text);
+  expect(reviewed.renderedReply.draft).toContain("Nothing has been changed yet.");
+  expect(result).toEqual(before);
+
+  const unanswered=reviewNativeQuoteReply({...base,draft:"I checked that for you."},[receipt(result as typeof fixtures.first,context)],context);
+  expect(unanswered.needs_human_reason).toBeNull();
+  expect(unanswered.renderedReply.quote_keys).toEqual([]);
+  expect(unanswered.renderedReply.draft).not.toContain(quote.display_text);
+ });
+ it("recognizes quote requests without treating acceptance as another quote request",()=>{
+  expect(explicitRenterQuoteRequest("Show me the revised total and wait for my approval.")).toBe(true);
+  expect(explicitRenterQuoteRequest("Actually skip the lens. Please quote the same kit for 11 December only.")).toBe(true);
+  expect(explicitRenterQuoteRequest("That £45 total works; please apply it now.")).toBe(false);
+  expect(explicitRenterQuoteRequest("I don't need a quote now.")).toBe(false);
+ });
+ it("accepts a server-mapped kit label when its verified listing identity matches the checked camera",()=>{
+  const result=clone();
+  const line=result.quote!.lines.find(l=>l.name==="Sony FX3")!;
+  line.name="Sony FX3 Camera Kit";
+  line.verified_price_names=["Sony FX3"];
+  expect(nativeInquiryQuote(result,scope)).not.toBeNull();
+  line.verified_price_names=["Sony FX30"];
+  expect(nativeInquiryQuote(result,scope)).toBeNull();
+  line.name="Sony A7S III Camera Kit";
+  line.verified_price_names=["Sony FX3"];
+  expect(nativeInquiryQuote(result,scope)).toBeNull();
+ });
  it("classifies an unqualified financial selection as review while approving no candidate or financial proof",()=>{
   const candidate={...base,draft:"The kit is £124 for both days."};
   const receipts=[{tool:"check_basket_availability",call_id:"native-basket",result:{available:true,quote:null,renter_quote:null,owner_checks:[{kind:"lens_recommendation"}]}}];
@@ -132,7 +242,7 @@ describe("Native inquiry quote rendering",()=>{
   expect(rendered.draft).toContain(bookingRecordText(record));expect(rendered.draft).toContain("Total: £138");
   expect(rendered.booking_record).toEqual(record);expect(rendered.stock_quotes).toHaveLength(1);expect(rendered.commercial_quotes).toHaveLength(1);
   const request=stockRequestForInquiryQuote({items:[{name:"TTArtisan 11mm",quantity:1}]},rendered.stock_quotes,"COMPLETED");
-  expect(unsupportedPriceClaims(rendered.draft,renterPriceEvidence([receipt(result as typeof fixtures.first,context)],[],scope.threadId),request,"",record)).toEqual([]);
+  expect(unsupportedPriceClaims(rendered.draft,renterPriceEvidence([receipt(result as typeof fixtures.first,context)],[],scope.threadId),request,"",record,undefined,true)).toEqual([]);
   for(const bad of [undefined,{...descriptor,record_key:"record_"+"0".repeat(32)},{...descriptor,request_revision:1},{...descriptor,record:{...record,total_gbp:43}}])
    expect(renderNativeQuoteReply({...base,reply_parts:[output.reply_parts![0]]},[],{...context,bookingRecord:bad}).ok).toBe(false);
   expect(nativeBookingRecord({...record,thread_id:"other"},context)).toBeNull();
@@ -189,8 +299,8 @@ describe("Native inquiry quote rendering",()=>{
   const output=validateRenterBotOutput(parts())!;expect(output).not.toBeNull();
   const rendered=renderNativeQuoteReply(output,[receipt()],scope);expect(rendered.ok).toBe(true);
   if(rendered.ok){expect(rendered.draft).not.toContain(quote.quote_key);expect(rendered.draft).toContain(quote.display_text);
-   const request={start_date:"2026-10-20",end_date:"2026-10-21",items:[{name:"Canon R5",quantity:1}]};
-   expect(unsupportedPriceClaims(rendered.draft,renterPriceEvidence([receipt()],[],scope.threadId),request)).toEqual([]);
+   const request=priceRequestForInquiryQuote({items:[{name:"Canon R5",quantity:1}]},rendered.stock_quotes);
+   expect(unsupportedPriceClaims(rendered.draft,renterPriceEvidence([receipt()],[],scope.threadId),request,"",undefined,undefined,true)).toEqual([]);
   }
  });
  it("checks separate alternatives independently rather than manufacturing a combined offer",()=>{
@@ -239,7 +349,18 @@ describe("Native inquiry quote rendering",()=>{
   const receipts=renterToolReceipts([{toolName:"restore_referral_basket",toolCallId:"restore-once",result}]);
   const rendered=renderNativeQuoteReply(parts(quote.quote_key),receipts,next);
   expect(rendered.ok).toBe(true);expect(stockReceipts(receipts)).toHaveLength(fixtures.first.components.length);
-  if(rendered.ok){expect(rendered.draft).toContain("approval, payment and verification");expect(rendered.draft).toContain("even if your account was verified before");}
+  if(rendered.ok){
+   expect(rendered.draft).toContain("approval, payment and verification");expect(rendered.draft).toContain("even if your account was verified before");
+   expect(rendered.stock_quotes[0]?.new_inquiry).toBe(true);
+   const line=fixtures.first.quote.lines[0];
+   expect(priceRequestForInquiryQuote({items:[]},rendered.stock_quotes)).toEqual({start_date:fixtures.first.start_date,end_date:fixtures.first.end_date,
+    items:fixtures.first.quote.lines.map(l=>({name:l.name,quantity:l.qty}))});
+   const candidate=`I have added the ${line.name} to your rental inquiry for ${fixtures.first.start_date}.\n\nFor ${quote.display_text}\n\nThis is your own new request, not a confirmed booking.`;
+   const reviewed=reviewNativeQuoteReply({...base,draft:candidate},receipts,next);
+   expect(reviewed.needs_human_reason).toBeNull();
+   expect(unsupportedPriceClaims(reviewed.renderedReply.draft,renterPriceEvidence(receipts,[],scope.threadId),
+    priceRequestForInquiryQuote({items:[]},reviewed.renderedReply.stock_quotes),"",undefined,undefined,true)).toEqual([]);
+  }
   const readOnly=renderNativeQuoteReply(parts(quote.quote_key),[receipt(fixtures.first,next)],next);
   if(readOnly.ok)expect(readOnly.draft).not.toContain("even if your account was verified before");
   const prose={...base,draft:"I've restored the gear to your inquiry."};
@@ -252,7 +373,8 @@ describe("Native inquiry quote rendering",()=>{
    if(untouched.ok)expect(untouched.draft).not.toContain("even if your account was verified before");
   }
   expect(renterPriceEvidence(receipts,[],scope.threadId)).toContainEqual(expect.objectContaining({source:"native_inquiry_basket",quote_role:"inquiry",total_gbp:138}));
-  if(rendered.ok)expect(unsupportedPriceClaims(rendered.draft,renterPriceEvidence(receipts,[],scope.threadId),{items:[]})).toEqual([]);
+  if(rendered.ok)expect(unsupportedPriceClaims(rendered.draft,renterPriceEvidence(receipts,[],scope.threadId),
+    priceRequestForInquiryQuote({items:[]},rendered.stock_quotes),"",undefined,undefined,true)).toEqual([]);
   expect(renderNativeQuoteReply(parts(nativeInquiryQuote(fixtures.first,scope)!.quote_key),receipts,next).ok).toBe(false);
   for(const changed of [{...result,ok:false},{...result,action_performed:false},{...result,context_transition:{source:"unverified"}}]){
    const invalid=renterToolReceipts([{toolName:"restore_referral_basket",toolCallId:"invalid",result:changed}]);
@@ -291,7 +413,7 @@ describe("structured quote basket references from the fresh model capture",()=>{
  const stock=sales.stock as StockReceipt[];
  it("binds a described setup to exact quoted members while keeping stock and pricing guards",()=>{
   expect(unsupportedStockClaims(sales.draft,stock,sales.request,sales.ineligible_items,sales.renter_message)).toEqual([]);
-  expect(unsupportedPriceClaims(sales.draft,sales.prices as Parameters<typeof unsupportedPriceClaims>[1],sales.request,sales.renter_message)).toEqual([]);
+  expect(unsupportedPriceClaims(sales.draft,sales.prices as Parameters<typeof unsupportedPriceClaims>[1],sales.request,sales.renter_message,undefined,undefined,true)).toEqual([]);
   expect(forbiddenFulfillmentClaims(sales.draft,sales.ineligible_items,sales.prices.flatMap(p=>p.names))).toEqual([]);
  });
  it("cannot borrow a different camera, lens, count, dates or individual stock checks",()=>{
@@ -430,18 +552,12 @@ describe("Native equipment value comparisons",()=>{
  const source={account_slug:"leo",thread_id:scope.threadId,lower_value_only:true,target_identity_resolved:true,target_rentable:true,
   target:"Sony FX3",target_item_id:"original",target_replacement_cost_gbp:3300,alternatives:[{item_id:"alternative",name:"Sony A7 V",replacement_cost_gbp:2200}]};
  const receipt=()=>({tool:"find_owned_alternatives",call_id:"actual-search",result:{...source,replacement_value_comparisons:nativeReplacementValueComparisons(source,scope)}});
- it("renders exact values independently of hire quotes and refuses changed or stale selection",()=>{
-  const descriptor=nativeReplacementValueComparisons(source,scope)[0];expect(descriptor.display_text).toContain("£2,200");
-  const output={...base,reply_parts:[{type:"replacement_value" as const,value_key:descriptor.value_key}]};
-  const rendered=renderNativeQuoteReply(output,[receipt()],scope);expect(rendered.ok).toBe(true);if(!rendered.ok)return;
-  expect(rendered.stock_quotes).toEqual([]);expect(rendered.commercial_quotes).toEqual([]);expect(rendered.recommendation_quotes).toEqual([]);
-  expect(rendered.replacement_value_comparisons).toHaveLength(1);
-  const evidence={model_id:"native",stage:"INQUIRY",stock:[],replacement_value_comparisons:rendered.replacement_value_comparisons};
-  expect(inquiryOffersForText(evidence,rendered.draft,rendered.draft)).toMatchObject({supported:true,ok:true,quotes:[]});
-  expect(inquiryOffersForText(evidence,rendered.draft,rendered.draft.replace("£2,200","£2,100")).ok).toBe(false);
-  expect(renderNativeQuoteReply(output,[receipt()],{...scope,queryRevision:()=>1}).ok).toBe(false);
-  expect(renderNativeQuoteReply({...base,reply_parts:[...output.reply_parts,...output.reply_parts]},[receipt()],scope).ok).toBe(false);
- });
+  it("refuses to render owner-only replacement values into renter replies",()=>{
+   const descriptor=nativeReplacementValueComparisons(source,scope)[0];expect(descriptor.display_text).toContain("£2,200");
+   const output={...base,reply_parts:[{type:"replacement_value" as const,value_key:descriptor.value_key}]};
+   expect(renderNativeQuoteReply(output as any,[receipt()],scope).ok).toBe(false);
+   expect(renderNativeQuoteReply(output as any,[receipt()],{...scope,queryRevision:()=>1}).ok).toBe(false);
+  });
  it("does not invent replacement value proof or accept another request's descriptor",()=>{
   for(const changed of [{...source,account_slug:"dbcinema"},{...source,thread_id:"other"},{...source,target_rentable:false},
    {...source,target_replacement_cost_gbp:null},{...source,alternatives:[{...source.alternatives[0],replacement_cost_gbp:3400}]}])

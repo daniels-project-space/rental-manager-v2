@@ -51,7 +51,11 @@ function PrivateVerificationPanel({ reservationId }: { reservationId: string }) 
     <p className="mt-3 text-slate-400">Last reported checks</p><div className="mt-1 space-y-1.5">{checks.map(([name,status]) => <div key={name} className="flex justify-between gap-3"><span className="text-slate-300">{name}</span><span className={status === "approved" ? "text-emerald-300" : "text-amber-200"}>{status.replaceAll("_", " ")}</span></div>)}</div>
     <p className="mt-3 text-[10px] text-slate-500">{data.syncedAt ? `Last synced ${new Date(data.syncedAt).toLocaleString("en-GB")}` : "Not yet refreshed"} · refresh attempted every 15 seconds while open</p>
     {error && <p role="alert" className="mt-2 text-rose-300">{error}</p>}
-    <div className="mt-3 flex flex-wrap gap-3"><button type="button" disabled={busy} onClick={() => void reload()} className="text-slate-200 underline disabled:opacity-50">{busy ? "Refreshing…" : "Refresh"}</button><a href={data.websiteUrl} target="_blank" rel="noreferrer" className="text-amber-200 underline">Open website rental</a></div>
+    <div className="mt-3 flex flex-wrap gap-3">
+      <a href={data.handoverUrl} target="_blank" rel="noreferrer" className="text-amber-200 underline">{data.handoverLabel}</a>
+      <a href={data.websiteUrl} target="_blank" rel="noreferrer" className="text-amber-200 underline">Open website rental chat</a>
+      <button type="button" disabled={busy} onClick={() => void reload()} className="text-slate-200 underline disabled:opacity-50">{busy ? "Refreshing…" : "Refresh"}</button>
+    </div>
     <p className="mt-2 text-slate-400">Review documents and approve collection in the website admin.</p>
   </section>;
 }

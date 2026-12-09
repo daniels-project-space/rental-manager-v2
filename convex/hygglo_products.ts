@@ -1,10 +1,14 @@
 import type { QueryCtx } from "./_generated/server";
 import { resolvedMarketingOnly } from "./lib/power_listing_identity";
-import { loadCatalogueProducts } from "./lib/catalogue_read_cache";
+import { loadCatalogueProducts, type CatalogueProduct } from "./lib/catalogue_read_cache";
 import { loadProductReadRecords } from "./lib/product_read_model";
 import { canonicalKitContents } from "./lib/canonical_kit_contents";
-import { listingKitItem } from "./lib/listing_kit_context";
+import { listingKitItem, ownerConfirmedContentsForListing } from "./lib/listing_kit_context";
 import { createBundleMappingContext } from "./lib/bundle_mapping";
+import {
+  approveStorefrontSubstitutions, MAX_STOREFRONT_REVIEW_INPUT_BYTES, MAX_STOREFRONT_SUBSTITUTIONS, reviewedPublicListingUrl,
+  storefrontReviewDigest, storefrontReviewFingerprint, storefrontSubstitutionEvidence, storefrontSubstitutionInput,
+} from "./lib/storefront_substitution_review";
 /**
  * convex/hygglo_products — the marketing-listings layer (Phase 3, ADDITIVE).
  *
@@ -255,71 +259,249 @@ export const getByMasterItem = query({
 /** Privileged read used only after storefront service authentication. */
 export const __service_listForStorefront = internalQueryOf(list);
 
+const storefrontAccount = "dbcinema" as const;
+// One indexed read over the small set of active owner-reviewed offers. The
+// catalogue currently has fewer than 500 products. An oversized result never
+// truncates or changes the independent physical catalogue.
+const MAX_ACTIVE_STOREFRONT_REVIEWS = 1000;
+
+async function storefrontListingSnapshot(
+  product: CatalogueProduct,
+  inventory: Doc<"items">[],
+  byId: Map<string, Doc<"items">>,
+  context: ReturnType<typeof createBundleMappingContext>,
+  override?: Doc<"listing_resolution_override"> | null,
+  fallbackDescription?: string,
+) {
+  const resolved = resolveListingComponents(inventory,
+    override?.components.map(component => ({ item_id: String(component.item_id), qty: component.qty })),
+    product.masterItemId ? String(product.masterItemId) : undefined, 1,
+    product.description ?? fallbackDescription, context, product.name);
+  const components = resolved.components.filter(component => component.stock_required && byId.has(component.item_id)).map(component => {
+    const item = byId.get(component.item_id)!;
+    const active = item.status === "active" && item.is_marketing_only === false;
+    const quantityOwned = active && Number.isSafeInteger(item.qty) && item.qty >= 0 ? item.qty : 0;
+    const value = item.replacement_cost_gbp;
+    return {
+      masterItemId: component.item_id, name: item.name_canonical, qty: component.units_per_listing,
+      quantityOwned, active, replacementCost: typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0,
+    };
+  });
+  const classifiedMarketing = resolvedMarketingOnly(product, resolved, inventory);
+  const complete = resolved.complete && components.length > 0 && components.every(component => Number.isSafeInteger(component.qty) && component.qty > 0);
+  const primary = listingKitItem(resolved, inventory);
+  const ownerConfirmedContents = primary && override
+    ? ownerConfirmedContentsForListing([override], storefrontAccount, product.productId, String(primary._id), resolved.components)
+    : undefined;
+  const kit = canonicalKitContents(
+    resolved.components,
+    inventory,
+    ownerConfirmedContents?.lines ?? primary?.compatibility?.included_with_rental ?? [],
+    primary ? String(primary._id) : undefined,
+    ownerConfirmedContents?.lines,
+  );
+  const verifiedContents = complete && resolved.owned === true && !classifiedMarketing;
+  const inventoryFacts = {
+    version: 1 as const, contents: verifiedContents ? kit.contents : [], optionalContents: verifiedContents ? kit.optional_contents : [],
+    reviewRequired: !verifiedContents || kit.unreconciled_contents.length > 0 || resolved.applied_stock_rules.some(rule => rule.packing_review_required),
+    owned: classifiedMarketing ? false : resolved.owned,
+  };
+  const { productId, name, isPublished, valuation, minimumRentalDays, prices, images, unavailableDates, listings, masterItemId } = product;
+  // Copy identity follows actual seller wording. The raw description stays on
+  // the Manager except for an exact, owner-reviewed public equipment excerpt.
+  const description = product.description ?? fallbackDescription ?? null;
+  const copySourceFingerprint = await storefrontReviewDigest([1, storefrontAccount, productId, name ?? "", description]);
+  const publicUrl = reviewedPublicListingUrl(listings?.[0]?.publicUrl);
+  return {
+    row: {
+      productId, name, isPublished, copySourceFingerprint, isMarketingOnly: classifiedMarketing,
+      marketingOnlyMode: product.isMarketingOnlyOverride === undefined ? "automatic" as const : "manual" as const,
+      marketingOnlyUpdatedAt: product.marketingOnlyUpdatedAt ?? 0,
+      valuation, minimumRentalDays, prices, images, unavailableDates, listings, masterItemId,
+      stockMapping: { version: 1, complete, owned: classifiedMarketing ? false : resolved.owned, components, inventoryFacts },
+    },
+    offer: { productId, isPublished, isMarketingOnly: classifiedMarketing, sourceFingerprint: copySourceFingerprint, description, publicUrl, complete, resolved, components },
+  };
+}
+
 /** One source snapshot for catalogue identity, declared kit coverage and exact
- * physical pools. A fuzzy primary match alone never certifies a complete kit. */
+ * physical pools. Recommendations never mutate those pools. */
 export async function catalogueForStorefrontRows(ctx: QueryCtx, allowPrepared = false) {
-    const accountSlug = "dbcinema" as const;
-    const [products, inventory, overrides] = await Promise.all([
-      loadCatalogueProducts(ctx, allowPrepared),
-      ctx.db.query("items").collect(),
-      ctx.db.query("listing_resolution_override").withIndex("by_account_product", q => q.eq("account_slug", accountSlug)).collect(),
-    ]);
-    // Preserve the same first indexed row selected by loadListingInventory.
-    const mapping = new Map<number, typeof overrides[number]>();
-    const missingDescriptionIds = [...new Set(products.filter((product) => product.description == null).map((product) => product.productId))];
-    const descriptions = new Map(await Promise.all(missingDescriptionIds.map(async (productId) => {
-      const first = await ctx.db.query("online_listings").withIndex("by_account_product", (q) =>
-        q.eq("account_slug", accountSlug).eq("product_id", productId)).first();
-      return [productId, first?.description] as const;
-    })));
-    for (const row of overrides) if (!mapping.has(row.product_id)) mapping.set(row.product_id, row);
-    const byId = new Map(inventory.map(i => [String(i._id), i]));
-    const context=createBundleMappingContext(inventory);
-    return await Promise.all(products.map(async product => {
-      const resolved = resolveListingComponents(inventory,
-        mapping.get(product.productId)?.components.map(c => ({item_id:String(c.item_id),qty:c.qty})),
-        product.masterItemId ? String(product.masterItemId) : undefined, 1,
-        product.description ?? descriptions.get(product.productId),context,product.name);
-      const components = resolved.components.filter(c => c.stock_required && byId.has(c.item_id)).map(c => {
-        const item = byId.get(c.item_id)!;
-        const active = item.status === "active" && item.is_marketing_only === false;
-        const quantityOwned = active && Number.isSafeInteger(item.qty) && item.qty >= 0 ? item.qty : 0;
-        const value = item.replacement_cost_gbp;
-        return { masterItemId:c.item_id, name:item.name_canonical, qty:c.units_per_listing,
-          quantityOwned, active, replacementCost:typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0 };
-      });
-      const classifiedMarketing=resolvedMarketingOnly(product,resolved,inventory);
-      const complete = resolved.complete && components.length > 0 && components.every(c => Number.isSafeInteger(c.qty) && c.qty > 0);
-      const primary = listingKitItem(resolved, inventory);
-      const kit = canonicalKitContents(
-        resolved.components,
-        inventory,
-        primary?.compatibility?.included_with_rental ?? [],
-        primary ? String(primary._id) : undefined,
-      );
-      const verifiedContents = complete && resolved.owned===true && !classifiedMarketing;
-      const inventoryFacts = {version:1 as const,contents:verifiedContents?kit.contents:[],optionalContents:verifiedContents?kit.optional_contents:[],
-        reviewRequired:!verifiedContents || kit.unreconciled_contents.length>0 || resolved.applied_stock_rules.some(rule=>rule.packing_review_required),owned:classifiedMarketing?false:resolved.owned};
-      // Match the public bridge projection here, before serializing rich private descriptions.
-      const {productId,name,isPublished,isMarketingOnly,valuation,minimumRentalDays,prices,images,unavailableDates,listings,masterItemId}=product;
-      // Copy identity follows actual seller wording, not repaired stock links.
-      // Only the digest crosses the service bridge; descriptions stay private.
-      const sourceDescription=product.description??descriptions.get(product.productId)??null;
-      const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify([1,accountSlug,productId,name??"",sourceDescription])));
-      const copySourceFingerprint="v1:"+Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,"0")).join("");
-      return {
-        productId,name,isPublished,copySourceFingerprint,
-        isMarketingOnly:classifiedMarketing,
-        marketingOnlyMode:product.isMarketingOnlyOverride === undefined ? "automatic" as const : "manual" as const,
-        marketingOnlyUpdatedAt:product.marketingOnlyUpdatedAt ?? 0,
-        valuation,minimumRentalDays,prices,images,unavailableDates,listings,masterItemId,
-        stockMapping:{version:1,complete,owned:classifiedMarketing?false:resolved.owned,components,inventoryFacts} };
-    }));
-  }
+  const [products, inventory, overrides, reviews] = await Promise.all([
+    loadCatalogueProducts(ctx, allowPrepared),
+    ctx.db.query("items").collect(),
+    ctx.db.query("listing_resolution_override").withIndex("by_account_product", q => q.eq("account_slug", storefrontAccount)).collect(),
+    ctx.db.query("storefront_substitution_reviews").withIndex("by_account_active", q =>
+      q.eq("accountSlug", storefrontAccount).eq("active", true)).take(MAX_ACTIVE_STOREFRONT_REVIEWS + 1),
+  ]);
+  const mapping = new Map<number, typeof overrides[number]>();
+  const missingDescriptionIds = [...new Set(products.filter(product => product.description == null).map(product => product.productId))];
+  const descriptions = new Map(await Promise.all(missingDescriptionIds.map(async productId => {
+    const first = await ctx.db.query("online_listings").withIndex("by_account_product", q =>
+      q.eq("account_slug", storefrontAccount).eq("product_id", productId)).first();
+    return [productId, first?.description] as const;
+  })));
+  // Preserve the first indexed row selected by loadListingInventory. A
+  // duplicate review has no authoritative approval and exports none.
+  for (const row of overrides) if (!mapping.has(row.product_id)) mapping.set(row.product_id, row);
+  const reviewByProduct = new Map<number, (typeof reviews)[number] | undefined>();
+  if (reviews.length <= MAX_ACTIVE_STOREFRONT_REVIEWS)
+    for (const review of reviews)
+      reviewByProduct.set(review.productId, reviewByProduct.has(review.productId) ? undefined : review);
+  const byId = new Map(inventory.map(item => [String(item._id), item]));
+  const context = createBundleMappingContext(inventory);
+  return Promise.all(products.map(async product => {
+    const { row, offer } = await storefrontListingSnapshot(product, inventory, byId, context, mapping.get(product.productId), descriptions.get(product.productId));
+    const evidence = await storefrontSubstitutionEvidence(offer, byId, reviewByProduct.get(product.productId));
+    return evidence ? { ...row, componentReplacementEvidence: evidence } : row;
+  }));
+}
 
 export const __service_catalogueForStorefront = internalQuery({
   args: { accountSlug: v.literal("dbcinema") },
   handler: async (ctx) => catalogueForStorefrontRows(ctx),
+});
+
+async function ownerStorefrontReviewSnapshot(ctx: QueryCtx, productId: number) {
+  const [product, override, inventory] = await Promise.all([
+    ctx.db.query("hygglo_products").withIndex("by_account_product", q =>
+      q.eq("accountSlug", storefrontAccount).eq("productId", productId)).unique(),
+    ctx.db.query("listing_resolution_override").withIndex("by_account_product", q =>
+      q.eq("account_slug", storefrontAccount).eq("product_id", productId)).first(),
+    ctx.db.query("items").collect(),
+  ]);
+  if (!product) throw Error("The listing is absent from the source catalogue.");
+  const fallback = product.description == null
+    ? await ctx.db.query("online_listings").withIndex("by_account_product", q =>
+        q.eq("account_slug", storefrontAccount).eq("product_id", productId)).first()
+    : null;
+  const byId = new Map(inventory.map(item => [String(item._id), item]));
+  const { offer } = await storefrontListingSnapshot(product, inventory, byId, createBundleMappingContext(inventory), override, fallback?.description);
+  return { offer, byId };
+}
+
+function storefrontReviewRow(ctx: QueryCtx, productId: number) {
+  if (!Number.isSafeInteger(productId) || productId < 1) throw Error("Invalid source product ID.");
+  return ctx.db.query("storefront_substitution_reviews").withIndex("by_account_product", q =>
+    q.eq("accountSlug", storefrontAccount).eq("productId", productId)).unique();
+}
+
+function substitutionStockFact(item?: Doc<"items"> | null) {
+  if (!item) return null;
+  const grams = Math.round((item.weight_kg ?? 0) * 1000);
+  return {
+    masterItemId: item._id, name: item.name_canonical, kind: item.kind, mount: item.lens_mount ?? null,
+    active: item.status === "active" && item.is_marketing_only === false, quantityOwned: item.qty,
+    replacementCost: item.replacement_cost_gbp ?? null,
+    weightGrams: Number.isSafeInteger(grams) && grams > 0 ? grams : null,
+    sizeScore: item.size_score ?? null,
+  };
+}
+
+export const storefrontSubstitutionStock = query({
+  args: { search: v.optional(v.string()), masterItemId: v.optional(v.id("items")) },
+  handler: async (ctx, { search, masterItemId }) => {
+    await requireOwner(ctx, true);
+    if (masterItemId) return { matches: [], selected: substitutionStockFact(await ctx.db.get(masterItemId)) };
+    const text = search?.trim() ?? "";
+    if (text.length < 2) return { matches: [], selected: null };
+    if (text.length > 80) throw Error("Use a shorter model name.");
+    const rows = await ctx.db.query("items").withSearchIndex("search_substitution_stock", q =>
+      q.search("name_canonical", text).eq("status", "active").eq("is_marketing_only", false)).take(24);
+    return { matches: rows.filter(item => Number.isSafeInteger(item.qty) && item.qty > 0)
+      .flatMap(item => substitutionStockFact(item) ?? []), selected: null };
+  },
+});
+
+/** Private owner evidence for approving or revoking a rule on one listing. */
+export const storefrontSubstitutionReview = query({
+  args: { productId: v.number() },
+  handler: async (ctx, { productId }) => {
+    await requireOwner(ctx, true);
+    const [existing, snapshot] = await Promise.all([storefrontReviewRow(ctx, productId), ownerStorefrontReviewSnapshot(ctx, productId)]);
+    const { offer } = snapshot;
+    const snapshotFingerprint = await storefrontReviewFingerprint(offer);
+    const currentEvidence = await storefrontSubstitutionEvidence(offer, snapshot.byId, existing ?? undefined);
+    return {
+      revision: existing?.revision ?? 0, snapshotFingerprint,
+      sourceDescription: offer.description, publicUrl: offer.publicUrl ?? null,
+      published: offer.isPublished === true, marketingOnly: offer.isMarketingOnly,
+      originalMappingComplete: offer.complete, components: offer.components, coverage: offer.resolved.coverage,
+      reviewedRules: existing?.rules.map(rule => rule.input) ?? [],
+      stockFacts: [...new Set([...offer.components.map(component => component.masterItemId),
+        ...(existing?.rules.map(rule => String(rule.input.replacementMasterItemId)) ?? [])])]
+        .flatMap(id => substitutionStockFact(snapshot.byId.get(id)) ?? []),
+      reviewMatchesSource: existing?.snapshotFingerprint === snapshotFingerprint,
+      exportableOptions: currentEvidence?.reviewedSubstitutions.map(rule => ({
+        originalMasterItemId: rule.originalMasterItemId, replacementMasterItemId: rule.replacementMasterItemId,
+      })) ?? [],
+    };
+  },
+});
+
+/** Review-only mutation: it neither allocates stock nor runs a checkout. An
+ * empty rule list revokes the approval even if the original snapshot is gone. */
+export const saveStorefrontSubstitutionReview = mutation({
+  args: {
+    productId: v.number(), expectedRevision: v.number(), expectedSnapshotFingerprint: v.optional(v.string()),
+    rules: v.array(storefrontSubstitutionInput),
+  },
+  handler: async (ctx, { productId, expectedRevision, expectedSnapshotFingerprint, rules }) => {
+    await requireOwner(ctx, true);
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || rules.length > MAX_STOREFRONT_SUBSTITUTIONS)
+      throw Error("Invalid substitution review revision or rule count.");
+    if (new TextEncoder().encode(JSON.stringify(rules)).length > MAX_STOREFRONT_REVIEW_INPUT_BYTES)
+      throw Error("The substitution review is too large for this listing.");
+    const existing = await storefrontReviewRow(ctx, productId);
+    if (!rules.length && !existing?.active) return { revision: existing?.revision ?? 0, active: false };
+    const reviewedAt = Date.now();
+    let snapshotFingerprint = existing?.snapshotFingerprint ?? "";
+    let approved: Doc<"storefront_substitution_reviews">["rules"] = [];
+    if (rules.length) {
+      const { offer, byId } = await ownerStorefrontReviewSnapshot(ctx, productId);
+      snapshotFingerprint = await storefrontReviewFingerprint(offer);
+      if (snapshotFingerprint !== expectedSnapshotFingerprint)
+        throw Error("The source listing changed. Refresh its evidence before approving a replacement.");
+      approved = await approveStorefrontSubstitutions(offer, byId, rules, reviewedAt);
+    }
+    const active = approved.length > 0;
+    if (existing?.active === active && existing.snapshotFingerprint === snapshotFingerprint &&
+        JSON.stringify(existing.rules) === JSON.stringify(approved)) return { revision: existing.revision, active };
+    if ((existing?.revision ?? 0) !== expectedRevision)
+      throw Error("Another review changed this listing. Refresh before saving.");
+    const revision = expectedRevision + 1;
+    const review = { accountSlug: storefrontAccount, productId, active, revision, snapshotFingerprint, reviewedAt, rules: approved };
+    if (existing) await ctx.db.patch(existing._id, review);
+    else await ctx.db.insert("storefront_substitution_reviews", review);
+    await ctx.db.insert("audit_log", {
+      table_name: "storefront_substitution_reviews", actor: "owner-storefront-substitution-review",
+      op: active ? "approve" : "revoke", count: approved.length, source_file: "convex/hygglo_products.ts:saveStorefrontSubstitutionReview",
+      note: `product=${productId}; revision=${revision}`, ts: reviewedAt,
+    });
+    return { revision, active };
+  },
+});
+
+export const revokeStorefrontSubstitutionRule = mutation({
+  args: { productId: v.number(), expectedRevision: v.number(), ruleIndex: v.number() },
+  handler: async (ctx, { productId, expectedRevision, ruleIndex }) => {
+    await requireOwner(ctx, true);
+    const existing = await storefrontReviewRow(ctx, productId);
+    if (!existing || existing.revision !== expectedRevision)
+      throw Error("Another review changed this listing. Refresh before revoking.");
+    if (!Number.isSafeInteger(ruleIndex) || ruleIndex < 0 || ruleIndex >= existing.rules.length)
+      throw Error("The substitution rule is no longer available.");
+    const rules = existing.rules.filter((_, index) => index !== ruleIndex);
+    const active = rules.length > 0;
+    const revision = existing.revision + 1;
+    await ctx.db.patch(existing._id, { rules, active, revision });
+    await ctx.db.insert("audit_log", {
+      table_name: "storefront_substitution_reviews", actor: "owner-storefront-substitution-review",
+      op: "revoke", count: 1, source_file: "convex/hygglo_products.ts:revokeStorefrontSubstitutionRule",
+      note: `product=${productId}; revision=${revision}`, ts: Date.now(),
+    });
+    return { revision, active };
+  },
 });
 
 const marketingChange = v.object({

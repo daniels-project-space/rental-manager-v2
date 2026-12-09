@@ -29,6 +29,12 @@ export async function patchOnlineListing(ctx: MutationCtx, id: Id<"online_listin
   });
   await ctx.db.patch(id, patch);
 }
+
+export async function insertOnlineListing(ctx: MutationCtx, listing: WithoutSystemFields<Doc<"online_listings">>) {
+  await invalidateStockWhen(ctx, () => true);
+  return ctx.db.insert("online_listings", listing);
+}
+
 export async function replaceOnlineListingRows(ctx: MutationCtx, account: string, listings: Listing[]) {
   const existing = await ctx.db.query("online_listings").withIndex("by_account", q => q.eq("account_slug", account)).collect();
   await invalidateStockWhen(ctx, () => listingAllocationChanged(existing, listings));

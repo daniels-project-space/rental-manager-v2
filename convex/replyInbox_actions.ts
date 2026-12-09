@@ -1,16 +1,19 @@
+"use node";
+
 import type { BookingRecord } from "./lib/booking_record";
 import type { RecommendationQuoteEvidence } from "./lib/renter_draft_evidence";
 import { equipmentClaimsNeedProfiles } from "./lib/equipment_claim_profiles";
 import { committedAmendmentConfirmation } from "./lib/amendment_confirmation";
-import { verifiedSensorComparisons } from "./lib/camera_sensor_comparisons";
+import { replacementQuoteFallback } from "./lib/replacement_quote_fallback";
 import { minimumRentalContext, type MinimumRentalContext } from "./lib/minimum_rental";
-import type { PriceEvidence } from "./lib/price_claims";
-import type { StockRequest, StockReceipt } from "./lib/stock_claims";
+import { hasVerifiedNewInquiryContext, type PriceEvidence } from "./lib/price_claims";
+import { stockRequestWithVerifiedQuoteItems, type StockRequest, type StockReceipt } from "./lib/stock_claims";
 import type { KitEvidence } from "./lib/kit_claims";
 import { amendedDraftContext, currentDraftReview, type DraftContextTransition, type DraftReview } from "./lib/draft_review";
 import { unknownKitItems } from "./lib/renter_kit_evidence";
-import { canonicalGenerationError, type CanonicalGenerationError } from "./lib/canonical_generation_error";
-"use node";
+import { canonicalGenerationError, canonicalGenerationException, type CanonicalGenerationError, type GenerationDiagnosticStage } from "./lib/canonical_generation_error";
+import { renterBotDraftEndpoint } from "./lib/renter_bot_draft_endpoint";
+import { hasCompleteRenterBotLabTurnBinding, renterBotLabTurnBindingMatches } from "./lib/renter_bot_lab_turn_binding";
 
 import {renterAccountVoice} from "./lib/renter_account_voice";
 import type { OwnerCheck } from "./lib/owner_checks";
@@ -37,7 +40,10 @@ import { getActionLlmModel } from "./item_resolver";
 import { gatedGenerateText } from "./lib/gatedGenerate";
 import { sameDraftApproval } from "./lib/draft_review";
 import { renterBotRuntimeAllowed } from "./lib/renter_bot_runtime";
-import { guardDraft, type DraftFlag } from "./lib/draft_guard";
+import { guardDraft, guardFinalDraft, type DraftFlag } from "./lib/draft_guard";
+import { discloseReplacementSource } from "./lib/renter_replacement_proposal";
+import { verifiedPickupReasonForSingleListing } from "./lib/renter_bot_listing_pickup";
+import { assessTravelCompensation, verifiedRentalChargeGbp } from "./lib/travel_compensation";
 import { dnaSummary } from "./lib/renter_dna";
 import {
   sendManualRenterMessage,
@@ -61,6 +67,10 @@ import {
 export const generateDraft = action({
   args: {
     thread_id: v.string(),
+    /** Canonical Lab turn identity; carried through draft generation and tools. */
+    request_message_id: v.optional(v.string()),
+    lab_turn_id: v.optional(v.string()),
+    lab_lease_token: v.optional(v.string()),
     /**
      * Prompt-optimiser hook (GEPA). Forwarded verbatim to the draft route,
      * which honours it ONLY on __probe__ threads and only swaps the CRAFT
@@ -77,7 +87,7 @@ export const generateDraft = action({
   },
   handler: async (
     ctx,
-    { thread_id, craft_override, model_override, retry_review },
+    { thread_id, request_message_id, lab_turn_id, lab_lease_token, craft_override, model_override, retry_review },
   ): Promise<{
     status: "ok" | "skipped";
     draft?: string;
@@ -85,10 +95,13 @@ export const generateDraft = action({
     flags?: DraftFlag[];
     rejectedDraft?: string;
     usedTools?: boolean;
+    tool_stats?: { steps: number; total: number; byName: Record<string, number>; duplicates: number; errors: number; queries?: string[]; calls?: Array<{ call_id?: string; name: string; args: unknown; result?: unknown; error: boolean }> } | null;
+    token_usage?: { prompt: number | null; completion: number | null; cached: number | null; cost: number | null } | null;
     model_id?: string;
     draft_intent?: string;
     draft_stage?: string;
     cost_usd?: number;
+    verified_delivery_fee_gbp?: number;
     evidence?: DraftEvidence;
     for_message_id?: string | null;
     diagnostic_candidate?: string;
@@ -106,6 +119,21 @@ export const generateDraft = action({
     review?: DraftReview;
   }> => {
     if (!renterBotRuntimeAllowed(thread_id)) return {status:"skipped",reason:"lab_only_pending_written_consent"};
+    if (thread_id.startsWith("__probe__")) {
+      if (!hasCompleteRenterBotLabTurnBinding(thread_id, request_message_id, lab_turn_id, lab_lease_token)) {
+        return {status:"skipped",reason:"stale_lab_turn"};
+      }
+      const [turn, latest] = await Promise.all([
+        ctx.runQuery(internal.renter_bot_lab_actions.getTestTurn, { turn_id: lab_turn_id! }),
+        ctx.runQuery(internal.renter_bot_lab_actions.getLatestMessageForThread, { thread_id }),
+      ]);
+      if (!renterBotLabTurnBindingMatches({
+        thread_id,
+        request_message_id: request_message_id!,
+        lab_turn_id: lab_turn_id!,
+        lab_lease_token: lab_lease_token!,
+      }, turn, latest)) return {status:"skipped",reason:"stale_lab_turn"};
+    }
     const generationToken = crypto.randomUUID();
     const claim = await ctx.runMutation(internal.replyInbox.claimDraftGeneration, { thread_id, token: generationToken });
     if (!claim.ok) return { status: "skipped", reason: claim.reason };
@@ -176,11 +204,11 @@ export const generateDraft = action({
     // Stage-specific objective for the draft (sales funnel awareness).
     const STAGE_OBJECTIVE: Record<string, string> = {
       INQUIRY:
-        "They're just asking — answer clearly and nudge them to send a booking request.",
+        "Answer the request and resolve decision-critical logistics before inviting a booking request; don't push or upsell.",
       INTERESTED:
-        "They're warming up — build confidence, answer their questions, move toward a request.",
+        "Answer their questions and resolve any remaining booking requirements before moving toward a request.",
       READY_TO_BOOK:
-        "They're close — remove the last bit of friction and get the request in.",
+        "Resolve remaining requirements, especially pickup-area acceptance and exact times, before inviting them to submit a request.",
       BOOKED:
         "Request placed but NOT yet confirmed/paid — guide them through payment/verification; do NOT say it's confirmed.",
       CONFIRMED:
@@ -211,6 +239,7 @@ export const generateDraft = action({
       "- NO em-dashes. Use commas, full stops, or separate sentences.\n" +
       "- No greeting unless it genuinely fits, and no formal sign-off or name placeholder.\n" +
       "- Don't over-explain or hedge. Say the useful thing plainly.\n" +
+      "- Answer only the renter's current request and the next required decision. Don't volunteer a full kit inventory or accessory upsell unless they ask or it is needed to answer.\n" +
       "- Only say 'I'll check' when the answer genuinely is NOT in the FACTS below. " +
       "If the FACTS already say an item is AVAILABLE for the dates, tell them it's " +
       "available, do NOT say you'll check. If an item is listed as NOT IN OUR " +
@@ -256,6 +285,15 @@ export const generateDraft = action({
       "say I'll confirm the exact time rather than committing to it.\n" +
       "- Respect the delivery policy and business rules below; don't promise delivery " +
       "outside the stated area or invent terms.\n" +
+      "- If the renter supplies a full UK postcode and asks about delivery, call " +
+      "check_location. When it returns delivery_fee_gbp, quote that exact amount as " +
+      "the round-trip fee for the current basket. Do not describe it as live courier " +
+      "pricing or say it depends on pickup/return times. If no verified fee returns, " +
+      "explain that delivery is unavailable for this postcode/basket when the tool " +
+      "reports an out-of-range or heavy-item restriction, and offer pickup. If the " +
+      "tool cannot quote because information is missing or unverified, ask only for " +
+      "the missing information and never estimate. A delivery " +
+      "fee is separate from the gated pickup-travel adjustment.\n" +
       "- NEVER mention internal policy, flags, ratings, or blacklisting to the renter.\n" +
       (c.response_style
         ? `\nMatch this house voice exactly: ${JSON.stringify(c.response_style)}.\n`
@@ -385,37 +423,6 @@ export const generateDraft = action({
       facts.push(
         `Pickup/return windows (Europe/London): ${c.pickup_windows.map((w) => `${w.start}–${w.end}`).join(", ")}`,
       );
-    // Full owned inventory by category — lets the draft offer the closest real
-    // alternative when we don't have exactly what the renter asked for.
-    const KIND_LABEL: Record<string, string> = {
-      camera: "Cameras",
-      lens: "Lenses",
-      audio: "Audio/mics",
-      lighting: "Lighting",
-      monitor: "Monitors",
-      gimbal: "Gimbals",
-      stabilizer: "Stabilizers",
-      drone: "Drones",
-      dj_audio: "DJ/PA",
-      power: "Power",
-      grip: "Grip",
-      support: "Tripods/support",
-      motion: "Sliders/motion",
-      video: "Video",
-      effects: "FX",
-      transmission: "Wireless video",
-      accessory: "Accessories",
-      storage_card: "Cards",
-      smoke_fx: "Smoke/FX",
-    };
-    const inv = c.owned_inventory ?? {};
-    const invParts = Object.keys(KIND_LABEL)
-      .filter((k) => (inv[k] ?? []).length)
-      .map((k) => `${KIND_LABEL[k]}: ${inv[k].join(", ")}`);
-    if (invParts.length)
-      facts.push(
-        `Gear I own (ONLY ever offer items from this list; if I don't have exactly what they asked, suggest the closest of these in the SAME category instead of just saying no) — ${invParts.join("; ")}`,
-      );
     if (c.unfulfillable?.length)
       facts.push(
         `NOT IN OUR INVENTORY — ${c.unfulfillable.join(", ")}. We don't stock this exact item. Do NOT confirm it, say it's approved, or quote a price for it. Tell the renter warmly that we can't provide that specific item and offer a real owned alternative (or say I'll sort it). Do NOT explain why the listing exists or call it a test/error.`,
@@ -478,6 +485,38 @@ export const generateDraft = action({
     const hardTruthsBlock = c.hard_truths
       ? `HARD TRUTHS (read these last, they override anything above):\n${c.hard_truths}`
       : null;
+    const pickupArea = c.pickup_area?.trim() || null;
+    const pickupAddress = c.pickup_address?.trim() || null;
+    const pickupConfirmed = bookingApproved && !!pickupAddress;
+    const rentalChargeGbp = verifiedRentalChargeGbp({
+      rentalChargeGbp: c.gross_paid_gbp != null
+        ? Math.max(0, c.gross_paid_gbp - (c.delivery_fee_gbp ?? 0))
+        : null,
+      // A complete Native inquiry quote is the authoritative rental amount
+      // before payment; estimates and per-day rates never authorize a cap.
+      verifiedInquiryQuoteGbp: c.negotiation?.lastPriceOfferedGbp ?? null,
+    });
+    const travelCompensation = assessTravelCompensation({
+      history: c.messages as { role: "owner" | "renter"; content: string }[],
+      lastRenterMessage: lastRenter,
+      pickupArea,
+      rentalChargeGbp,
+    });
+    const pickupLocationBlock = pickupArea
+      ? [
+          `AUTHORITATIVE PICKUP FOR THE SELECTED ACCOUNT (${c.account_slug ?? "unknown"}): this rental's pickup area is ${pickupArea}. This listing is only available for collection from this account's configured pickup point.`,
+          pickupConfirmed
+            ? `The current booking is confirmed. Exact pickup point: ${pickupAddress}. You may share it now.`
+            : "The current booking is not confirmed. Share only the vague pickup area above; do not reveal any street address, postcode, map link, or exact meeting point.",
+          travelCompensation.pickupAreaAccepted
+            ? "The renter has accepted this account's pickup area. You may continue with the next booking step, while still confirming any missing exact pickup/return times."
+            : "PICKUP-AREA GATE: Before inviting the renter to proceed, submit, or book, state this account's pickup area and ask whether collection and return there work for their dates. Wait for an explicit yes before inviting submission. You may still answer questions and update proposed items, dates, or prices; those changes are not a confirmed booking.",
+          "If the renter names a different listing area or asks if it is real, answer with the grounded reason: state that this kit is only available for collection and return from this account's configured pickup area, then explain that a handoff from the other/listed location cannot be arranged for this rental. Apologize briefly for the confusion; ask whether collecting and returning in this account's area works for their dates. A bare 'collection is arranged from [area]' is incomplete and must not be the whole answer. Do not say the other area is fake/nonexistent or that all accounts use one central pickup. Never invent repair, another rental, relocation, or consolidation as the reason unless owner-confirmed facts explicitly support it. Share the exact point only after booking confirmation. If the same first message also asks for a discount, neither offer nor reject it until the renter has responded to the pickup-area question.",
+          travelCompensation.eligible && travelCompensation.maximumGbp != null
+            ? `The renter already received this pickup-area disclosure and has now objected to the travel. Offer one travel adjustment of exactly £${travelCompensation.maximumGbp.toFixed(2)} for this rental; this is the lower of 10% of the verified rental charge or £10. Do not offer it again.`
+            : "Do not offer or mention travel compensation on this turn. It becomes eligible only after this pickup area has been disclosed and the renter then explicitly objects to the travel; the verified rental charge must also be known. A generic discount request or listing location alone is not enough.",
+        ].join("\n")
+      : "No owner-confirmed pickup area is configured for this account. Do not invent a location or claim there is only one central pickup; say you will confirm the account's pickup area.";
     const controlledDraftTextBlock = c.draft_text_blocks
       ? [
           ["Opening / greeting", c.draft_text_blocks.opening],
@@ -521,8 +560,7 @@ export const generateDraft = action({
       ? "MARKETING LISTING — the renter asked about: " +
         c.marketing_asks.join(", ") +
         ". We advertise this to show the CLASS of gear but do NOT stock that exact model. " +
-        "Do NOT say it's a mistake or just that 'we don't have it' — warmly point them to the closest thing we DO own (same category, from the owned inventory above), " +
-        "give its real price + what's included, sell it as the equivalent, then offer to check availability for their dates."
+        "Do NOT expose that internal status or invent a reason. Use find_owned_alternatives for the same category, verify its exact listing, contents and price, then offer only that supported option."
       : null;
 
     const prompt = [
@@ -567,6 +605,7 @@ export const generateDraft = action({
         ? `OPERATOR-CONTROLLED DRAFT WORDING — use the relevant block when this renter asks about that topic. Preserve operational facts exactly, adapt only grammar to the conversation, and never reveal a pickup address before the booking is confirmed:\n${controlledDraftTextBlock}`
         : null,
       hardTruthsBlock,
+      pickupLocationBlock,
       "Draft my reply to the renter's most recent message:",
     ]
       .filter((l) => l !== null)
@@ -586,8 +625,10 @@ export const generateDraft = action({
     // fix shipped, a correctly-answerable fresh inquiry still hard-escalated
     // as UNGROUNDED_AVAILABILITY/UNGROUNDED_PRICE, because this signal was
     // still empty.
-    let generationMeta: { diagnostic_candidate?: string; native_quote_diagnostic?: string; evidence?: DraftEvidence; model_id?: string; draft_intent?: string; draft_stage?: string; cost_usd?: number; facts_claimed?: Array<{ kind: string; value: string; sourceTool: string; sourceCallId: string; verified: boolean }> } = {};
+    let generationMeta: { diagnostic_candidate?: string; native_quote_diagnostic?: string; evidence?: DraftEvidence; model_id?: string; draft_intent?: string; draft_stage?: string; cost_usd?: number; generation_error?: CanonicalGenerationError; tool_stats?: { steps: number; total: number; byName: Record<string, number>; duplicates: number; errors: number; queries?: string[]; calls?: Array<{ call_id?: string; name: string; args: unknown; result?: unknown; error: boolean }> } | null; token_usage?: { prompt: number | null; completion: number | null; cached: number | null; cost: number | null } | null; facts_claimed?: Array<{ kind: string; value: string; sourceTool: string; sourceCallId: string; verified: boolean }> } = {};
     let routeStockRequest: StockRequest | undefined;
+    let routeDeliveryFeeGbp: number | undefined;
+    let routeDeliveryCapability: "pickup_only" | undefined;
     let freshInquiryItems: Array<{ name: string; dailyRateGbp?: number }> = [];
     // Names the draft route resolved but has NO kit text for — see
     // draft_guard KIT_HALLUCINATION.
@@ -618,7 +659,7 @@ export const generateDraft = action({
     let nativeRecoveryReason:string|undefined;
     // A transport failure may hide the tool receipt after its Native write.
     // Read the current ledger instead of calling the model or edit tool again.
-    const recoverCommittedFailure=async(reason:string):Promise<boolean>=>{
+    const recoverCommittedFailure=async(reason:string,committedAction?:{call_id:string;name:string;args:unknown;result:unknown},generationError?:CanonicalGenerationError):Promise<boolean>=>{
       if(!initialOrder)return false;
       try{
         const fresh=await ctx.runQuery(internal.replyInbox.getThreadContext,{thread_id});
@@ -633,43 +674,102 @@ export const generateDraft = action({
           transitions:[transition],before:initialOrder,after});
         if(!confirmation)return false;
         c=fresh;amendmentTransitions=[transition];nativeRecoveryReason=reason;
+        const deterministicModelId="deterministic-lab-amendment-recovery-v1";
+        const didNotCallModel=Boolean(committedAction) || (!generationMeta.model_id && !generationError);
+        generationMeta.model_id=didNotCallModel?deterministicModelId:(generationMeta.model_id??generationError?.model_id??"unknown");
+        if(generationError)generationMeta.generation_error=generationError;
+        if(committedAction){
+          generationMeta.tool_stats={steps:0,total:1,byName:{[committedAction.name]:1},duplicates:0,errors:0,
+            calls:[{call_id:committedAction.call_id,name:committedAction.name,args:committedAction.args,result:committedAction.result,error:false}]};
+        }
+        if(didNotCallModel){
+          generationMeta.cost_usd=0;
+          generationMeta.token_usage={prompt:0,completion:0,cached:0,cost:0};
+        }else if(generationMeta.cost_usd==null && generationError?.cost_usd!=null){
+          generationMeta.cost_usd=generationError.cost_usd;
+          generationMeta.token_usage??={prompt:null,completion:null,cached:null,cost:generationError.cost_usd};
+        }
         draft=confirmation.text;usedTools=true;mastraOk=true;routeBookingModified=true;
         routePriceEvidence=confirmation.prices;routePriceRequest=confirmation.request;
         generationMeta.draft_stage=fresh.rental_stage.stage;
-        generationMeta.evidence={...(generationMeta.evidence??{model_id:generationMeta.model_id??"native-amendment-recovery",stage:fresh.rental_stage.stage,stock:[]}),
-          stage:fresh.rental_stage.stage,prices:confirmation.prices};
+        generationMeta.evidence={...(generationMeta.evidence??{model_id:generationMeta.model_id,stage:fresh.rental_stage.stage,stock:[]}),
+          model_id:generationMeta.model_id,cost_usd:generationMeta.cost_usd,stage:fresh.rental_stage.stage,prices:confirmation.prices,stock_request:confirmation.request};
         return true;
       }catch{return false;}
     };
-    { // One canonical generation path for Lab and human-reviewed drafts.
+    // A single accepted, previously sent replacement is a transaction, not
+    // another recommendation. Dispatch it through the same guarded Native
+    // mutation the agent uses; the mutation still rejects any unproven consent.
+    // This path is strictly Lab-only and never targets a real conversation.
+    if(initialOrder && initialMessageId){
+      const candidate=await ctx.runQuery(internal.renter_bot_lab_order.__service_acceptedReplacementCandidate,{thread_id,
+        request_message_id:initialMessageId,lab_turn_id,lab_lease_token});
+      if(candidate?.request_message_id===initialMessageId){
+        const applied=await ctx.runMutation(internal.renter_bot_lab_order.__service_applyReplacementBasket,candidate);
+        if(applied.ok && applied.action_performed && !await recoverCommittedFailure("accepted_native_replacement",{
+          call_id:`lab-native-amendment:${initialMessageId}:replacement`,name:"applyAcceptedReplacementBasket",
+          args:{thread_id,request_message_id:initialMessageId},result:applied,
+        }))
+          return {status:"skipped",reason:"needs_human:committed_change_reconciliation"};
+      }
+      // A clear acceptance of one previously sent addition is also a
+      // transaction, not a new tool-selection problem for the language model.
+      // Quote, current stock, owner text, renter consent, and the active Lab
+      // turn are independently revalidated inside the atomic mutation.
+      const additionCandidate=await ctx.runQuery(internal.renter_bot_lab_order.__service_acceptedAdditionCandidate,{thread_id,
+        request_message_id:initialMessageId,lab_turn_id,lab_lease_token});
+      if(additionCandidate?.request_message_id===initialMessageId){
+        const applied=await ctx.runMutation(internal.renter_bot_lab_order.__service_applyAdditionBasket,additionCandidate);
+        if(applied.ok && applied.action_performed && !await recoverCommittedFailure("accepted_native_addition",{
+          call_id:`lab-native-amendment:${initialMessageId}:addition`,name:"applyAcceptedAdditionBasket",
+          args:{thread_id,request_message_id:initialMessageId},result:applied,
+        }))
+          return {status:"skipped",reason:"needs_human:committed_change_reconciliation"};
+      }
+    }
+    let generationDiagnosticStage: GenerationDiagnosticStage = "endpoint_configuration";
+    if(!nativeRecoveryReason) { // One canonical generation path for Lab and human-reviewed drafts.
       try {
-        const base = process.env.NOTIF_BASE_URL ?? "https://rental-manager-v2-nu.vercel.app";
-        const apiSecret = process.env.RENTER_BOT_API_SECRET;
-        if (!apiSecret) throw new Error("RENTER_BOT_API_SECRET is not configured");
-        const resp = await fetch(`${base}/api/renter-bot-draft`, {
+        const endpoint = renterBotDraftEndpoint(thread_id, {
+          ...process.env,
+          NOTIF_BASE_URL: process.env.NOTIF_BASE_URL ?? "https://rental-manager-v2-nu.vercel.app",
+        });
+        generationDiagnosticStage = "endpoint_request";
+        const resp = await fetch(endpoint.url, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${apiSecret}`,
+            Authorization: endpoint.authorization,
+            ...(endpoint.lab ? { "X-Renter-Bot-Lab": "true" } : {}),
           },
           body: JSON.stringify({
             thread_id,
+            pickup_area: pickupArea,
+            pickup_area_accepted: travelCompensation.pickupAreaAccepted,
+            ...(endpoint.lab && request_message_id ? {
+              request_message_id,
+              lab_turn_id,
+              lab_lease_token,
+            } : {}),
             ...(craft_override ? { craft_override } : {}),
             ...(model_override ? { model_override } : {}),
           }),
         });
         if (!resp.ok) {
+          generationDiagnosticStage = "response_body";
           const generation_error = await canonicalGenerationError(resp);
           console.warn("[generateDraft] canonical generation failed", generation_error);
-          if(!await recoverCommittedFailure(`canonical_generation_http_${resp.status}`)) {
+          if(!await recoverCommittedFailure(`canonical_generation_http_${resp.status}`,undefined,generation_error)) {
             if(generation_error.error_code==="invalid_model_output") {
               const reason="needs_human:invalid_model_output";
               const saved=await recordReview(reason,[{type:"INVALID_MODEL_OUTPUT",severity:"critical",action:"flagged",detail:"The model did not return a valid decision envelope. No generated reply was approved."}]);
-              return saved.ok ? {status:"skipped",reason,review:saved.review,generation_error,model_id:generation_error.model_id,cost_usd:generation_error.cost_usd} : {status:"skipped",reason:"stale_inbound",generation_error};
+              return saved.ok ? {status:"skipped",reason,review:saved.review,generation_error,model_id:generation_error.model_id,cost_usd:generation_error.cost_usd,
+                token_usage:generation_error.lab_trace?.token_usage,tool_stats:generation_error.lab_trace?.tool_stats} : {status:"skipped",reason:"stale_inbound",generation_error};
             }
             return { status: "skipped", reason: `canonical_generation_http_${resp.status}`, generation_error };
           }
         } else {
+        generationDiagnosticStage = "response_json";
         const j = (await resp.json()) as {
           draft?: string;
           model_id?: string;
@@ -683,8 +783,24 @@ export const generateDraft = action({
           replacement_value_comparisons?:DraftEvidence["replacement_value_comparisons"];
           budget_price_checks?:DraftEvidence["budget_price_checks"];
           rental_request?:DraftEvidence["rental_request"];
-          availabilityReceipts?: Array<{ item_name: string; start_date: string; end_date: string; requested_units: number; available: boolean | null; free_units: number | null; checked_at: number; call_id: string; kind?: string; owned?: boolean; new_inquiry?:true; identity_names?:string[]; basket?: StockReceipt["basket"] }>;
+          availabilityReceipts?: Array<{ item_name: string; start_date: string; end_date: string; requested_units: number; available: boolean | null; free_units: number | null; checked_at: number; call_id: string; kind?: string; owned?: boolean; new_inquiry?:true; identity_names?:string[]; basket?: StockReceipt["basket"]; quantity_basis?: {basis?:string} }>;
           stockRequest?: StockRequest;
+          listing_sources?: DraftEvidence["listing_sources"];
+          pickup_facts?: DraftEvidence["pickup_facts"];
+          camera_comparisons?: DraftEvidence["camera_comparisons"];
+          deliveryQuote?: {
+            fee_gbp: number;
+            account_slug: string;
+            thread_id: string;
+            basket_updated_at: number;
+            inventory_updated_at: number;
+            source: "db_cinema_weighted_checkout_v1";
+          };
+          deliveryCapability?: {
+            status: "pickup_only";
+            account_slug: string;
+            thread_id: string;
+          };
           factsClaimed?: unknown;
           owner_checks?: OwnerCheck[];
           needs_human?: boolean;
@@ -719,6 +835,7 @@ export const generateDraft = action({
             errors: number;
             /** `tool(args)` per call — what makes a call judgeable as removable. */
             queries?: string[];
+            calls?: Array<{ call_id?: string; name: string; args: unknown; result?: unknown; error: boolean }>;
           } | null;
           /** Convex round trips issued vs saved by the request-scoped memo. */
           hydration?: { queries: number; dedupedRoundTrips: number };
@@ -730,10 +847,16 @@ export const generateDraft = action({
             cost: number | null;
           } | null;
         };
+        generationDiagnosticStage = "response_processing";
         ownerChecks = j.owner_checks ?? [];
-        generationMeta = { model_id: j.model_id, draft_intent: j.intent, draft_stage: j.conversation_stage, cost_usd: j.tokenUsage?.cost ?? undefined, facts_claimed: normalizeClaimedFacts(j.factsClaimed) };
+        generationMeta = {
+          model_id: j.model_id, draft_intent: j.intent, draft_stage: j.conversation_stage,
+          cost_usd: j.tokenUsage?.cost ?? undefined, facts_claimed: normalizeClaimedFacts(j.factsClaimed),
+          tool_stats: j.toolStats, token_usage: j.tokenUsage,
+        };
         if (thread_id.startsWith("__probe__")) {generationMeta.diagnostic_candidate = j.diagnostic_candidate;generationMeta.native_quote_diagnostic=j.native_quote_diagnostic;}
         if (j.bookingContextTransitions?.length) {
+          generationDiagnosticStage = "context_revalidation";
           const amendedKey = amendedDraftContext(c.draft_context_key, thread_id, j.bookingContextTransitions);
           if (amendedKey === null) return { status: "skipped", reason: "stale_context", ...generationMeta };
           const fresh = await ctx.runQuery(internal.replyInbox.getThreadContext, { thread_id });
@@ -749,18 +872,23 @@ export const generateDraft = action({
         routePriceRequest = j.priceRequest;
         routeCommercialContext = j.commercialContext ? minimumRentalContext(c.rental_stage.stage,
           j.commercialContext.threshold_gbp, j.priceEvidence ?? [], j.priceRequest ?? {items:[]},j.selectedInquiryQuotes??[]) : undefined;
-        generationMeta.evidence = { rental_request:j.rental_request, booking_record:j.booking_record, stock_quotes:j.stock_quotes,replacement_value_comparisons:j.replacement_value_comparisons,budget_price_checks:j.budget_price_checks, recommendation_quotes: j.recommendation_quotes, camera_comparisons: verifiedSensorComparisons, rental_eligibility: { ineligible_items: [...new Set([...(c.fact_pack?.marketingItems ?? []), ...(j.marketingItems ?? [])].filter((n): n is string => typeof n === "string" && !!n))], source: "native_catalogue" }, commercial: routeCommercialContext, prices: routePriceEvidence, model_id: j.model_id ?? "unknown", stage: c.rental_stage.stage, cost_usd: j.tokenUsage?.cost ?? undefined, stock: (j.availabilityReceipts ?? []).filter((r) => typeof r.item_name === "string" && typeof r.start_date === "string" && typeof r.end_date === "string" && typeof r.requested_units === "number" && typeof r.checked_at === "number" && (typeof r.available === "boolean" || r.available === null) && (typeof r.free_units === "number" || r.free_units === null) && typeof r.call_id === "string").map((r) => ({ item: r.item_name, start_date: r.start_date, end_date: r.end_date, quantity: r.requested_units, available: r.available, free_units: r.free_units, checked_at: r.checked_at, call_id: r.call_id })) };
+        generationMeta.evidence = { rental_request:j.rental_request, booking_record:j.booking_record, stock_quotes:j.stock_quotes,replacement_value_comparisons:j.replacement_value_comparisons,budget_price_checks:j.budget_price_checks, listing_sources:j.listing_sources, pickup_facts:j.pickup_facts, recommendation_quotes: j.recommendation_quotes, camera_comparisons: j.camera_comparisons ?? [], rental_eligibility: { ineligible_items: [...new Set([...(c.fact_pack?.marketingItems ?? []), ...(j.marketingItems ?? [])].filter((n): n is string => typeof n === "string" && !!n))], source: "native_catalogue" }, commercial: routeCommercialContext, prices: routePriceEvidence, model_id: j.model_id ?? "unknown", stage: c.rental_stage.stage, cost_usd: j.tokenUsage?.cost ?? undefined, stock: (j.availabilityReceipts ?? []).filter((r) => typeof r.item_name === "string" && typeof r.start_date === "string" && typeof r.end_date === "string" && typeof r.requested_units === "number" && typeof r.checked_at === "number" && (typeof r.available === "boolean" || r.available === null) && (typeof r.free_units === "number" || r.free_units === null) && typeof r.call_id === "string").map((r) => ({ item: r.item_name, start_date: r.start_date, end_date: r.end_date, quantity: r.requested_units, available: r.available, free_units: r.free_units, checked_at: r.checked_at, call_id: r.call_id })) };
         generationMeta.evidence.stock_request = routeStockRequest;
         generationMeta.evidence.stock.forEach(receipt=>{
           const native=j.availabilityReceipts?.find(r=>r.call_id===receipt.call_id&&r.item_name===receipt.item);
           if(typeof native?.kind === "string")receipt.kind=native.kind;
           if(typeof native?.owned === "boolean")receipt.owned=native.owned;
+          if(native?.quantity_basis?.basis === "owner_lower_bound" || native?.quantity_basis?.basis === "owner_exact")receipt.quantity_basis=native.quantity_basis.basis;
           if(native?.new_inquiry===true)receipt.new_inquiry=true;
           if(Array.isArray(native?.identity_names) && native.identity_names.every(n=>typeof n==="string" && !!n.trim()))receipt.identity_names=native.identity_names;
           if(native?.basket && (typeof native.basket.available==="boolean" || native.basket.available===null)
             && Array.isArray(native.basket.items) && native.basket.items.length>0
             && native.basket.items.every(i=>typeof i.name==="string" && !!i.name && Number.isInteger(i.quantity) && i.quantity>0))receipt.basket=native.basket;
         });
+        if(routeStockRequest){
+          routeStockRequest=stockRequestWithVerifiedQuoteItems(routeStockRequest,generationMeta.evidence.stock_quotes??[],generationMeta.evidence.stock);
+          generationMeta.evidence.stock_request=routeStockRequest;
+        }
         if (j.needs_human) {
           const reason = `needs_human:${j.needs_human_reason ?? "unknown"}`;
           const saved = await recordReview(reason, [], generationMeta.evidence);
@@ -789,6 +917,33 @@ export const generateDraft = action({
           routeMarketingItems = j.marketingItems ?? [];
           routeOfferedPrices = j.offeredPrices ?? [];
           routeBookingModified = j.bookingModified === true;
+          if (
+            thread_id.startsWith("__probe__") &&
+            j.deliveryCapability?.status === "pickup_only" &&
+            j.deliveryCapability.account_slug === c.account_slug &&
+            j.deliveryCapability.thread_id === thread_id
+          ) routeDeliveryCapability = "pickup_only";
+          if (
+            !routeBookingModified &&
+            thread_id.startsWith("__probe__") &&
+            j.deliveryQuote?.thread_id === thread_id &&
+            j.deliveryQuote.account_slug === c.account_slug &&
+            j.deliveryQuote.source === "db_cinema_weighted_checkout_v1" &&
+            Number.isSafeInteger(j.deliveryQuote.fee_gbp)
+          ) {
+            generationDiagnosticStage = "delivery_verification";
+            const currentDeliverySpecs = await ctx.runQuery(
+              internal.renter_bot_tools.__service_deliverySpecs,
+              { thread_id },
+            );
+            if (
+              currentDeliverySpecs.ok &&
+              currentDeliverySpecs.basket_updated_at === j.deliveryQuote.basket_updated_at &&
+              currentDeliverySpecs.inventory_updated_at === j.deliveryQuote.inventory_updated_at
+            ) {
+              routeDeliveryFeeGbp = j.deliveryQuote.fee_gbp;
+            }
+          }
           routeHasPairingData = j.hasPairingData === true;
           routeGrounded = j.groundedDuringTurn ?? {};
         // Surface tool telemetry through CONVEX logs. The route's own
@@ -812,6 +967,7 @@ export const generateDraft = action({
           );
         if (j.toolStats?.queries?.length)
           console.log(`[generateDraft] toolQueries ${JSON.stringify(j.toolStats.queries)}`);
+          generationDiagnosticStage = "generation_telemetry";
           // Surface token/cache accounting so prompt-caching is observable
           // end-to-end rather than assumed (it fails silently otherwise).
           if (j.tokenUsage?.prompt != null) {
@@ -827,9 +983,17 @@ export const generateDraft = action({
         }
       } catch (error) {
         const kind = error instanceof Error ? error.name.replace(/[^a-zA-Z0-9_]/g, "").toLowerCase() : "unknown";
-        console.warn(`[generateDraft] canonical generation failed (${kind})`);
-        if(!await recoverCommittedFailure(`canonical_generation_error_${kind}`))
-          return { status: "skipped", reason: `canonical_generation_error_${kind}` };
+        const reason = `canonical_generation_error_${kind}`;
+        const generation_error = canonicalGenerationException(error, "agent", 500, generationDiagnosticStage);
+        console.warn(`[generateDraft] canonical generation failed (${kind})`, {
+          error_code: generation_error.error_code,
+          diagnostic_stage: generation_error.diagnostic_stage,
+          upstream_status: generation_error.upstream_status,
+          failure_hint: generation_error.failure_hint,
+          error_frames: generation_error.error_frames,
+        });
+        if(!await recoverCommittedFailure(reason,undefined,generation_error))
+          return { status: "skipped", reason, generation_error };
       }
     }
 
@@ -883,6 +1047,9 @@ export const generateDraft = action({
       }
     }
 
+    if (thread_id.startsWith("__probe__") && routePriceEvidence?.length)
+      checkedDraft = discloseReplacementSource(checkedDraft, routePriceEvidence);
+
     // ── Output policing (Phase 1 guard) ──────────────────────────
     // Port of the V1 FILTER + CONTRACT layers: auto-clean unambiguous garbage
     // (internal leaks, leaked reasoning, "Hygglo", timestamps, markdown, Leo/
@@ -892,13 +1059,18 @@ export const generateDraft = action({
     const guardCandidate = thread_id.startsWith("__probe__") ? { guard_candidate: checkedDraft } : {};
     const profiles = equipmentClaimsNeedProfiles(checkedDraft)
       ? await ctx.runQuery(internal.renter_bot_tools.__service_get_verified_equipment_profiles, {}) : {cameras:[],lenses:[]};
+    const pickupReason = verifiedPickupReasonForSingleListing(
+      generationMeta.evidence?.listing_sources,
+      generationMeta.evidence?.pickup_facts,
+      c.account_slug,
+    );
     const guardOptions: Parameters<typeof guardDraft>[1] = {
       catalogueReadinessEvidence: ownerChecks.length && unsupportedCatalogueReadinessClaims(checkedDraft,[]).length ? await ctx.runQuery(internal.renter_bot_owner_checks.readinessEvidence,{checks:ownerChecks}) : [],
       cameraEvidence:profiles.cameras,lensEvidence:profiles.lenses,
       bookingRecord:generationMeta.evidence?.booking_record,
       replacementValueComparisons:generationMeta.evidence?.replacement_value_comparisons,
       budgetPriceChecks:generationMeta.evidence?.budget_price_checks,
-      newInquiry:generationMeta.evidence?.rental_request?.kind==="inquiry"||generationMeta.evidence?.stock_quotes?.some(q=>q.new_inquiry)||generationMeta.evidence?.stock.some(r=>r.new_inquiry),
+      newInquiry:hasVerifiedNewInquiryContext(generationMeta.evidence),
       stockEvidence: routeStockRequest ? generationMeta.evidence?.stock ?? [] : undefined,
       stockRequest: routeStockRequest,
       priceEvidence: routePriceEvidence,
@@ -910,6 +1082,16 @@ export const generateDraft = action({
       account: c.account_slug ?? undefined,
       stage: guardStage,
       pickupWindows: c.pickup_windows ?? undefined,
+      deliveryCapability: routeDeliveryCapability,
+      pickupArea,
+      pickupReason,
+      pickupAddress,
+      pickupConfirmed,
+      rentalChargeGbp: verifiedRentalChargeGbp({
+        rentalChargeGbp,
+        priceEvidence: routePriceEvidence,
+        priceRequest: routePriceRequest,
+      }),
       pickupPrivacySources:c.pickup_privacy_sources,
       rentalPermissions:c.rental_stage,
       firstPerson: renterAccountVoice(c.account_slug).firstPerson,
@@ -937,7 +1119,7 @@ export const generateDraft = action({
       groundedDuringTurn: routeGrounded,
       bookingModified: routeBookingModified,
       hasPairingData: routeHasPairingData,
-      factPack: c.fact_pack || listingFacts.some((f) => f.daily_price != null) || freshInquiryItems.length || noKitItems.length || routeOfferedPrices.length
+      factPack: c.fact_pack || listingFacts.some((f) => f.daily_price != null) || freshInquiryItems.length || noKitItems.length || routeKitEvidence.length || routeOfferedPrices.length || routeDeliveryFeeGbp != null
         ? {
             // Merge the REAL listing prices in so the guard treats a correct £70
             // quote as valid (the generic catalog would flag it vs its £40 range).
@@ -953,7 +1135,8 @@ export const generateDraft = action({
             pricing:
               listingFacts.some((f) => f.daily_price != null) ||
               freshInquiryItems.length ||
-              routeOfferedPrices.length
+              routeOfferedPrices.length ||
+              routeDeliveryFeeGbp != null
               ? {
                   itemPrices: [
                     ...listingFacts
@@ -967,6 +1150,7 @@ export const generateDraft = action({
                   // these the guard flags the bot for quoting a number we
                   // supplied. See route.ts `offeredPrices`.
                   offeredPrices: routeOfferedPrices,
+                  deliveryFeeGbp: routeDeliveryFeeGbp,
                 }
               : undefined,
             verifiedListingItem: c.fact_pack?.verifiedListingItem,
@@ -989,7 +1173,7 @@ export const generateDraft = action({
           .map((r) => ({ name: r.item, available: r.available as boolean, quantity: r.quantity, free_units: r.free_units })),
       } : undefined,
     };
-    let guard = guardDraft(checkedDraft, guardOptions);
+    let guard = guardFinalDraft(checkedDraft, guardOptions);
     // Hard backstop for ANY unresolved critical-severity guardDraft flag.
     // Live-reproduced repeatedly on a bare first-contact "is X available":
     // UNGROUNDED_AVAILABILITY + UNGROUNDED_PRICE (confident "not available" +
@@ -1028,9 +1212,33 @@ export const generateDraft = action({
         if (recovered.text.trim() && !recovered.flags.some(f => f.action === "flagged" && f.severity === "critical")) {
           recovered.flags.push({ type: "AMENDMENT_CONFIRMATION_RECOVERED", severity: "medium", action: "rewritten",
             detail: `Confirmed the stored Native ${confirmation.action} after rejecting ${unresolvedCriticalFlags.map(f => f.type).join(", ")}. Original candidate: ${checkedDraft}` });
-          if(generationMeta.evidence)generationMeta.evidence.prices=confirmation.prices;
+          if(generationMeta.evidence){generationMeta.evidence.prices=confirmation.prices;generationMeta.evidence.stock_request=confirmation.request;}
           guard = recovered;
           unresolvedCriticalFlags = [];
+        }
+      }
+    }
+    // When a free-form comparison is rejected, a single narrow swap/price
+    // request can still be answered from the exact Native quote. Recheck the
+    // basket and physical identities immediately before rendering it. Never
+    // discard other questions or use this for real chats.
+    if(unresolvedCriticalFlags.length && thread_id.startsWith("__probe__") && initialOrder && !amendmentTransitions.length && routePriceEvidence && c.last_message_id &&
+      unresolvedCriticalFlags.every(f=>["PRICE_HALLUCINATION","KIT_HALLUCINATION","UNGROUNDED_AVAILABILITY"].includes(f.type))){
+      const fallback=replacementQuoteFallback({message:lastRenter,prices:routePriceEvidence,contextKey:initialContextKey,epoch:c.draft_epoch,messageId:c.last_message_id});
+      if(fallback){
+        const p=fallback.proposal;
+        const fresh=await ctx.runQuery(internal.replyInbox.getThreadContext,{thread_id});
+        if(fresh.last_message_id===c.last_message_id && fresh.draft_epoch===c.draft_epoch && fresh.draft_context_key===initialContextKey){
+          const quote=await ctx.runQuery(internal.renter_bot_lab_order.__service_quoteReplacementBasket,{thread_id,items:p.items,
+            replace_product_id:p.removed_listings[0].product_id,replace_quantity:p.removed_listings[0].qty});
+          if(quote.ok && "quote" in quote && quote.quote.total_gbp===p.total_gbp && quote.base_quote.total_gbp===p.base_total_gbp &&
+            quote.quote.start_date===p.start_date && quote.quote.end_date===p.end_date && quote.physical_identity_key===p.physical_identity_key && quote.base_physical_identity_key===p.base_physical_identity_key){
+            const recovered=guardDraft(fallback.text,guardOptions);
+            if(recovered.text.trim() && !recovered.flags.some(f=>f.severity==="critical"&&f.action==="flagged")){
+              recovered.flags.push({type:"NATIVE_REPLACEMENT_QUOTE_RENDERED",severity:"medium",action:"rewritten",detail:"Rendered the freshly checked replacement quote after rejecting an unsupported comparison."});
+              guard=recovered;unresolvedCriticalFlags=[];
+            }
+          }
         }
       }
     }
@@ -1075,6 +1283,7 @@ export const generateDraft = action({
       status: "ok",
       for_message_id: c.last_message_id,
       draft: finalDraft,
+      verified_delivery_fee_gbp: routeDeliveryFeeGbp ?? undefined,
       confidence: guard.confidence,
       flags: guard.flags,
       ...generationMeta,

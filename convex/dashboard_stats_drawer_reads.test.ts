@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("./auth", () => ({ authComponent: { safeGetAuthUser: vi.fn() } }));
 
-import { getStatsDrawerData, getRentalHeadlineStats } from "./dashboard";
+import { getActiveVerificationStates, getStatsDrawerData, getRentalHeadlineStats } from "./dashboard";
 import * as headlineOrder from "./lib/confirmed_headline_order";
 import { confirmedForDemandWindow } from "./lib/missed_revenue";
 
@@ -85,6 +85,86 @@ function makeEmptyContext(reservationRows: any[] = [], insuranceClaimRows: any[]
   };
   return { ctx: { db } as any, reservationReads, collectedReads };
 }
+
+describe("cached verification rows in Active Rentals", () => {
+  const pending = {
+    account_slug: "dbcinema_web",
+    status: "pending_review",
+    booking_status: "pending_verification",
+    order_step: "VERIFIED",
+  };
+  const resolve = (rows: Record<string, unknown>, reservationIds: string[], accountSlug: string | null = "dbcinema_web") => {
+    const get = vi.fn(async (id: string) => rows[id] ?? null);
+    const result = (getActiveVerificationStates as any)._handler({ db: { get } }, { accountSlug, reservationIds });
+    return { get, result };
+  };
+
+  it("uses the current booking lifecycle and preserves every live verification path", async () => {
+    const rows = {
+      replied: { ...pending, last_sender: "owner" },
+      resubmit: { ...pending, site_verification: { status: "requires_input" } },
+      review: { ...pending, site_verification: { status: "manual_review" } },
+      documents_approved: { ...pending, site_verification: { status: "verified", documentsApproved: true, approved: false } },
+      legacy: { ...pending, booking_status: undefined },
+      cancelled: { ...pending, status: "cancelled", booking_status: "cancelled" },
+      confirmed: { ...pending, status: "confirmed", booking_status: "confirmed" },
+      completed: { ...pending, status: "completed", booking_status: "returned" },
+      obsolete: { ...pending, is_obsolete: true },
+      failed: { ...pending, order_step: "VERIFICATION_FAILED" },
+      site_cancelled: { ...pending, booking_status: "cancelled" },
+      other_account: { ...pending, account_slug: "leo", booking_status: "pending_review" },
+    };
+    const expected = ["cancelled", "confirmed", "completed", "obsolete", "failed", "site_cancelled", "other_account", "deleted"];
+    const { get, result } = resolve(rows, [...Object.keys(rows), "deleted", "cancelled", "replied"]);
+    expect((await result).filter((row: any) => !row.pending).map((row: any) => row.reservationId)).toEqual(expected);
+    expect(get).toHaveBeenCalledTimes(Object.keys(rows).length + 1);
+    await expect(resolve(rows, ["other_account", "cancelled"], null).result).resolves.toEqual([
+      { reservationId: "other_account", pending: true, website: null },
+      { reservationId: "cancelled", pending: false },
+    ]);
+  });
+
+  it("refreshes the physical kit and clears it after release while the booking is still pending", async () => {
+    const booking = {
+      ...pending,
+      site_item_windows: [{ item_id: "fx3", qty: 2, start: Date.UTC(2035, 0, 1, 10), end: Date.UTC(2035, 0, 2, 18) }],
+      expanded_items: [{ item_id: "fx3", item_name_canonical: "Sony FX3", qty: 2 }],
+      image_hints: [{ item_name: "Sony FX3", image_url: "/fx3.jpg", source: "manual_override" }],
+      site_verification: { status: "requires_input", approved: false, documentsApproved: false, sessionId: "private-fixture" },
+    };
+    const held = await resolve({ booking }, ["booking"]).result;
+    expect(held).toMatchObject([{
+      reservationId: "booking", pending: true,
+      website: {
+        items: ["Sony FX3"], item_names_summary: "Sony FX3 ×2", photo_url: "/fx3.jpg",
+        site_verification: { status: "requires_input", documentsApproved: false, approved: false },
+      },
+    }]);
+    expect(held[0].website.site_verification).not.toHaveProperty("sessionId");
+
+    const released = { ...booking, site_item_windows: [], site_verification: { ...booking.site_verification, status: "rejected" } };
+    await expect(resolve({ booking: released }, ["booking"]).result).resolves.toEqual([{
+      reservationId: "booking", pending: true,
+      website: {
+        authoritative_website_kit: true, items: [], item_names_summary: "No equipment reserved",
+        item_image_tiles: [], item_tiles: [], extra_text_items: [], photo_url: null, master_image_url: null,
+        pickup_date: null, pickup_method: null, pickup_time: null,
+        return_date: null, return_method: null, return_time: null, website_handover_period_count: 0,
+        site_verification: { status: "rejected", documentsApproved: false, approved: false },
+      },
+    }]);
+  });
+
+  it("bounds its point reads to the active drawer's 30 rows", async () => {
+    const ids = Array.from({ length: 30 }, (_, index) => String(index));
+    const maximum = resolve({}, ids);
+    await expect(maximum.result).resolves.toEqual(ids.map((reservationId) => ({ reservationId, pending: false })));
+    expect(maximum.get).toHaveBeenCalledTimes(30);
+    const overLimit = resolve({}, [...ids, "overflow"]);
+    await expect(overLimit.result).rejects.toThrow("Too many Active Rentals verification rows");
+    expect(overLimit.get).not.toHaveBeenCalled();
+  });
+});
 
 describe("getStatsDrawerData reservation read sharing", () => {
   it.each([null, "dbcinema"] as const)("reads each %s reservation once by its effective date", async (accountSlug) => {
@@ -257,18 +337,132 @@ describe("missed-revenue capacity reservation reads", () => {
 
 
 describe("actual headline handler reuses confirmed pickup rows", () => {
+  it("keeps exact website handover endpoints consistent across live and cached Active Rentals", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-25T12:00:00Z"));
+    try {
+      const row = {
+        _id: "website-differing-clocks", hygglo_order_id: "website-periods", _creationTime: 1,
+        status: "confirmed", booking_status: "confirmed", order_step: "BOOKED_AFTER_VERIFIED", account_slug: "dbcinema_web",
+        start_date: "2026-12-12", end_date: "2026-12-16", pickup_date: "2026-12-12", return_date: "2026-12-16",
+        pickup_time: "15:00", return_time: "18:00", pickup_method: "delivery", return_method: "collection",
+        items: [{ item_name: "Sony FX3", qty: 1 }, { item_name: "GM Lens", qty: 1 }],
+        expanded_items: [
+          { item_id: "camera", item_name_canonical: "Sony FX3", qty: 1 },
+          { item_id: "lens", item_name_canonical: "GM Lens", qty: 1 },
+        ],
+        site_item_windows: [
+          { item_id: "camera", qty: 1, start: Date.UTC(2026, 11, 12), end: Date.UTC(2026, 11, 13), pickupTime: "09:00", returnTime: "18:00" },
+          { item_id: "lens", qty: 1, start: Date.UTC(2026, 11, 15), end: Date.UTC(2026, 11, 16), pickupTime: "15:00", returnTime: "21:00" },
+        ],
+      };
+      const expected = {
+        pickup_date: "2026-12-12", pickup_time: "09:00", return_date: "2026-12-16", return_time: "21:00",
+        pickup_method: "delivery", return_method: "collection", website_handover_period_count: 2,
+      };
+      const displayedRows = async (booking: any) => {
+        const { ctx } = makeEmptyContext([booking]);
+        const headline = await (getRentalHeadlineStats as any)._handler(ctx, { accountSlug: null });
+        const snapshot = await (getStatsDrawerData as any)._handler(ctx, { accountSlug: null, _bypassMv: true });
+        return [headline.active.rentals[0], snapshot.active.rentals[0]];
+      };
+      for (const displayed of await displayedRows(row)) expect(displayed).toMatchObject(expected);
+
+      const unknownEndpoint = {
+        ...row,
+        site_item_windows: [...row.site_item_windows, { ...row.site_item_windows[1], item_id: "lights", returnTime: null }],
+      };
+      for (const displayed of await displayedRows(unknownEndpoint)) {
+        expect(displayed).toMatchObject({ ...expected, website_handover_period_count: 3, return_time: null });
+      }
+      for (const displayed of await displayedRows({ ...row, site_item_windows: undefined })) {
+        expect(displayed).toMatchObject({ ...expected, website_handover_period_count: null, pickup_time: "15:00", return_time: "18:00" });
+      }
+      for (const displayed of await displayedRows({ ...row, account_slug: "leo", site_item_windows: undefined })) {
+        expect(displayed).toMatchObject({ pickup_time: "15:00", return_time: "18:00" });
+        expect(displayed).not.toHaveProperty("website_handover_period_count");
+      }
+
+      const pending = { ...row, status: "pending_review", booking_status: "pending_verification", order_step: "VERIFIED" };
+      const { ctx } = makeEmptyContext([pending]);
+      const snapshot = await (getStatsDrawerData as any)._handler(ctx, { accountSlug: null, _bypassMv: true });
+      expect(snapshot.active.rentals[0]).toMatchObject({ ...expected, kind: "pending" });
+      ctx.db.get = async () => pending;
+      const refresh = () => (getActiveVerificationStates as any)._handler(ctx, { accountSlug: "dbcinema_web", reservationIds: [pending._id] });
+      expect(await refresh()).toMatchObject([{ pending: true, website: expected }]);
+      pending.site_item_windows = [];
+      expect(await refresh()).toMatchObject([{ pending: true, website: { ...expected, website_handover_period_count: 0, pickup_time: null, return_time: null } }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses the physical website kit and handover methods in live and snapshot drawers", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-25T12:00:00Z"));
+    try {
+      const start = Date.UTC(2026, 11, 12);
+      const end = Date.UTC(2026, 11, 13);
+      const context = makeEmptyContext([{
+        _id: "web-kit", hygglo_order_id: "website-kit", _creationTime: 1, status: "confirmed",
+        booking_status: "confirmed", order_step: "BOOKED_AFTER_VERIFIED", account_slug: "dbcinema_web",
+        start_date: "2026-12-12", end_date: "2026-12-13", pickup_date: "2026-12-12",
+        pickup_time: "09:00", return_time: "18:00", pickup_method: "delivery", return_method: "collection",
+        items: [{ item_name: "Sony FX3", qty: 2 }, { item_name: "GM Lens", qty: 1 }, { item_name: "Tripod", qty: 1 }],
+        hygglo_items: [{ product_id: 42, name: "Tripod", qty: 1, image_url: "https://media.example/tripod.jpg", type: "item" }],
+        expanded_items: [
+          { item_id: "camera", item_name_canonical: "Sony FX3", qty: 2 },
+          { item_id: "lens", item_name_canonical: "GM Lens", qty: 1 },
+          { item_id: "tripod", item_name_canonical: "Tripod", qty: 1 },
+        ],
+        site_item_windows: [
+          { item_id: "camera", qty: 2, start, end },
+          { item_id: "lens", qty: 1, start, end },
+          { item_id: "tripod", qty: 1, start, end },
+        ],
+        image_hints: [
+          { item_name: "Sony FX3", image_url: "https://media.example/camera.jpg", source: "manual_override" },
+          { item_name: "GM Lens", image_url: "https://media.example/lens.jpg", source: "manual_override" },
+        ],
+      }]);
+      const headline = await (getRentalHeadlineStats as any)._handler(context.ctx, { accountSlug: null });
+      const snapshot = await (getStatsDrawerData as any)._handler(context.ctx, { accountSlug: null, _bypassMv: true });
+      for (const drawer of [headline.active.rentals, snapshot.active.rentals]) {
+        expect(drawer).toHaveLength(1);
+        expect(drawer[0]).toMatchObject({
+          authoritative_website_kit: true,
+          pickup_method: "delivery", return_method: "collection",
+          pickup_time: "09:00", return_time: "18:00",
+          item_names_summary: "Sony FX3 ×2, GM Lens, Tripod",
+          item_image_tiles: [
+            { name: "Sony FX3", image_url: "https://media.example/camera.jpg", qty: 2 },
+            { name: "GM Lens", image_url: "https://media.example/lens.jpg", qty: 1 },
+          ],
+          extra_text_items: ["Tripod"],
+        });
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("includes paid website bookings in the month they were paid, even when hire dates are later", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-25T12:00:00Z"));
     try {
       const context = makeEmptyContext([
-        { _id: "web-paid", _creationTime: 1, status: "pending_review", booking_status: "confirmed", account_slug: "dbcinema_web", start_date: "2026-12-12", end_date: "2026-12-13", pickup_date: "2026-12-12", revenue_date: "2026-11-19", net_to_owner_gbp: 925.96, items: [] },
+        { _id: "web-paid", hygglo_order_id: "website-order-1", _creationTime: 1, status: "pending_review", booking_status: "pending_verification", account_slug: "dbcinema_web", start_date: "2026-12-12", end_date: "2026-12-13", pickup_date: "2026-12-12", revenue_date: "2026-11-19", net_to_owner_gbp: 925.96, site_rental_revenue: { complete: true, cashPence: 92596, creditPence: 10000 }, items: [] },
+        { _id: "web-cancelled", hygglo_order_id: "website-order-2", _creationTime: 2, status: "cancelled", is_obsolete: true, booking_status: "cancelled", account_slug: "dbcinema_web", start_date: "2026-12-12", end_date: "2026-12-13", revenue_date: "2026-11-19", net_to_owner_gbp: 74.04, site_rental_revenue: { complete: true, cashPence: 7404, creditPence: 0 }, items: [] },
+        { _id: "web-undated", _creationTime: 3, status: "completed", booking_status: "returned", account_slug: "dbcinema_web", start_date: "2026-11-24", end_date: "2026-11-24", net_to_owner_gbp: 1000, site_rental_revenue: { complete: true, cashPence: 100000, creditPence: 0 }, items: [] },
       ]);
       const result = await (getRentalHeadlineStats as any)._handler(context.ctx, { accountSlug: null });
-      expect(result.monthly.confirmed_revenue).toBe(925.96);
+      expect(result.monthly.confirmed_revenue).toBe(1000);
+      const drawer = await (getStatsDrawerData as any)._handler(context.ctx, { accountSlug: null, _bypassMv: true });
+      expect(drawer.monthly.confirmed_revenue).toBe(1000);
+      expect(drawer.confirmed.daily_breakdown.find((bucket: any) => bucket.date === "2026-11-19").revenue).toBe(1000);
       expect(context.reservationReads.some(({ index, filters }) => index === "by_account_revenue_date" &&
         filters.account_slug?.some(({ value }) => value === "dbcinema_web") &&
-        filters.revenue_date?.some(({ op, value }) => op === "gte" && value === "2026-11-01"))).toBe(true);
+        filters.revenue_date?.some(({ op, value }) => op === "gte" && value === "2026-08-01"))).toBe(true);
     } finally {
       vi.useRealTimers();
     }

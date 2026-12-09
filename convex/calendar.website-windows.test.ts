@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("./auth", () => ({ authComponent: { safeGetAuthUser: vi.fn(async () => null) } }));
 import { computeStripLive, computeWeeklyLive, getGanttWeek, getCalendarStrip, getWeeklyCalendar, getItemAvailabilityForChat, searchCalendarInventory } from "./calendar";
+import { getNextRentals } from "./dashboard";
 import { computeViews } from "./mv/calendar";
 import { websiteCalendarPeriods } from "./lib/reservations/itemUnits";
 const ms = (day: string) => Date.parse(`${day}T00:00:00Z`);
@@ -39,12 +40,72 @@ describe("saved website calendar windows",()=>{
   expect(result.days[2].reservations).toEqual([]);expect(result.days[3].reservations).toEqual([]);
   expect(result.days[6].reservations.map(r=>r.returnTime)).toEqual([null,"19:00"]);expect(result.days[6].reservations.flatMap(r=>r.items).map(i=>i.qty)).toEqual([1,1]);
  });
+ it("shows a website interim handover in Next Rentals with the calendar's times and partial quantities", async () => {
+  vi.setSystemTime(new Date("2026-10-05T07:00:00Z"));
+  const row = {
+   ...booking, pickup_date: booking.start_date, return_date: booking.end_date,
+   pickup_method: "delivery", return_method: "collection",
+   expanded_items: [
+    { item_id: "camera", item_name_canonical: "Sony FX3", qty: 2 },
+    { item_id: "lens", item_name_canonical: "Canon 50mm", qty: 1 },
+   ],
+  };
+  const pending = { ...row, _id: "pending-web-rental", status: "pending_review", booking_status: "pending_verification" };
+  const read = (day: "today" | "tomorrow") => (getNextRentals as any)._handler(context([row, pending]), { accountSlug: "dbcinema_web", day });
+  const [today, tomorrow, strip] = await Promise.all([
+   read("today"), read("tomorrow"), computeStripLive(context([row]), { accountSlug: "dbcinema_web", startDate: "2026-10-05", days: 2 }),
+  ]);
+  const [pickup] = today.pickups;
+  const [returned] = tomorrow.unpairedReturns;
+  expect(today.pickups).toHaveLength(1);
+  expect(tomorrow.unpairedReturns).toHaveLength(1);
+  expect(pickup).toMatchObject({ pickup_date: "2026-10-05", pickup_time: strip[0].pickups[0].pickupTime, pickup_method: "delivery" });
+  expect(returned).toMatchObject({ return_date: "2026-10-06", return_time: strip[1].returns[0].returnTime, return_method: "collection" });
+  for (const event of [pickup, returned]) {
+   expect(event.reservation_id).toBe(row.hygglo_order_id);
+   expect(event.item_tiles).toMatchObject([{ name: "Sony FX3", qty: 2 }, { name: "Canon 50mm", qty: 1 }]);
+  }
+  expect(pickup.event_key).not.toBe(returned.event_key);
+ });
+
+ it("keeps independent events from the same booking and excludes unknown return clocks from proximity pairing", async () => {
+  vi.setSystemTime(new Date("2026-10-05T07:00:00Z"));
+  const day = "2026-10-05";
+  const row = {
+   ...booking, start_date: day, end_date: day, pickup_method: "collection", return_method: "delivery",
+   expanded_items: [
+    { item_id: "camera", item_name_canonical: "Sony FX3", qty: 2 },
+    { item_id: "lens", item_name_canonical: "Canon 50mm", qty: 1 },
+   ],
+   site_item_windows: [window("camera", day, day, "10:00", 2), { ...window("lens", day, day, null), pickupTime: "14:00" }],
+  };
+  const response = await (getNextRentals as any)._handler(context([row]), { accountSlug: null, day: "today" });
+  expect(response.pickups).toMatchObject([
+   { pickup_time: "09:00", item_tiles: [{ name: "Sony FX3", qty: 2 }], concurrent_returns: [{ return_time: "10:00" }] },
+   { pickup_time: "14:00", item_tiles: [{ name: "Canon 50mm", qty: 1 }], concurrent_returns: [] },
+  ]);
+  expect(response.unpairedReturns).toMatchObject([{ return_time: null, item_tiles: [{ name: "Canon 50mm", qty: 1 }] }]);
+  const events = [...response.pickups, ...response.pickups[0].concurrent_returns, ...response.unpairedReturns];
+  expect(events.every(event => event.reservation_id === row.hygglo_order_id)).toBe(true);
+  expect(new Set(events.map(event => event.event_key)).size).toBe(4);
+ });
  it("draws independent Gantt bars with original action IDs and period-specific thumbnails",async()=>{
   const result=await (getGanttWeek as any)._handler(context(),{accountSlug:"dbcinema_web",weekStartIso:"2026-10-05"});
   const camera=result.items.find((i:any)=>i.item_id==="camera");const lens=result.items.find((i:any)=>i.item_id==="lens");
   expect(camera.blocks).toHaveLength(2);expect(camera.blocks.map((b:any)=>b.qty)).toEqual([2,1]);expect(camera.blocks.map((b:any)=>[b.start_date,b.return_date,b.return_time])).toEqual([["2026-10-05","2026-10-06","12:00"],["2026-10-09","2026-10-11",null]]);
   expect(lens.blocks[1].return_time).toBe("19:00");expect(camera.blocks[0].logical_group_id).toBe(lens.blocks[0].logical_group_id);expect(camera.blocks[1].logical_group_id).not.toBe(lens.blocks[1].logical_group_id);
   expect(camera.blocks.every((b:any)=>b.reservation_id===booking._id && b.set_tiles===null)).toBe(true);
+ });
+ it.each(["unknown", "collection", "delivery"])("keeps a website return method of %s distinct in every calendar view", async returnMethod => {
+  const ctx = context([{ ...booking, pickup_method: "delivery", return_method: returnMethod }]);
+  const strip = await computeStripLive(ctx, { accountSlug: "dbcinema_web", startDate: "2026-10-05", days: 7 });
+  const week = await computeWeeklyLive(ctx, { accountSlug: "dbcinema_web", weekStartDate: "2026-10-05" });
+  const gantt = await (getGanttWeek as any)._handler(ctx, { accountSlug: "dbcinema_web", weekStartIso: "2026-10-05" });
+  expect(strip[1].returns[0]).toMatchObject({ pickupMethod: "delivery", returnMethod });
+  expect(week.days[6].reservations[0]).toMatchObject({ pickupMethod: "delivery", returnMethod });
+  const blocks = gantt.items.flatMap((item: any) => item.blocks);
+  expect(blocks).toHaveLength(4);
+  for (const block of blocks) expect(block).toMatchObject({ pickup_method: "delivery", return_method: returnMethod });
  });
  it("loads Gantt listing images by the product keys present in the requested week",async()=>{
   const rental={...booking,_id:"gantt-image-rental",site_item_windows:undefined};

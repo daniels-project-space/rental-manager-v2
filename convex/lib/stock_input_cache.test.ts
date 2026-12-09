@@ -6,6 +6,7 @@ import { STOCK_INPUT_KEY, stockStaticTables, captureStockInputs, loadStockInputC
 import { cacheByteDigest, cacheValueDigest, canonicalCacheJson, packCacheValue } from "./lossless_cache_codec";
 import { loadReservationsForStockWindow, loadStockSources } from "./renter_stock";
 import { patchStockInput, insertStockInput, deleteStockInput } from "./stock_input_writes";
+import { insertOnlineListing } from "./stock_listing_writes";
 import { patchRevenueReservation, insertRevenueReservation } from "./reservation_revenue";
 import { publish, failed, enable, reset } from "../stock_input_cache_admin";
 
@@ -66,6 +67,22 @@ describe("atomic stock input cache", () => {
   it("does not rebuild unchanged input values", async () => {
     const f = fixture(); await ready(f); await patchStockInput(f.ctx, "item" as never, { qty: 2 });
     expect(f.tables.stock_input_cache_state[0].revision).toBe(1); expect(f.scheduled).toHaveLength(0);
+  });
+  it("invalidates the enabled stock snapshot before the first listing for a product is inserted", async () => {
+    const f = fixture();
+    await ready(f);
+    const id = await insertOnlineListing(f.ctx, {
+      account_slug: "dbcinema",
+      product_id: 42,
+      name: "Tripod kit",
+      is_published: true,
+      description: "Includes a tripod",
+      updated_at: 1,
+    });
+
+    expect(f.writes.map(write => write.table)).toEqual(["stock_input_cache_state", "online_listings"]);
+    expect(f.tables.online_listings[0]._id).toBe(id);
+    expect(await loadStockInputCache(f.ctx)).toBeNull();
   });
   it("tracks active reservation clocks without mixing Lab namespaces", async () => {
     const f = fixture(); await ready(f); await patchRevenueReservation(f.ctx, "booking" as never, { last_polled_at: 123 });

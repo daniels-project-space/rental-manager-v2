@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("./auth",()=>({authComponent:{registerRoutes:vi.fn(),safeGetAuthUser:vi.fn()},createAuth:vi.fn()}));
-import { __service_catalogueForStorefront, upsertProductsBatch } from "./hygglo_products";
+import { __service_catalogueForStorefront, revokeStorefrontSubstitutionRule, saveStorefrontSubstitutionReview, storefrontSubstitutionReview, storefrontSubstitutionStock, upsertProductsBatch } from "./hygglo_products";
 import { loadListingInventory } from "./lib/listing_inventory";
 import { loadStockSources, stockForItem } from "./lib/renter_stock";
 import { __service_listActiveForStorefront } from "./reservations";
@@ -23,6 +23,66 @@ it("does not publish partial or unowned fallbacks as confirmed packing",async()=
  expect(row.stockMapping.inventoryFacts).toMatchObject({contents:[],optionalContents:[],reviewRequired:true,owned:false});
 });
 describe("actual canonical website kit snapshot and stock feed",()=>{
+ function tripodKit() {
+  const f = fixture();
+  const tripod = { _id: "tripod", name_canonical: "Small rig tripod", kind: "support", qty: 3,
+    status: "active", is_marketing_only: false, replacement_cost_gbp: 300 };
+  const components = [{ item_id: "body", qty: 2 }, { item_id: "lens", qty: 2 }, { item_id: "tripod", qty: 2 }];
+  const product = f.tables.hygglo_products[0];
+  Object.assign(product, {
+    productId: 1048266, name: "2x Sony FX3 Cameras, 24–70mm GM Lenses and Tripods",
+    description: "Included in this kit:\n- 2x Sony FX3\n- 2x Sony GM 24-70mm f2.8\n- 2x tripod",
+  });
+  f.tables.online_listings[0].product_id = 1048266;
+  f.tables.items.push(tripod);
+  f.tables.listing_resolution_override = [{ account_slug: "dbcinema", product_id: 1048266, components }];
+  const catalogue = () => (__service_catalogueForStorefront as any)._handler({ db: f.db }, { accountSlug: "dbcinema" });
+  return { f, product, tripod, components, catalogue };
+ }
+
+ it("exports the reviewed two-tripod pool and checks its actual occupied capacity", async () => {
+  const { f, components, catalogue } = tripodKit();
+  // An unrelated active pool must never replace the one already allocated to this listing.
+  f.tables.items.push({ ...f.tables.items.at(-1), _id: "other", name_canonical: "Sirui tripod", qty: 3 });
+  const [row] = await catalogue();
+  expect(row.stockMapping).toMatchObject({
+    complete: true, owned: true, inventoryFacts: { reviewRequired: false },
+    components: [
+     { masterItemId: "body", qty: 2 }, { masterItemId: "lens", qty: 2 }, { masterItemId: "tripod", qty: 2, quantityOwned: 3 },
+    ],
+  });
+  const manager = await loadListingInventory({ db: f.db } as any, "dbcinema", 1048266);
+  expect(manager.coverage).toEqual({ structured: true, missing: [], unresolved: [] });
+  f.tables.reservations = [{ _id: "booked", account_slug: "dbcinema", status: "confirmed",
+    start_date: "2035-01-01", end_date: "2035-01-02", hygglo_items: [{ product_id: 1048266, qty: 1 }] }];
+  const [occupied] = await (__service_listActiveForStorefront as any)._handler({ db: f.db }, { account_slug: "dbcinema" });
+  expect(occupied.physical_items).toEqual(components);
+  const sources = await loadStockSources({ db: f.db } as any);
+  expect(stockForItem(sources, f.tables.items.find((item: any) => item._id === "tripod"), {
+    item_name: "Small rig tripod", start_date: "2035-01-01", end_date: "2035-01-02", quantity: 2,
+  })).toMatchObject({ available: false, free_units: 1 });
+ });
+
+ it.each(["no override", "short allocation", "short pool", "inactive", "marketing", "second pool",
+   "named different model", "already declared", "tripod accessory"])("keeps the tripod declaration unresolved for %s", async mode => {
+  const { f, product, tripod, components, catalogue } = tripodKit();
+  if (mode === "no override") f.tables.listing_resolution_override = [];
+  if (mode === "short allocation") components[2].qty = 1;
+  if (mode === "short pool") tripod.qty = 1;
+  if (mode === "inactive") tripod.status = "inactive";
+  if (mode === "marketing") tripod.is_marketing_only = true;
+  if (mode === "second pool") {
+   f.tables.items.push({ ...tripod, _id: "other", name_canonical: "Sirui tripod" });
+   components.push({ item_id: "other", qty: 2 });
+  }
+  if (mode === "named different model") product.description = product.description.replace("2x tripod", "2x Sirui tripod");
+  if (mode === "already declared") product.description += "\n- 1x Small rig tripod";
+  if (mode === "tripod accessory") tripod.name_canonical = "Plate for tripod";
+  const [row] = await catalogue();
+  expect(row.stockMapping).toMatchObject({ complete: false, inventoryFacts: { reviewRequired: true } });
+  expect(row.stockMapping.owned).not.toBe(true);
+ });
+
  it("uses current provider contents in both manager and website coverage checks",async()=>{
   const f=fixture();f.tables.hygglo_products[0].description="Included in this rental: • 3x Sony FX3 • 2x Sony GM 24-70mm f2.8 • 5x NP-FZ100 batteries";
   let [row]=await (__service_catalogueForStorefront as any)._handler({db:f.db},{accountSlug:"dbcinema"});
@@ -56,7 +116,7 @@ describe("actual canonical website kit snapshot and stock feed",()=>{
  });
  it("uses one indexed snapshot with exact physical quantities and audited per-kit contents",async()=>{
   const f=fixture();const [row]=await (__service_catalogueForStorefront as any)._handler({db:f.db},{accountSlug:"dbcinema"});
-  expect(row.stockMapping).toMatchObject({version:1,complete:true,owned:true});expect(row.stockMapping.components.map((c:any)=>[c.masterItemId,c.qty,c.quantityOwned,c.replacementCost])).toEqual([["body",2,4,4000],["lens",2,3,2000],["battery",5,12,70]]);expect(f.reads).toEqual(["catalogue_cache_state","items","listing_resolution_override","hygglo_products","online_listings"]);
+  expect(row.stockMapping).toMatchObject({version:1,complete:true,owned:true});expect(row.stockMapping.components.map((c:any)=>[c.masterItemId,c.qty,c.quantityOwned,c.replacementCost])).toEqual([["body",2,4,4000],["lens",2,3,2000],["battery",5,12,70]]);expect(f.reads).toEqual(["catalogue_cache_state","items","listing_resolution_override","storefront_substitution_reviews","hygglo_products","online_listings"]);expect(f.operations).toContain("storefront_substitution_reviews:take");
  });
  it("certifies exact complete contents but never a primary match with missing or uncertain contents",async()=>{
   const f=fixture();f.tables.listing_resolution_override=[];
@@ -103,6 +163,194 @@ describe("actual canonical website kit snapshot and stock feed",()=>{
  it("exports the same authoritative kit units used by manager stock, including an explicit owned-nothing override",async()=>{
   vi.useFakeTimers();vi.setSystemTime(new Date("2026-10-08"));const f=fixture();f.tables.reservations=[{_id:"booked",account_slug:"dbcinema",status:"confirmed",start_date:"2027-01-01",end_date:"2027-01-02",hygglo_items:[{product_id:10,qty:2}],resolved_items:[{item_id:"body",qty:1}],expanded_items:[{item_id:"body",qty:1}]}];let [row]=await (__service_listActiveForStorefront as any)._handler({db:f.db},{account_slug:"dbcinema"});expect(row.physical_items).toEqual([{item_id:"body",qty:4},{item_id:"lens",qty:4},{item_id:"battery",qty:10}]);f.tables.listing_resolution_override[0].components=[];[row]=await (__service_listActiveForStorefront as any)._handler({db:f.db},{account_slug:"dbcinema"});expect(row.physical_items).toEqual([]);
  });
+});
+
+describe("owner-reviewed substitution evidence through the actual storefront bridge", () => {
+  const creator = { issuer: "urn:rental-manager:deployment-service", subject: "rental-manager-service" };
+  const sellerExcerpt = "2x Canon EF 16-35mm f4 lens";
+  const publicUrl = "https://www.hygglo.com/uk/i/fixture-camera-kit";
+  const invoke = (fn: any, ctx: any, args: any) => fn._handler(ctx, args);
+
+  function reviewFixture(missing = false) {
+    const f = fixture();
+    const product = f.tables.hygglo_products[0];
+    Object.assign(product, {
+      _id: "product", isPublished: true, isMarketingOnly: false, listings: [{ publicUrl }],
+      description: `PRIVATE SELLER DESCRIPTION\nContents: • 2x Sony FX3 • ${missing ? sellerExcerpt : "2x Sony GM 24-70mm f2.8"} • 5x NP-FZ100 batteries`,
+    });
+    if (missing) f.tables.listing_resolution_override[0].components = [{ item_id: "body", qty: 2 }, { item_id: "battery", qty: 5 }];
+    f.tables.items.push({
+      _id: "replacement", name_canonical: "Canon EF 16-35mm f2.8 lens", kind: "lens", status: "active",
+      is_marketing_only: false, qty: 3, replacement_cost_gbp: 1400,
+    });
+    f.tables.storefront_substitution_reviews = [];
+    f.tables.audit_log = [];
+    const db = { ...f.db, patch: async (id: string, value: any) => {
+      const current = await f.db.get(id) as any;
+      if (!current) throw Error(`Fixture row missing: ${id}`);
+      Object.assign(current, value);
+    } };
+    const ctx = { db, auth: { getUserIdentity: async () => creator } };
+    const weights = [
+      { masterItemId: "body", weightGrams: 650 },
+      ...(!missing ? [{ masterItemId: "lens", weightGrams: 900 }] : []),
+      { masterItemId: "battery", weightGrams: 80 },
+      { masterItemId: "replacement", weightGrams: 790 },
+    ];
+    const rules = [{
+      original: missing ? { sellerExcerpt } : { masterItemId: "lens" },
+      replacementMasterItemId: "replacement", quantityPerKit: 2, priceAdjustmentPence: 500,
+      extensionAdjustmentPence: Array.from({ length: 30 }, (_, index) => 500 * (index + 1)),
+      replacementSizeScore: 2, weights,
+    }];
+    const read = () => invoke(storefrontSubstitutionReview, ctx, { productId: 10 });
+    const save = async (patch: Record<string, unknown> = {}) => {
+      const current = await read();
+      return invoke(saveStorefrontSubstitutionReview, ctx, { productId: 10, expectedRevision: current.revision,
+        expectedSnapshotFingerprint: current.snapshotFingerprint, rules, ...patch });
+    };
+    const rows = () => invoke(__service_catalogueForStorefront, ctx, { accountSlug: "dbcinema" });
+    return { ...f, product, ctx, rules, read, save, rows };
+  }
+
+  it("uses the owner-approved mapped pair and live physical counts without altering the ordinary kit", async () => {
+    const f = reviewFixture();
+    const [before] = await f.rows();
+    expect(before.componentReplacementEvidence).toBeUndefined();
+    const review = await f.read();
+    expect(await f.save()).toEqual({ revision: 1, active: true });
+    expect(await f.save({ expectedRevision: 0, expectedSnapshotFingerprint: review.snapshotFingerprint })).toEqual({ revision: 1, active: true });
+    expect(f.tables.audit_log).toHaveLength(1);
+    const [after] = await f.rows();
+    expect(after.stockMapping).toEqual(before.stockMapping);
+    expect(after.componentReplacementEvidence).toMatchObject({ version: 1, checkoutAvailable: false, reviewedSubstitutions: [{
+      originalMasterItemId: "lens", replacementMasterItemId: "replacement", quantityPerKit: 2,
+      priceAdjustmentPence: 500, extensionAdjustmentPence: f.rules[0].extensionAdjustmentPence,
+      replacementInventory: { masterItemId: "replacement", name: "Canon EF 16-35mm f2.8 lens", active: true, quantityOwned: 3, replacementCost: 1400 },
+      weights: f.rules[0].weights,
+    }] });
+    expect(after.componentReplacementEvidence.reviewedSubstitutions[0]).not.toHaveProperty("declaredMissingOriginal");
+    const stored = f.tables.storefront_substitution_reviews[0];
+    const reviewedAt = stored.reviewedAt;
+    stored.reviewedAt = Date.now() + 60_000;
+    expect((await f.rows())[0].componentReplacementEvidence).toBeUndefined();
+    stored.reviewedAt = reviewedAt;
+    const replacement = f.tables.items.find((item: any) => item._id === "replacement");
+    replacement.qty = 4;
+    expect((await f.rows())[0].componentReplacementEvidence.reviewedSubstitutions[0].replacementInventory.quantityOwned).toBe(4);
+    replacement.qty = 1;
+    expect((await f.rows())[0].componentReplacementEvidence).toBeUndefined();
+  });
+
+  it("publishes an exact declared gap through only the authenticated catalogue route", async () => {
+    const f = reviewFixture(true);
+    expect((await f.read()).coverage).toMatchObject({ unresolved: [sellerExcerpt], missing: [], structured: true });
+    await f.save();
+    const [row] = await f.rows();
+    expect(row.stockMapping.complete).toBe(false);
+    expect(row.stockMapping.components.map((component: any) => component.masterItemId)).toEqual(["body", "battery"]);
+    vi.stubEnv("DBCINEMA_WEBHOOK_SECRET", "fixture-substitution-token");
+    const runQuery = vi.fn(async (_reference, args) => invoke(__service_catalogueForStorefront, f.ctx, args));
+    const route = (path: string, token?: string) => invoke(storefrontRead, { runQuery }, new Request("https://fixture.convex.site/dbcinema/storefront-read", {
+      method: "POST",
+      headers: token ? { "x-dbcinema-sync-token": token } : undefined,
+      body: JSON.stringify({ path, args: { accountSlug: "dbcinema" } }),
+    }));
+    expect((await route("hygglo_products:catalogueForStorefront")).status).toBe(401);
+    expect((await route("hygglo_products:storefrontSubstitutionReview", "fixture-substitution-token")).status).toBe(400);
+    expect(runQuery).not.toHaveBeenCalled();
+    const response = await route("hygglo_products:catalogueForStorefront", "fixture-substitution-token");
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    expect(body).not.toMatch(/PRIVATE SELLER DESCRIPTION|snapshotFingerprint|inventoryFingerprint|reviewedRules/);
+    expect(JSON.parse(body).value[0].componentReplacementEvidence.reviewedSubstitutions[0]).toMatchObject({
+      originalMasterItemId: "declared:product-10", declaredMissingOriginal: {
+        descriptorId: "declared:product-10", label: "Canon EF 16-35mm f4 lens", quantityPerKit: 2, sourceUrl: publicUrl, sourceExcerpt: sellerExcerpt,
+      },
+    });
+    const legacy = await route("hygglo_products:list", "fixture-substitution-token");
+    expect(JSON.parse(await legacy.text()).value[0]).not.toHaveProperty("componentReplacementEvidence");
+  });
+
+  it("invalidates changed seller copy, stale edits, and revoked evidence", async () => {
+    const f = reviewFixture(true);
+    const snapshot = await f.read();
+    await f.save();
+    await expect(f.save({ expectedRevision: 0, rules: [{ ...f.rules[0], priceAdjustmentPence: 700 }] })).rejects.toThrow("Another review changed");
+    f.product.description += "\nAbout this rental: Full listing copy changed.";
+    expect((await f.rows())[0].componentReplacementEvidence).toBeUndefined();
+    await expect(f.save({ expectedSnapshotFingerprint: snapshot.snapshotFingerprint })).rejects.toThrow("source listing changed");
+    expect(await f.save({ rules: [], expectedSnapshotFingerprint: undefined })).toEqual({ revision: 2, active: false });
+    expect((await f.rows())[0].componentReplacementEvidence).toBeUndefined();
+    expect(f.tables.audit_log.map((record: any) => record.op)).toEqual(["approve", "revoke"]);
+  });
+
+  it("recognizes a known retired lens as the sole declared gap without adding its stock pool", async () => {
+    const f = reviewFixture(true);
+    const retired = {
+      _id: "retired", name_canonical: "Canon EF 16-35mm f4 lens", kind: "lens", status: "archived",
+      is_marketing_only: false, qty: 0, replacement_cost_gbp: 800,
+    };
+    f.tables.items.push(retired);
+    expect((await f.read()).coverage).toMatchObject({ missing: [{ item_id: "retired", qty: 2 }], unresolved: [] });
+    await f.save();
+    const [row] = await f.rows();
+    expect(row.stockMapping).toMatchObject({ complete: false, owned: false });
+    expect(row.stockMapping.components.map((component: any) => component.masterItemId)).toEqual(["body", "battery"]);
+    expect(row.componentReplacementEvidence.reviewedSubstitutions[0]).toMatchObject({
+      originalMasterItemId: "declared:product-10", declaredMissingOriginal: { sourceExcerpt: sellerExcerpt },
+    });
+    retired.status = "active";
+    retired.qty = 2;
+    expect((await f.rows())[0].componentReplacementEvidence).toBeUndefined();
+  });
+
+  it("fails closed for missing evidence, unrelated gaps, unowned retained stock and owner rejection", async () => {
+    vi.stubEnv("RENTAL_MANAGER_ACCESS", "open");
+    const f = reviewFixture(true);
+    const unauthenticated = { db: f.ctx.db, auth: { getUserIdentity: async () => null } };
+    await expect(invoke(storefrontSubstitutionReview, unauthenticated, { productId: 10 })).rejects.toThrow("OWNER_AUTH_REQUIRED");
+    await expect(invoke(saveStorefrontSubstitutionReview, unauthenticated, { productId: 10, expectedRevision: 0, rules: [] })).rejects.toThrow("OWNER_AUTH_REQUIRED");
+    await expect(invoke(storefrontSubstitutionStock, unauthenticated, { masterItemId: "replacement" })).rejects.toThrow("OWNER_AUTH_REQUIRED");
+    await expect(invoke(revokeStorefrontSubstitutionRule, unauthenticated, { productId: 10, expectedRevision: 0, ruleIndex: 0 })).rejects.toThrow("OWNER_AUTH_REQUIRED");
+    await expect(f.save({ rules: [{ ...f.rules[0], original: { sellerExcerpt: "1x Canon EF 16-35mm f4 lens" } }] })).rejects.toThrow("stock or delivery facts");
+    const originalDescription = f.product.description;
+    f.product.description += " • 1x Unmapped broadcast monitor";
+    await expect(f.save()).rejects.toThrow("stock or delivery facts");
+    f.product.description = originalDescription;
+    const body = f.tables.items.find((item: any) => item._id === "body");
+    body.qty = 1;
+    await expect(f.save()).rejects.toThrow("stock or delivery facts");
+    expect(f.tables.audit_log).toHaveLength(0);
+    expect(f.tables.storefront_substitution_reviews).toHaveLength(0);
+  });
+
+  it("revokes just the selected stale rule without refreshing another rule or changing stock", async () => {
+    const f = reviewFixture();
+    const item = f.tables.items.find((candidate: any) => candidate._id === "replacement");
+    f.tables.items.push({ ...item, _id: "other-lens", name_canonical: "Other lens", weight_kg: 0.79 });
+    const alternative = {
+      ...f.rules[0], replacementMasterItemId: "other-lens",
+      weights: f.rules[0].weights.map(weight => weight.masterItemId === "replacement" ? { ...weight, masterItemId: "other-lens" } : weight),
+    };
+    const facts = await invoke(storefrontSubstitutionStock, f.ctx, { masterItemId: "other-lens" });
+    expect(facts).toEqual({ matches: [], selected: {
+      masterItemId: "other-lens", name: "Other lens", kind: "lens", mount: null, active: true,
+      quantityOwned: 3, replacementCost: 1400, weightGrams: 790, sizeScore: null,
+    } });
+    const inventory = JSON.stringify(f.tables.items);
+    await f.save({ rules: [...f.rules, alternative] });
+    const previousApproval = structuredClone(f.tables.storefront_substitution_reviews[0]);
+    f.product.description += "\nAbout this rental: Seller changed the kit.";
+    await expect(invoke(revokeStorefrontSubstitutionRule, f.ctx, { productId: 10, expectedRevision: 0, ruleIndex: 0 })).rejects.toThrow("Another review changed");
+    expect(await invoke(revokeStorefrontSubstitutionRule, f.ctx, { productId: 10, expectedRevision: 1, ruleIndex: 0 })).toEqual({ revision: 2, active: true });
+    expect(f.tables.storefront_substitution_reviews[0]).toMatchObject({
+      reviewedAt: previousApproval.reviewedAt, snapshotFingerprint: previousApproval.snapshotFingerprint, rules: [previousApproval.rules[1]],
+    });
+    expect((await f.rows())[0].componentReplacementEvidence).toBeUndefined();
+    expect(JSON.stringify(f.tables.items)).toBe(inventory);
+    expect(f.tables.reservations).toEqual([]);
+  });
 });
 
 it("uses recorded counted units for offered kits, occupied stock and the actual rental feed",async()=>{

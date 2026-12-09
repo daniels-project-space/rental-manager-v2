@@ -230,7 +230,17 @@ function orderStepLabel(step: string | null): string {
   }
 }
 
-interface ResItem { name: string; image: string | null; }
+interface ResItem { name: string; image: string | null; qty: number; }
+
+function calendarMomentMs(day: string | null | undefined, time: string | null): number | null {
+  if (!day || !time) return null;
+  try {
+    return rentalCalendarTimestamp(day, time.slice(0, 5));
+  } catch {
+    // An ambiguous daylight-saving clock must not invent an exact moment.
+    return null;
+  }
+}
 interface ResRow {
   reservationId: string;
   /** All source reservation IDs collapsed into this one logical calendar row. */
@@ -247,7 +257,7 @@ interface ResRow {
 /** Collapse the item-centric gantt payload into one row per reservation, so a
  *  renter who booked several items shows once with all their thumbnails — the
  *  same booking-centric view as the small dashboard calendar. */
-function groupByReservation(items: GanttItem[], weekStart: string, xAt: (dayFloat: number) => number, today: string): ResRow[] {
+export function groupByReservation(items: GanttItem[], weekStart: string, xAt: (dayFloat: number) => number, today: string): ResRow[] {
   // Collect every member block + item per LOGICAL group. Contiguous
   // same-renter/same-item bookings share a logical_group_id (backend), so they
   // collapse into ONE row spanning earliest pickup → latest return.
@@ -270,7 +280,7 @@ function groupByReservation(items: GanttItem[], weekStart: string, xAt: (dayFloa
           const key = `t:${t.name}|${t.image_url ?? ""}`;
           if (!g.shown.has(key)) {
             g.shown.add(key);
-            g.items.push({ name: t.name, image: t.image_url ?? null });
+            g.items.push({ name: t.name, image: t.image_url ?? null, qty: 1 });
           }
         }
       } else {
@@ -278,7 +288,8 @@ function groupByReservation(items: GanttItem[], weekStart: string, xAt: (dayFloa
         const key = block.account_slug === "dbcinema_web" ? `n:${item.item_name}|${img ?? ""}` : img ?? `n:${item.item_name}`;
         if (!g.shown.has(key)) {
           g.shown.add(key);
-          g.items.push({ name: item.item_name + ((block.qty ?? 1) > 1 ? ` ×${block.qty}` : ""), image: img ?? null });
+          const qty = block.qty ?? 1;
+          g.items.push({ name: item.item_name + (qty > 1 ? ` ×${qty}` : ""), image: img ?? null, qty });
         }
       }
     }
@@ -321,7 +332,7 @@ function groupByReservation(items: GanttItem[], weekStart: string, xAt: (dayFloa
     // Synthetic block spanning the whole rental, carrying the earliest pickup
     // time and the latest return time so the bar's end labels read correctly.
     const merged: Block = {
-      reservation_id: gid,
+      reservation_id: rep.reservation_id,
       logical_group_id: gid,
       start_date: startMember.start_date,
       end_date: endMember.end_date,
@@ -477,17 +488,8 @@ function ReservationBar({ row, height, isNext, isFocused, onSelect, liveProgress
   const returnDay = block.return_date ?? block.end_date;
   // Glow only for a pickup/return that is TODAY and still AHEAD — once its
   // moment (time, or end-of-day if no time) passes, the glow stops (Daniel).
-  const momentMs = (day: string | null | undefined, time: string | null | undefined): number | null => {
-    if (!day) return null;
-    try {
-      return rentalCalendarTimestamp(day, time?.slice(0, 5) || "23:59");
-    } catch {
-      // An ambiguous daylight-saving clock must not invent an exact moment.
-      return null;
-    }
-  };
-  const pickupMs = momentMs(pickupDay, block.pickup_time);
-  const returnMs = momentMs(returnDay, block.return_time);
+  const pickupMs = calendarMomentMs(pickupDay, block.pickup_time || "23:59");
+  const returnMs = calendarMomentMs(returnDay, block.return_time || "23:59");
   const pickupToday = pickupDay === today && pickupMs != null && pickupMs > nowMs;
   const returnToday = returnDay === today && returnMs != null && returnMs > nowMs;
   const todayEvent = pickupToday || returnToday;
@@ -582,19 +584,25 @@ function CalendarBarName({name,width,color,strike,sidebar=false,offset=4}:{name:
 // ---------------------------------------------------------------------------
 // Docked at the modal's bottom-right (fixed within the modal, NOT per-row) so
 // it can never clip off the edge the way the old right-0/top-0 popover did.
-function BlockDetail({ block, items, accent, onClose }: { block: Block; items: ResItem[]; accent: string; onClose: () => void }) {
+function BlockDetail({ block, items, accent, nowMs, onClose }: { block: Block; items: ResItem[]; accent: string; nowMs: number; onClose: () => void }) {
   const ss = statusStyle(block.order_step);
+  const itemCount = items.reduce((total, item) => total + item.qty, 0);
+  const isWebsite = block.account_slug === "dbcinema_web";
+  const returnDay = block.return_date ?? block.end_date;
+  const scheduledReturnMs = isWebsite ? calendarMomentMs(returnDay, block.return_time) : null;
   const fmtMethod = (m: string | null) =>
     m === "delivery" ? "🚚 Delivery" : m === "collection" ? "🤝 Collection" : m;
   const fmtDay = (d: string | null | undefined) =>
     d ? new Date(d + "T00:00:00Z").toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" }) : null;
   const rows: Array<[string, string | null | undefined]> = [
-    ["Status", block.account_slug === "dbcinema_web" && !["DELIVERED","REVIEWED"].includes(block.order_step ?? "") ? websiteVerificationLabel(block.site_verification) : orderStepLabel(block.order_step)],
+    ["Status", isWebsite && !["DELIVERED","REVIEWED"].includes(block.order_step ?? "") ? websiteVerificationLabel(block.site_verification) : orderStepLabel(block.order_step)],
     ["Renter", block.renter_name && block.renter_name !== "?" ? block.renter_name : "—"],
     // Effective (negotiated) return so an extended rental's detail matches its bar.
     ["↑ Out", [fmtDay(block.start_date), block.pickup_time?.slice(0, 5), fmtMethod(block.pickup_method)].filter(Boolean).join(" · ") || null],
-    ["↓ Back", [fmtDay(block.return_date ?? block.end_date), block.return_time?.slice(0, 5), fmtMethod(block.return_method)].filter(Boolean).join(" · ") || null],
-    ["Progress", block.progress_percent != null ? `${block.progress_percent}%` : null],
+    ["↓ Back", [fmtDay(returnDay), block.return_time?.slice(0, 5), fmtMethod(block.return_method)].filter(Boolean).join(" · ") || null],
+    isWebsite
+      ? ["Schedule", scheduledReturnMs !== null && scheduledReturnMs <= nowMs ? "Scheduled return passed" : null]
+      : ["Progress", block.progress_percent != null ? `${block.progress_percent}%` : null],
   ];
   return (
     <div
@@ -615,7 +623,7 @@ function BlockDetail({ block, items, accent, onClose }: { block: Block; items: R
             </span>
           </div>
           <div className="text-[11px] text-gray-400 mt-0.5">
-            {items.length} item{items.length === 1 ? "" : "s"}
+            {itemCount} item{itemCount === 1 ? "" : "s"}
           </div>
         </div>
         <button
@@ -642,7 +650,7 @@ function BlockDetail({ block, items, accent, onClose }: { block: Block; items: R
           ))}
         </div>
       )}
-      {block.account_slug === "dbcinema_web" && <WebsiteVerificationPanel key={block.reservation_id} reservationId={block.reservation_id} />}
+      {isWebsite && <WebsiteVerificationPanel key={block.reservation_id} reservationId={block.reservation_id} />}
       {rows
         .filter(([, v]) => v != null && v !== "")
         .map(([label, val]) => (
@@ -1317,6 +1325,7 @@ export default function CalendarGantt({ open, onClose, weekStartIso, accountSlug
             block={selectedBlock.block}
             items={selectedBlock.items}
             accent={selectedBlock.accent}
+            nowMs={nowMs}
             onClose={() => setSelectedBlock(null)}
           />
         )}

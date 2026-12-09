@@ -14,6 +14,20 @@ const initial = [
 ];
 const recover = (messages: BookingTimeMessage[], side: "pickup" | "return" = "pickup") => recoverConfirmedChatClock(messages,side,date,"hash");
 describe("contextual booking schedule corrections", () => {
+ it("confirms exact renter times when the bot restates them with a clear acceptance", () => {
+  const bookedDate = "2026-12-12";
+  const messages = [
+   row("renter", "I can collect at 10:30 on 12 December and return it at 20:30 the same day.", at(7)),
+   row("owner", "10:30 collection and 20:30 return on 12 December work perfectly.", at(7, 10)),
+  ];
+  expect(recoverConfirmedChatClock(messages, "pickup", bookedDate, "hash")).toMatchObject({
+   source: "agreed_chat", date: bookedDate, time: "10:30",
+  });
+  expect(recoverConfirmedChatClock(messages, "return", bookedDate, "hash")).toMatchObject({
+   source: "agreed_chat", date: bookedDate, time: "20:30",
+  });
+ });
+
  it("repairs Mason's exact accepted late update without fabricating PM or exact inventory precision", () => {
   const messages = [...initial,
    row("renter", "Hi Dan, sorry for the last minute update I'm running a bit late and will be with you more like 9",at(7,45)),

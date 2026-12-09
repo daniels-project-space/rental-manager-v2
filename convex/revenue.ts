@@ -5,6 +5,7 @@ import { v } from "convex/values";
 import { SLOW_WIDGET_MAX_AGE_MS } from "./lib/widget_mv";
 import { dedupByLogicalRental, effectiveDate, isConfirmedWithDates, isLive, isPaidWebsiteRevenue, isPendingVerification, netOf, revenueDate } from "./lib/reservations/predicates";
 import { realisedMonthRevenue, rentalMonthProjectionInputs, isRealisedMonthRow } from "./lib/reservations/monthRevenue";
+import { websiteCashBreakdown } from "./lib/websiteCashTiming";
 import { ACCOUNT_SLUGS } from "./lib/reservations/accounts";
 import { projectCurrentMonth, previousMonthKeys, trailingBaseline } from "./lib/month_projection";
 import { isPaid, isAwaitingPayment } from "./order_step_semantics";
@@ -314,7 +315,8 @@ export const getLifetimeByMonth = query({
         .query("mv_lifetime_revenue")
         .withIndex("by_account", (q) => q.eq("account", accountKey))
         .first();
-      if (cached?.payload?.accountBreakdownVersion === 4) return cached.payload;
+      if (cached?.payload?.accountBreakdownVersion === 4 &&
+          ((accountSlug && accountSlug !== "dbcinema_web") || cached.payload.websiteCashVersion === 1)) return cached.payload;
     }
     // AI Boost parameters from settings (no hardcoded fallback — settings row is seeded)
     const settings = await ctx.db.query("settings").first();
@@ -335,6 +337,8 @@ export const getLifetimeByMonth = query({
           .withIndex("by_account_status", (q) => q.eq("account_slug", accountSlug))
           .collect()
       : await ctx.db.query("reservations").collect(); // check-patterns:ok — lifetime aggregate; TODO back with an MV
+
+    const websiteCash = await websiteCashBreakdown(ctx, accountSlug, allReservations);
 
     // ── AI attribution source data (Wave AI-BE) ──────────────────
     // Single fetch each (no N+1) — classification happens in-memory.
@@ -401,6 +405,8 @@ export const getLifetimeByMonth = query({
     if (!firstMonth) {
       return {
         accountBreakdownVersion: 4,
+        websiteCashVersion: 1,
+        websiteCash,
         months: [],
         totalRevenue: 0,
         avgMonthly: 0,
@@ -475,14 +481,13 @@ export const getLifetimeByMonth = query({
     for (const res of dedupedFiltered) {
       const dateStr = revenueDate(res as any);
       if (!dateStr) continue;
-      if (res.is_obsolete) continue;
-      if (res.status === "cancelled" || res.status === "declined") continue;
+      const paidWebsiteRevenue = isPaidWebsiteRevenue(res as any) && !!res.revenue_date;
+      if (!paidWebsiteRevenue && (res.is_obsolete || res.status === "cancelled" || res.status === "declined")) continue;
       // Past/current-month bars represent realised revenue — only count
       // confirmed (FUNDS_RESERVED+ per the source-filter rule) or completed.
       // Pending (renter paid, doc verification in flight → order_step==="VERIFIED")
       // is shown ONLY in the next-month "Pending" overlay, never as historical
       // revenue. Standardised on canonical isPendingVerification (R2, 2026-05-22).
-      const paidWebsiteRevenue = isPaidWebsiteRevenue(res as any) && !!res.revenue_date;
       const isPending = isPendingVerification(res as any) && !paidWebsiteRevenue;
       const amount = res.net_to_owner_gbp ?? 0;
       const slug = res.account_slug ?? "dbcinema";
@@ -612,9 +617,8 @@ export const getLifetimeByMonth = query({
     for (const res of dedupedFiltered) {
       const dateStr = revenueDate(res as any);
       if (!dateStr) continue;
-      if (res.is_obsolete) continue;
-      if (res.status === "cancelled" || res.status === "declined") continue;
-      if (isPendingVerification(res as any) && !(isPaidWebsiteRevenue(res as any) && !!res.revenue_date)) continue;
+      const paidWebsiteRevenue = isPaidWebsiteRevenue(res as any) && !!res.revenue_date;
+      if (!paidWebsiteRevenue && (res.is_obsolete || res.status === "cancelled" || res.status === "declined" || isPendingVerification(res as any))) continue;
       const mo = dateStr.slice(0, 7);
       if (mo > currentMonth) continue;
       let arr = resByMonth.get(mo);
@@ -790,9 +794,8 @@ export const getLifetimeByMonth = query({
         ? dedupedFiltered.filter((r) => {
             const d = revenueDate(r as any);
             if (!d || d.slice(0, 7) !== mo) return false;
-            if (r.is_obsolete) return false;
-            if (r.status === "cancelled" || r.status === "declined") return false;
-            if (isPendingVerification(r as any) && !(isPaidWebsiteRevenue(r as any) && !!r.revenue_date)) return false;
+            const paidWebsiteRevenue = isPaidWebsiteRevenue(r as any) && !!r.revenue_date;
+            if (!paidWebsiteRevenue && (r.is_obsolete || r.status === "cancelled" || r.status === "declined" || isPendingVerification(r as any))) return false;
             return (r.gross_paid_gbp ?? 0) > 0 || (r.net_to_owner_gbp ?? 0) > 0;
           }).length
         : 0;
@@ -880,6 +883,8 @@ export const getLifetimeByMonth = query({
 
     return {
       accountBreakdownVersion: 4,
+      websiteCashVersion: 1,
+      websiteCash,
       months: rows,
       totalRevenue,
       avgMonthly,

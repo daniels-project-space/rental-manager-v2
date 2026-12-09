@@ -3,6 +3,14 @@ import type { QueryCtx } from "../_generated/server";
 import type { ReservationRow } from "./reservations/predicates";
 import { takeRentalHeadlineWindow } from "./confirmed_headline_reads";
 
+/** Website payments use the captured date, including cash retained after cancellation. */
+export function loadWebsiteMonthlyRows(ctx: QueryCtx, start: string, end: string, account: string | null) {
+  if (account && account !== "dbcinema_web") return Promise.resolve([]);
+  return takeRentalHeadlineWindow(ctx.db.query("reservations").withIndex("by_account_revenue_date", (q) =>
+    q.eq("account_slug", "dbcinema_web").gte("revenue_date", start).lte("revenue_date", end)),
+  "website paid-revenue window");
+}
+
 function sourceWindow(ctx: QueryCtx, field: "start_date" | "pickup_date", start: string, end: string, account: string | null) {
   if (account) {
     const query = field === "start_date"

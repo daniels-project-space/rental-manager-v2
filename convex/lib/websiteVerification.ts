@@ -32,9 +32,12 @@ export function websiteVerificationLabel(snapshot: Pick<WebsiteVerification, "ap
   return snapshot?.approved ? "Approved · ready for collection" : snapshot?.documentsApproved ? "Documents approved · card hold pending" : "Paid · awaiting verification";
 }
 
-/** Legacy dashboard readers must not expose the private provider/account trace. */
-export function withoutWebsiteVerification<T extends { site_verification?: unknown }>(row: T): Omit<T, "site_verification"> {
+/** Legacy dashboard readers expose summary totals without private provider or credit details. */
+export function withoutPrivateWebsiteData<T extends { site_verification?: unknown; site_rental_revenue?: unknown }>(
+  row: T,
+): Omit<T, "site_verification" | "site_rental_revenue"> {
   const copy = { ...row };
   delete copy.site_verification;
+  delete copy.site_rental_revenue;
   return copy;
 }

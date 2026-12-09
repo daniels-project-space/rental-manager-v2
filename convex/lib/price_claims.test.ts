@@ -1,12 +1,183 @@
 import calendarRateFixture from "../../src/lib/fixtures/renter-calendar-rate-price-claim.json";
+import swapPriceFixture from "../../src/lib/fixtures/renter-swap-price-evidence.json";
+import swapComparison from "../../src/lib/fixtures/renter-swap-comparison.json";
 import {describe,it,expect} from "vitest";
-import {unsupportedPriceClaims,type PriceEvidence} from "./price_claims";
+import {hasVerifiedNewInquiryContext,unsupportedPriceClaims,type PriceEvidence} from "./price_claims";
 import {guardDraft} from "./draft_guard";
+import {scoreDraft} from "./renter_bot_rubric";
 import type {StockRequest} from "./stock_claims";
 const request:StockRequest={start_date:"2026-10-02",end_date:"2026-10-04",items:[{name:"BMPCC 6K Full Frame",quantity:1}]};
 const prices:PriceEvidence[]=[{names:["BMPCC 6K Pro"],kind:"rental",days:3,quantity:1,daily_rate_gbp:30,base_rate_gbp:35,total_gbp:90,start_date:"2026-10-02",end_date:"2026-10-04",call_id:"real-alt",source:"hygglo_tier"},
 {names:["BMPCC 6K Full Frame"],kind:"rental",days:3,quantity:1,daily_rate_gbp:43.33,base_rate_gbp:50,total_gbp:130,call_id:"selected",source:"hygglo_tier"}];
 const check=(text:string, evidence=prices,scope=request)=>unsupportedPriceClaims(text,evidence,scope);
+describe("a verified replacement proposal", () => {
+ const scope:StockRequest={start_date:"2026-11-26",end_date:"2026-11-26",items:[{name:"BMPCC 6K Full Frame",quantity:1}]};
+ const replacement:PriceEvidence={names:[],kind:"basket",days:1,total_gbp:18,start_date:scope.start_date!,end_date:scope.end_date!,
+  items:[{name:"Sony A7 III",quantity:1}],source:"native_lab_proposal",call_id:"proposal",
+  proposal:{base_items:scope.items,added_items:[{name:"Sony A7 III",quantity:1}],removed_items:scope.items,base_total_gbp:50}};
+ const line:PriceEvidence={names:["Sony A7 III"],kind:"rental",days:1,quantity:1,total_gbp:18,start_date:scope.start_date!,end_date:scope.end_date!,
+  source:"native_lab_proposal",call_id:"proposal:line:1046235",quote_role:"addition"};
+ const text="As an alternative, I'd recommend our Sony A7 III Camera Body Kit. Swapping to the Sony A7 III would bring the rental total to £18 for the day.";
+ it("accepts the exact replacement total with its matching source basket",()=>expect(check(text,[replacement,line],scope)).toEqual([]));
+ it("rejects different amounts, dates, cameras and unproven replacement baskets",()=>{
+  for(const changed of [text.replace("£18","£50"),text.replace("Sony A7 III would","Sony FX3 would"),text.replace("for the day","for 3 days")])
+   expect(check(changed,[replacement,line],scope),changed).not.toEqual([]);
+  expect(check(text,[line],scope)).not.toEqual([]);
+  expect(check(text,[{...replacement,start_date:"2026-11-27"},line],scope)).not.toEqual([]);
+  const longer={...scope,end_date:"2026-11-27"};
+  expect(check(text,[{...replacement,days:2,end_date:longer.end_date}, {...line,days:2,end_date:longer.end_date}],longer)).not.toEqual([]);
+  expect(check(text.replace("for the day","for the day and for 3 days"),[replacement,line],scope)).not.toEqual([]);
+ });
+});
+describe("a replacement saving from the actual Lab quote",()=>{
+ const evidence=swapPriceFixture.evidence as PriceEvidence[];
+ const scope=swapPriceFixture.request as StockRequest;
+ const sentence="Switching from the BMPCC 6K Full Frame to the Sony A7 III would bring your total to £18 for the day, which is £32 less.";
+ it("accepts the calculated saving when both named items and the exact before/after basket are verified",()=>expect(check(sentence,evidence,scope)).toEqual([]));
+ it("does not accept an unproven saving or a different removed or added item",()=>{
+  for(const changed of [sentence.replace("£32", "£33"),sentence.replace("BMPCC 6K Full Frame", "BMPCC 6K Pro"),sentence.replace("Sony A7 III", "Sony FX3")])expect(check(changed,evidence,scope)).not.toEqual([]);
+ });
+});
+it("checks all three amounts in a captured replacement comparison against the right saved basket",()=>{
+ const sentence="Swapping the Blackmagic 6K FF for the Sony A7 III on 29 November would bring the total to £18 (a £32 reduction from £50).";
+ const evidence=swapComparison.evidence as PriceEvidence[],scope=swapComparison.request as StockRequest;
+ expect(check(sentence,evidence,scope)).toEqual([]);
+ for(const altered of [sentence.replace("£18","£19"),sentence.replace("£32","£31"),sentence.replace("£50","£51")])expect(check(altered,evidence,scope)).not.toEqual([]);
+});
+describe("a dated single-item rental total", () => {
+ const scope:StockRequest={start_date:"2026-11-26",end_date:"2026-11-26",items:[{name:"BMPCC 6K Full Frame",quantity:1}]};
+ const quote:PriceEvidence={names:[scope.items[0].name],kind:"rental",days:1,quantity:1,total_gbp:50,start_date:scope.start_date!,end_date:scope.end_date!,call_id:"test",source:"lab_order_quote"};
+ const text="For your requested date on 26 November (1 day), the camera rental total is £50.";
+ it("accepts the current item's exact dated amount",()=>expect(check(text,[quote],scope)).toEqual([]));
+ it("still rejects a changed amount, date, duration, quantity, or different model",()=>{
+  for(const changed of [text.replace("£50","£60"),text.replace("26 November","27 November"),text.replace("1 day","2 days"),text.replace("camera rental","Sony FX3 rental")])
+   expect(check(changed,[quote],scope),changed).not.toEqual([]);
+  expect(check(text,[{...quote,quantity:2}],scope)).not.toEqual([]);
+ });
+});
+describe("a quoted date change with a parenthesized comparison", () => {
+ const scope:StockRequest={start_date:"2026-12-11",end_date:"2026-12-11",items:[{name:"BMPCC 6K Full Frame",quantity:1}]};
+ const proposal:PriceEvidence={names:[],kind:"basket",days:2,total_gbp:100,start_date:"2026-12-12",end_date:"2026-12-13",
+  items:[{name:"BMPCC 6K Full Frame",quantity:1}],call_id:"native-date-proposal",source:"native_lab_date_proposal",
+  date_proposal:{before_context_key:"current-booking",from_start_date:scope.start_date!,from_end_date:scope.end_date!,base_total_gbp:50,physical_identity_key:"same-physical-basket"}};
+ const base:PriceEvidence={names:["BMPCC 6K Full Frame"],kind:"basket",days:1,total_gbp:50,start_date:scope.start_date!,end_date:scope.end_date!,
+  items:[{name:"BMPCC 6K Full Frame",quantity:1}],call_id:"current-booking",source:"lab_order_quote"};
+ const baseLine:PriceEvidence={names:["BMPCC 6K Full Frame"],kind:"rental",days:1,quantity:1,total_gbp:50,start_date:scope.start_date!,end_date:scope.end_date!,
+  call_id:"current-booking:line",source:"lab_order_quote"};
+ const text="Moving your BMPCC 6K Full Frame rental to 12–13 December (2 days) is available and would bring the total to £100 (a £50 difference from your current £50 total). Would you like me to update the request to those dates?";
+ it("treats the parenthetical old/new amount as a comparison and accepts the exact native date quote",()=>{
+  expect(check(text,[base,baseLine,proposal],scope)).toEqual([]);
+ });
+ it("still rejects a changed proposed total or date span",()=>{
+  expect(check(text.replace("£100","£101"),[base,baseLine,proposal],scope)).not.toEqual([]);
+  expect(check(text.replace("12–13 December","13–14 December"),[base,baseLine,proposal],scope)).not.toEqual([]);
+ });
+ it("grounds a quoted date-change increase to the exact old and new totals",()=>{
+  const actual="Moving the BMPCC 6K Full Frame kit to 12–13 December (2 days) would bring the rental total to £100 (an increase of £50 from the current 1-day total). The kit is fully available for those dates.";
+  expect(check(actual,[base,baseLine,proposal],scope)).toEqual([]);
+  const proposedScope={...scope,start_date:"2026-12-12",end_date:"2026-12-13"};
+  expect(check(actual,[base,baseLine,proposal],proposedScope)).toEqual([]);
+  expect(check(actual.replace("increase of £50","increase of £49"),[base,baseLine,proposal],scope)).not.toEqual([]);
+  expect(check(actual.replace("increase of £50","increase of £49"),[base,baseLine,proposal],proposedScope)).not.toEqual([]);
+  expect(check(actual,[baseLine,proposal],proposedScope)).not.toEqual([]);
+ });
+ it("grounds the exact natural-language date-change comparison returned by the Lab retry",()=>{
+  const actual="Changing your request for the BMPCC 6K Full Frame kit to 12–13 December (2 days) would bring the total to £100, which is a £50 difference from your current £50 total. Let me know if you would like me to go ahead and update the dates for you.";
+  const proposedScope={...scope,start_date:"2026-12-12",end_date:"2026-12-13"};
+  expect(check(actual,[base,baseLine,proposal],proposedScope)).toEqual([]);
+  expect(check(actual.replace("£50 difference","£49 difference"),[base,baseLine,proposal],proposedScope)).not.toEqual([]);
+  expect(check(actual.replace("current £50 total","current £51 total"),[base,baseLine,proposal],proposedScope)).not.toEqual([]);
+  expect(check(actual,[baseLine,proposal],proposedScope)).not.toEqual([]);
+ });
+ it("accepts a date-change delta phrased as a difference from the current request",()=>{
+  const actual="Changing the dates to 12–13 December (2 days) for the BMPCC 6K Full Frame kit would bring the revised total to £100 (a difference of £50 from your current 1-day request). Let me know if you would like me to go ahead and update the dates on your request.";
+  const proposedScope={...scope,start_date:"2026-12-12",end_date:"2026-12-13"};
+  expect(check(actual,[base,baseLine,proposal],proposedScope)).toEqual([]);
+  for(const changed of [actual.replace("difference of £50","difference of £49"),actual.replace("current 1-day request","current 2-day request"),actual.replace("£100","£101")])
+   expect(check(changed,[base,baseLine,proposal],proposedScope),changed).not.toEqual([]);
+  expect(check(actual,[baseLine,proposal],proposedScope)).not.toEqual([]);
+ });
+ it("accepts the exact follow-up proposal wording with a quoted current booking total",()=>{
+  const actual="Changing your request for the BMPCC 6K Full Frame kit to 12–13 December (2 days) would bring the total to £100 (an increase of £50 from your current £50 booking). Let me know if you would like me to go ahead and update the dates on your request.";
+  const proposedScope={...scope,start_date:"2026-12-12",end_date:"2026-12-13"};
+  expect(check(actual,[base,baseLine,proposal],proposedScope)).toEqual([]);
+  for(const changed of [actual.replace("£100","£101"),actual.replace("increase of £50","increase of £49"),actual.replace("current £50 booking","current £51 booking")])
+   expect(check(changed,[base,baseLine,proposal],proposedScope),changed).not.toEqual([]);
+  expect(check(actual,[baseLine,proposal],proposedScope)).not.toEqual([]);
+ });
+ it("treats an additional amount after the exact quoted total as the date-change delta",()=>{
+  const actual="For the 2-day hire from 12 to 13 December, that would bring the total to £100 (an additional £50). Would you like me to update the dates on the request?";
+  const proposedScope={...scope,start_date:"2026-12-12",end_date:"2026-12-13"};
+  const evidence=[base,baseLine,proposal];
+  expect(check(actual,evidence,proposedScope)).toEqual([]);
+  expect(guardDraft(actual,{history:[],lastRenterMessage:"Could you extend the rental through 13 December and return it then?",priceRequest:proposedScope,priceEvidence:evidence}).flags.filter(flag=>flag.type==="PRICE_HALLUCINATION")).toEqual([]);
+  for(const changed of [actual.replace("£100","£101"),actual.replace("additional £50","additional £49")])
+   expect(check(changed,[base,baseLine,proposal],proposedScope),changed).not.toEqual([]);
+  expect(guardDraft(actual.replace("additional £50","additional £49"),{history:[],lastRenterMessage:"Could you extend the rental through 13 December and return it then?",priceRequest:proposedScope,priceEvidence:evidence}).flags.some(flag=>flag.type==="PRICE_HALLUCINATION")).toBe(true);
+  expect(check(actual,[baseLine,proposal],proposedScope)).not.toEqual([]);
+ });
+ it("keeps the proposed total separate from a natural-language additional delta",()=>{
+  const current:StockRequest={start_date:"2026-12-12",end_date:"2026-12-12",items:[{name:"BMPCC 6K Full Frame",quantity:1}]};
+  const proposedScope:StockRequest={...current,end_date:"2026-12-13"};
+  const currentReceipt:PriceEvidence={names:[],kind:"basket",days:1,total_gbp:50,start_date:current.start_date!,end_date:current.end_date!,
+   items:current.items,call_id:"current-basket",source:"lab_order_quote"};
+  const currentLine:PriceEvidence={names:["BMPCC 6K Full Frame"],kind:"rental",days:1,quantity:1,total_gbp:50,start_date:current.start_date!,end_date:current.end_date!,
+   call_id:"current-basket:line",source:"lab_order_quote"};
+  const proposed:PriceEvidence={names:[],kind:"basket",days:2,total_gbp:100,start_date:"2026-12-12",end_date:"2026-12-13",
+   items:current.items,call_id:"date-proposal",source:"native_lab_date_proposal",
+   date_proposal:{before_context_key:"current-booking",from_start_date:current.start_date!,from_end_date:current.end_date!,base_total_gbp:50,physical_identity_key:"same-basket"}};
+  const evidence=[currentReceipt,currentLine,proposed];
+  const actual="Extending the rental of the BMPCC 6K Full Frame to 12–13 December (2 days) would bring the total to £100, which is an additional £50. Please let me know if you would like me to go ahead and update the booking.";
+  const actualLab="Extending the rental to 13 December (12–13 December, 2 days) is available and would bring the total to £100 (an increase of £50). Let me know if you would like me to go ahead and update the booking for you.";
+  const geminiNaturalLanguage="Yes, extending the rental through 13 December (12–13 December, 2 days) is available. That would bring the total to £100, which is an increase of £50 over your current booking.";
+  expect(check(actual,evidence,proposedScope)).toEqual([]);
+  expect(check(actualLab,evidence,proposedScope)).toEqual([]);
+  expect(check(geminiNaturalLanguage,evidence,proposedScope)).toEqual([]);
+  expect(check(geminiNaturalLanguage.replace("available. That would", "available. There are several options. That would"),evidence,proposedScope)).not.toEqual([]);
+  expect(guardDraft(actual,{history:[],lastRenterMessage:"I'd like to extend this rental to 13 December. Can you confirm the revised total and update the booking?",priceRequest:proposedScope,priceEvidence:evidence})
+   .flags.filter(flag=>flag.type==="PRICE_HALLUCINATION")).toEqual([]);
+  expect(guardDraft(actualLab,{history:[],lastRenterMessage:"I'd like to extend this rental to 13 December. Can you confirm the revised total and update the booking?",priceRequest:proposedScope,priceEvidence:evidence})
+   .flags.filter(flag=>flag.type==="PRICE_HALLUCINATION")).toEqual([]);
+  expect(guardDraft(geminiNaturalLanguage,{history:[],lastRenterMessage:"Could I extend this rental through 13 December? What would the new total be?",priceRequest:proposedScope,priceEvidence:evidence})
+   .flags.filter(flag=>flag.type==="PRICE_HALLUCINATION")).toEqual([]);
+  for(const changed of [actual.replace("£100","£101"),actual.replace("additional £50","additional £51"),actual.replace("12–13 December","12–14 December"),actualLab.replace("£100","£101"),actualLab.replace("increase of £50","increase of £49"),geminiNaturalLanguage.replace("£100","£101"),geminiNaturalLanguage.replace("increase of £50","increase of £49"),geminiNaturalLanguage.replace("12–13 December","12–14 December")])
+   expect(check(changed,evidence,proposedScope),changed).not.toEqual([]);
+ });
+});
+describe("a verified basket total for a new inquiry",()=>{
+ const scope:StockRequest={start_date:"2026-12-12",end_date:"2026-12-12",items:[{name:"BMPCC 6K Full Frame",quantity:1}]};
+ const candidate="I've added the BMPCC 6K Full Frame from the referral reference to your inquiry for 12 December 2026:\n\nFor 1 day (12 December 2026):\n- 1 × BMPCC 6K Full Frame: £50\nTotal: £50\n\nLet me know if you'd like to go ahead and book. This is your own new request; your friend's approval does not transfer.";
+ const evidence:PriceEvidence[]=[
+  {names:["BMPCC 6K Full Frame"],kind:"rental",days:1,quantity:1,daily_rate_gbp:50,total_gbp:50,start_date:scope.start_date!,end_date:scope.end_date!,call_id:"fresh-inquiry:line",source:"native_inquiry_basket"},
+  {names:[],kind:"basket",days:1,total_gbp:50,start_date:scope.start_date!,end_date:scope.end_date!,items:[{name:"BMPCC 6K Full Frame",quantity:1}],call_id:"fresh-inquiry",source:"native_inquiry_basket",quote_role:"inquiry"},
+ ];
+ it("derives inquiry context from the validated native quote receipt shared by all paths",()=>{
+  expect(hasVerifiedNewInquiryContext({prices:evidence})).toBe(true);
+  expect(hasVerifiedNewInquiryContext({prices:[evidence[0]]})).toBe(false);
+  expect(hasVerifiedNewInquiryContext({prices:[{...evidence[1],source:"lab_order_quote"}]})).toBe(false);
+  expect(hasVerifiedNewInquiryContext({rental_request:{kind:"inquiry"}})).toBe(true);
+  expect(hasVerifiedNewInquiryContext({stock_quotes:[{new_inquiry:true}]})).toBe(true);
+  expect(hasVerifiedNewInquiryContext({stock:[{new_inquiry:true}]})).toBe(true);
+ });
+ it("accepts the exact explicit inquiry total in the production guard and Lab rubric",()=>{
+  const newInquiry=hasVerifiedNewInquiryContext({prices:evidence});
+  expect(unsupportedPriceClaims(candidate,evidence,scope,"",undefined,undefined,newInquiry)).toEqual([]);
+  const guard=guardDraft(candidate,{history:[],lastRenterMessage:"My friend sent me with the referral basket.",stage:"INQUIRY",newInquiry,priceRequest:scope,priceEvidence:evidence});
+  expect(guard.flags.filter(flag=>flag.type==="PRICE_HALLUCINATION")).toEqual([]);
+  const rubric=scoreDraft({accountSlug:"dbcinema",draftText:candidate,lastRenterMessage:"My friend sent me with the referral basket.",rentalStage:"INQUIRY",newInquiry,priceRequest:scope,priceEvidence:evidence});
+  expect(rubric.results.find(row=>row.category==="pricing_quoting")?.status).toBe("pass");
+ });
+ it("does not lend an inquiry quote to a current booking or accept a changed basket, date, or total",()=>{
+  for(const changed of [
+   candidate.replace("Total: £50","Total: £51"),
+   candidate.replace("For 1 day (12 December 2026)","For 1 day (13 December 2026)"),
+   candidate.replace("Total: £50","Your current booking total remains £50"),
+  ])expect(unsupportedPriceClaims(changed,evidence,scope,"",undefined,undefined,true),changed).not.toEqual([]);
+  expect(unsupportedPriceClaims(candidate,evidence,scope)).not.toEqual([]);
+  expect(unsupportedPriceClaims(candidate,evidence,scope,"",undefined,undefined,false)).not.toEqual([]);
+  expect(scoreDraft({accountSlug:"dbcinema",draftText:candidate,lastRenterMessage:"My friend sent me with the referral basket.",rentalStage:"INQUIRY",priceRequest:scope,priceEvidence:evidence}).results.find(row=>row.category==="pricing_quoting")?.status).toBe("fail");
+ });
+});
 describe("separate item prices after a parenthesized daily rate",()=>{
  const scope:StockRequest={start_date:"2026-10-20",end_date:"2026-10-21",items:[{name:"BMPCC 6K Full Frame",quantity:1}]};
  const receipts:PriceEvidence[]=[
@@ -209,6 +380,16 @@ it("requires the revised basket total to have the same native members",()=>{
  expect(unsupportedPriceClaims("The updated total is £170.",[{...basket,items:[scope.items[0]]}],scope)).toHaveLength(1);
 });
 
+it("validates the deterministic confirmation against its accepted Lab transaction receipt",()=>{
+ const scope:StockRequest={start_date:"2026-12-10",end_date:"2026-12-12",items:[{name:"Sony FX3",quantity:2}]};
+ const receipt:PriceEvidence={names:["Sony FX3"],kind:"basket",items:scope.items,days:3,total_gbp:252,start_date:scope.start_date!,end_date:scope.end_date!,
+  source:"lab_order_transaction",call_id:"lab-action:accepted-complete-basket"};
+ const text="Done — I've updated the items and rental dates as agreed. The new total is £252.00.";
+ expect(unsupportedPriceClaims(text,[receipt],scope)).toEqual([]);
+ expect(unsupportedPriceClaims(text.replace("£252.00","£251.00"),[receipt],scope)).toHaveLength(1);
+ expect(unsupportedPriceClaims(text,[{...receipt,items:[{name:"Sony FX3",quantity:1}]}],scope)).toHaveLength(1);
+});
+
 it("keeps an explicit current booking total separate from the preceding extra-item quote",()=>{
  const scope:StockRequest={start_date:"2026-10-06",end_date:"2026-10-07",items:[{name:"Sony A7 II",quantity:1}]};
  const evidence:PriceEvidence[]=[{names:["Sony 28-70mm"],kind:"rental",total_gbp:36,daily_rate_gbp:18,days:2,quantity:1,source:"native",call_id:"lens"},{names:[],items:scope.items,kind:"basket",total_gbp:56,days:2,start_date:scope.start_date!,end_date:scope.end_date!,source:"native_order",call_id:"current"}];
@@ -229,13 +410,31 @@ it("checks your updated total against the amended native basket without borrowin
 
 it("rejects an incomplete required-adapter quote while allowing grounded component or complete prices", async () => {
  const { incompleteSetupQuotes } = await import("./price_claims");
- const evidence: any[] = [{ names: ["Blazar Remus 100mm"], kind: "rental", total_gbp: 50, required_accessory_names: ["PL to L mount"], call_id: "lens", source: "hygglo_tier" },
+ const evidence: PriceEvidence[] = [{ names: ["Blazar Remus 100mm"], kind: "rental", total_gbp: 50, required_accessory_names: ["PL to L mount"], call_id: "lens", source: "hygglo_tier" },
   { names: ["PL to L mount"], kind: "rental", daily_rate_gbp: 10, total_gbp: 20, call_id: "adapter", source: "hygglo_tier" },
   { names: [], kind: "basket", total_gbp: 70, proposal: { base_items: [], added_items: [{ name: "Blazar Remus 100mm", quantity: 1 }, { name: "PL to L mount", quantity: 1 }] }, call_id: "whole", source: "native_lab_proposal" }];
  expect(incompleteSetupQuotes("Blazar Remus 100mm is £50 for your dates. You need my PL to L mount adapter, which is available.", evidence)).toHaveLength(1);
  expect(incompleteSetupQuotes("Blazar Remus 100mm is £50 and the PL to L mount adapter is £20 for your dates.", evidence)).toEqual([]);
  expect(incompleteSetupQuotes("Blazar Remus 100mm with my PL to L mount adapter would be £70 extra in total.", evidence)).toEqual([]);
  expect(incompleteSetupQuotes("Blazar Remus 100mm is unavailable. Your booking remains £124.", evidence)).toEqual([]);
+});
+
+describe("a single-item addition followed by a combined basket total",()=>{
+ const scope:StockRequest={start_date:"2026-12-13",end_date:"2026-12-13",items:[{name:"BMPCC 6K Full Frame",quantity:1}]};
+ const added=[{name:"BMPCC 6K Pro",quantity:1}];
+ const receipts:PriceEvidence[]=[
+  {names:["BMPCC 6K Full Frame"],kind:"rental",days:1,quantity:1,daily_rate_gbp:50,total_gbp:50,start_date:scope.start_date!,end_date:scope.end_date!,source:"lab_order_quote",call_id:"current-line"},
+  {names:["BMPCC 6K Pro","Blackmagic BMPCC6K 6K Pro Digital Cinema Camera | SSD Cage Sony Monitor Video"],kind:"rental",days:1,quantity:1,daily_rate_gbp:35,total_gbp:35,source:"hygglo_tier",call_id:"server-price"},
+  {names:["BMPCC 6K Pro"],kind:"rental",days:1,quantity:1,daily_rate_gbp:35,total_gbp:35,start_date:scope.start_date!,end_date:scope.end_date!,quote_role:"addition",source:"native_lab_proposal",call_id:"proposal:line"},
+  {names:[],kind:"basket",days:1,total_gbp:85,start_date:scope.start_date!,end_date:scope.end_date!,items:[...scope.items,...added],source:"native_lab_proposal",call_id:"proposal",proposal:{base_items:scope.items,added_items:added,additional_cost_gbp:35}},
+ ];
+ const text="The BMPCC 6K Pro is available on 13 December 2026. Adding it would be an extra £35, bringing the combined total to £85 for the 1-day rental. Let me know if you would like me to go ahead and update the request.";
+ it("accepts the exact source-backed total after the separately quoted addition price",()=>expect(check(text,receipts,scope)).toEqual([]));
+ it("keeps amount, item and receipt dates tied to the proposed basket",()=>{
+  for(const wrong of [text.replace("£85","£86"),text.replace("£35","£36"),text.replace("BMPCC 6K Pro","Sony FX3")]) expect(check(wrong,receipts,scope),wrong).not.toEqual([]);
+  const wrongDate=receipts.map(receipt=>receipt.call_id==="proposal"?{...receipt,start_date:"2026-12-14",end_date:"2026-12-14"}:receipt);
+  expect(check(text,wrongDate,scope)).not.toEqual([]);
+ });
 });
 
 describe("native component prices followed by their addition total",()=>{

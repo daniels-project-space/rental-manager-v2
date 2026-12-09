@@ -10,6 +10,8 @@ const repo = path.resolve(__dirname, "../.."),
   publicDir = path.join(work, "public");
 fs.mkdirSync(publicDir);
 const output = process.env.RM_QA_OUTPUT ?? work;
+const substitution = process.env.RM_QA_SUBSTITUTION === "1";
+const fixture = substitution ? "substitution" : process.env.RM_QA_FULL_PAGE ? "full-page" : "harness";
 fs.mkdirSync(output, { recursive: true });
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const child = (file, args, options = {}) =>
@@ -25,7 +27,8 @@ let browser, server;
   process.chdir(repo);
   const req = createRequire(repo + "/package.json");
   const esbuild = createRequire(require.resolve("tsx"))("esbuild");
-  const css = await req("postcss")([req("@tailwindcss/postcss")()]).process(
+  const tailwindPostcss = req.resolve("@tailwindcss/postcss");
+  const css = await createRequire(tailwindPostcss)("postcss")([req(tailwindPostcss)()]).process(
     fs
       .readFileSync(repo + "/src/app/globals.css", "utf8")
       .replace(
@@ -36,13 +39,13 @@ let browser, server;
   );
   fs.writeFileSync(publicDir + "/tailwind.css", css.css);
   await esbuild.build({
-    entryPoints: [__dirname + (process.env.RM_QA_FULL_PAGE ? "/full-page.tsx" : "/harness.tsx")],
+    entryPoints: [__dirname + "/" + fixture + ".tsx"],
     bundle: true,
     external: ["/fonts/*"],
     outfile: publicDir + "/bundle.js",
     loader: { ".tsx": "tsx", ".ts": "ts", ".module.css": "local-css" },
     jsx: "automatic",
-    alias: { "convex/react": __dirname + "/transport.tsx", "next/navigation": __dirname + "/navigation.ts", "@": repo + "/src" },
+    alias: { "convex/react": __dirname + (substitution ? "/substitution-transport.ts" : "/transport.tsx"), "next/navigation": __dirname + "/navigation.ts", "@": repo + "/src" },
     nodePaths: [repo + "/node_modules"],
     define: { "process.env": "{}", "process.env.NODE_ENV": '"development"', "globalThis.__RM_QA_FULL_PAGE": process.env.RM_QA_FULL_PAGE ? "true" : "false", "globalThis.__RM_QA_READ_VALUES": process.env.RM_QA_READ_VALUES ? fs.readFileSync(process.env.RM_QA_READ_VALUES,"utf8") : "{}" },
   });
@@ -140,7 +143,7 @@ let browser, server;
   console.log(
     "Testing Dashboard layout with fixture-only transport and external DNS disabled.",
   );
-  await child(process.execPath, [__dirname + (process.env.RM_QA_FULL_PAGE ? "/full-page.cjs" : "/design.cjs")], { env });
+  await child(process.execPath, [__dirname + (fixture === "harness" ? "/design.cjs" : "/" + fixture + ".cjs")], { env });
   console.log(
     "Dashboard layout fixture checks passed. Receipts: " + output,
   );

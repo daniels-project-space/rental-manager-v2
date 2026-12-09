@@ -1,9 +1,15 @@
 import {describe,it,expect} from 'vitest';
-import {claimsBookingConfirmation,claimsCurrentOwnerApproval,hasPickupDisclosure,unsupportedBookingDateClaims} from './booking_reply_claims';
+import {claimsBookingConfirmation,claimsCurrentOwnerApproval,hasPickupDisclosure,invitesBookingNextStep,unsupportedBookingDateClaims} from './booking_reply_claims';
 import {rentalStage,rentalReplyPermissions} from './rental_stage';
 import {guardDraft} from './draft_guard';
 const address='12 Example Road, London, W1A 1AA';
 describe('current rental reply permissions',()=>{
+ it('recognizes ordinary booking invitations while leaving explanations and refusals alone',()=>{
+  for(const text of ["Let me know if you'd like to proceed with the booking.","You can go ahead with your new request.","Please submit the rental request.","Please submit it from your account."])
+   expect(invitesBookingNextStep(text),text).toBe(true);
+  for(const text of ["I can't proceed with the booking until you accept the pickup area.","I can explain the next steps if you want.","I can go ahead and update your request."])
+   expect(invitesBookingNextStep(text),text).toBe(false);
+ });
  it('does not transfer current confirmation to an undated separate inquiry',()=>{
   const dates={start_date:'2026-10-08',end_date:'2026-10-09'};
   for(const text of ['Your new rental is confirmed.','Your booking is approved.','You are booked.','Your new rental is confirmed for 8 to 9 October.'])expect(unsupportedBookingDateClaims(text,dates,true)).toEqual([text]);
@@ -52,12 +58,32 @@ describe('current rental reply permissions',()=>{
   for(const text of [`Collect from ${address}.`,'The address is 12 Example Road.','It is not at W1A 1AA.'])expect(hasPickupDisclosure(text,[address])).toBe(true);
   expect(hasPickupDisclosure('Collect at 17 Another Street, SW1A 1AA.')).toBe(true);
   expect(hasPickupDisclosure('Delivery to your W1A 2AB postcode needs a location check.')).toBe(false);
+  expect(hasPickupDisclosure('Round-trip delivery and collection to SW1A 1AA is £35.',[],undefined,['Can you quote delivery to SW1A 1AA?'])).toBe(false);
+  expect(hasPickupDisclosure('We can deliver to and collect from E1 6AN. Delivery and collection is £62.', ['10 Northumberland Street, London WC2N 5DB'], undefined, ['Can you deliver and collect from E1 6AN?'])).toBe(false);
+  expect(hasPickupDisclosure('We can deliver to and collect from E1 6AN.', ['10 Northumberland Street, London WC2N 5DB'])).toBe(true);
+  expect(hasPickupDisclosure('We can deliver to E1 6AN; collection is from 10 Northumberland Street, London WC2N 5DB.', ['10 Northumberland Street, London WC2N 5DB'])).toBe(true);
+  expect(hasPickupDisclosure('Delivery to SW1A 1AA is available; collect from 17 Another Street, SW1A 1AA.')).toBe(true);
+  expect(hasPickupDisclosure('Delivery to SW1A 1AA is available; pickup will be 17 Another Street.')).toBe(true);
   expect(hasPickupDisclosure('Pickup is in central London. I can send the exact address once confirmed.',[address,'central London'])).toBe(false);
  });
+ it('allows the owner-approved vague area while still protecting the exact pickup details',()=>{
+  const source='The Grand Building, Trafalgar Square, London, WC2N 5EJ, outside Waterstones bookstore';
+  expect(hasPickupDisclosure('Collection is arranged from the Trafalgar Square area. Would that work for you?',[source],'Trafalgar Square area')).toBe(false);
+  expect(hasPickupDisclosure('The exact pickup is outside Waterstones bookstore, Trafalgar Square, London WC2N 5EJ.',[source],'Trafalgar Square area')).toBe(true);
+ });
  it('uses the same disclosure predicate in the generation guard without forbidding a real return',()=>{
-  const text=`You can collect from ${address}.`,opts={history:[],lastRenterMessage:'Where do I collect?',pickupPrivacySources:[address]};
+  const text=`You can collect from ${address}.`,opts={history:[],lastRenterMessage:'Can you send the pickup details now?',pickupPrivacySources:[address]};
   expect(guardDraft(text,{...opts,stage:'COMPLETED'}).flags.some(f=>f.type==='PICKUP_DETAILS_EARLY')).toBe(true);
   expect(guardDraft(text,{...opts,stage:'CONFIRMED_UPCOMING'}).flags.some(f=>f.type==='PICKUP_DETAILS_EARLY')).toBe(false);
   expect(guardDraft(`Return it to ${address}.`,{...opts,stage:'IN_USE'}).flags.some(f=>f.type==='PICKUP_DETAILS_EARLY')).toBe(false);
+ });
+ it('allows a renter-provided delivery postcode without exposing the owner pickup point',()=>{
+  const text='Yes, we can arrange delivery and collection for E1 6AN. The total charge for both is £62.';
+  const opts={history:[{role:'renter' as const,content:'Can you deliver and collect the BMPCC kit from E1 6AN?'}],lastRenterMessage:'Thanks, what is the total charge?',newInquiry:true,
+   pickupArea:'Northumberland Street area',pickupPrivacySources:['10 Northumberland Street, London WC2N 5DB'],verifiedDeliveryFeeGbp:62};
+  const result=guardDraft(text,opts);
+  expect(result.flags.some(flag=>flag.type==='PICKUP_DETAILS_EARLY')).toBe(false);
+  expect(guardDraft('We can deliver and collect from E1 6AN; the exact pickup is 10 Northumberland Street, London WC2N 5DB.',opts).flags.some(flag=>flag.type==='PICKUP_DETAILS_EARLY')).toBe(true);
+  expect(guardDraft('Delivery is £62; pickup is 10 Northumberland Street, London WC2N 5DB.',opts).flags.some(flag=>flag.type==='PICKUP_DETAILS_EARLY')).toBe(true);
  });
 });

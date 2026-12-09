@@ -6,6 +6,7 @@ import { useAccount } from "@/lib/account-context";
 import { Card } from "@/components/ui/Card";
 import { SkeletonBlock } from "@/components/ui/SkeletonBlock";
 import { useCalendarOverlay } from "@/lib/dashboard/calendar-overlay-context";
+import { rentalCalendarTimestamp } from "@/lib/rental-calendar-time";
 
 // ── Types inferred from convex/calendar.ts return shape ─────────────────────
 type ChipData = {
@@ -139,41 +140,51 @@ function fmtFullDate(iso: string): string {
   return d.toLocaleString("en", { weekday: "long", day: "numeric", month: "long" });
 }
 
-/** Live progress label + percent for a booking.
- *
- * STATUS (upcoming/active/completed) is decided by a date-STRING compare of the
- * effective pickup/return dates against the London-business "today", so it
- * matches the backend Active tab exactly (isOngoing: pick<=today<=ret;
- * isUpcoming: pick>today). Previously status came from browser-LOCAL instant
- * math (Date.now() vs start/end ms), which disagreed with the UTC-based Active
- * tab just after London midnight (a rental read active here but upcoming
- * there). The PERCENTAGE within an active rental stays time-interpolated for a
- * smooth live bar.
- */
-function computeProgress(
-  start: string | null | undefined,
-  end: string | null | undefined,
-  pickupTime: string | null,
-  returnTime: string | null,
-): { pct: number; label: string; status: "upcoming" | "active" | "completed" } {
+type RentalProgress = {
+  pct: number;
+  label: string;
+  status: "upcoming" | "active" | "completed" | "due" | "time-unavailable";
+};
+
+function handoverTimestamp(
+  date: string | null | undefined,
+  time: string | null,
+  website: boolean,
+  legacyEndOfDay = false,
+): number | null {
+  if (!date) return null;
+  if (website) {
+    if (!time) return null;
+    try {
+      return rentalCalendarTimestamp(date, time.slice(0, 5));
+    } catch {
+      return null;
+    }
+  }
+  const instant = new Date(date + "T00:00:00");
+  if (time) {
+    const [hour, minute] = time.split(":").map(Number);
+    instant.setHours(hour, minute || 0, 0, 0);
+  } else if (legacyEndOfDay) {
+    instant.setHours(23, 59, 59, 999);
+  }
+  return instant.getTime();
+}
+
+function computeProgress(chip: ChipData): RentalProgress {
+  const website = chip.accountSlug === "dbcinema_web";
+  const start = chip.pickupDate ?? chip.startDate;
+  const end = chip.returnDate ?? chip.endDate;
   if (!start || !end) return { pct: 0, label: "", status: "upcoming" };
-  const startD = new Date(start + "T00:00:00");
-  if (pickupTime) {
-    const [h, m] = pickupTime.split(":").map(Number);
-    startD.setHours(h, m || 0, 0, 0);
-  }
-  const endD = new Date(end + "T00:00:00");
-  if (returnTime) {
-    const [h, m] = returnTime.split(":").map(Number);
-    endD.setHours(h, m || 0, 0, 0);
-  } else {
-    endD.setHours(23, 59, 59, 999);
-  }
-  const startMs = startD.getTime();
-  const endMs = endD.getTime();
   const now = Date.now();
-  // Fully TIME-aware now (was day-based): before the pickup MOMENT = upcoming
-  // (the red lead-up), after the return MOMENT = returned (green), between = out.
+  const startMs = handoverTimestamp(start, chip.pickupTime, website);
+  const endMs = handoverTimestamp(end, chip.returnTime, website, true);
+  if (website && (endMs !== null ? now >= endMs : TODAY_ISO() > end)) {
+    return { pct: 0, label: "Scheduled return passed", status: "due" };
+  }
+  if (startMs === null || endMs === null) {
+    return { pct: 0, label: "Handover time unavailable", status: "time-unavailable" };
+  }
   if (now < startMs) {
     const mins = Math.round((startMs - now) / 60000);
     const label =
@@ -186,7 +197,7 @@ function computeProgress(
   if (now >= endMs) {
     return { pct: 100, label: "Returned", status: "completed" };
   }
-  // Active: picked up, not yet returned. PCT is time-interpolated, clamped [1,99].
+  // Interpolate the scheduled window and reserve 100% for completion.
   const pct =
     endMs > startMs
       ? Math.min(99, Math.max(1, Math.round(((now - startMs) / (endMs - startMs)) * 100)))
@@ -220,15 +231,8 @@ function nextPickupLeadup(pickups: ChipData[]): { fillPct: number; countdown: st
   const now = Date.now();
   let bestMs = Infinity;
   for (const c of pickups) {
-    const eff = c.pickupDate ?? c.startDate ?? null;
-    if (!eff) continue;
-    const d = new Date(eff + "T00:00:00");
-    if (c.pickupTime) {
-      const [h, m] = c.pickupTime.split(":").map(Number);
-      d.setHours(h, m || 0, 0, 0);
-    }
-    const ms = d.getTime();
-    if (ms > now && ms < bestMs) bestMs = ms;
+    const ms = handoverTimestamp(c.pickupDate ?? c.startDate, c.pickupTime, c.accountSlug === "dbcinema_web");
+    if (ms !== null && ms > now && ms < bestMs) bestMs = ms;
   }
   if (bestMs === Infinity) return null;
   const untilMs = bestMs - now;
@@ -245,20 +249,14 @@ function nextPickupLeadup(pickups: ChipData[]): { fillPct: number; countdown: st
 function dayNextEventMs(day: DayData): number {
   const now = Date.now();
   let best = Infinity;
-  const consider = (dateStr: string | null | undefined, timeStr: string | null) => {
-    if (!dateStr) return;
-    const d = new Date(dateStr + "T00:00:00");
-    if (timeStr) {
-      const [h, m] = timeStr.split(":").map(Number);
-      d.setHours(h, m || 0, 0, 0);
-    } else {
-      d.setHours(23, 59, 59, 999);
-    }
-    const ms = d.getTime();
-    if (ms >= now && ms < best) best = ms;
+  const consider = (chip: ChipData, pickup: boolean) => {
+    const date = pickup ? chip.pickupDate ?? chip.startDate : chip.returnDate ?? chip.endDate;
+    const time = pickup ? chip.pickupTime : chip.returnTime;
+    const ms = handoverTimestamp(date, time, chip.accountSlug === "dbcinema_web", true);
+    if (ms !== null && ms >= now && ms < best) best = ms;
   };
-  for (const c of day.pickups) consider(c.pickupDate ?? c.startDate, c.pickupTime);
-  for (const c of day.returns ?? []) consider(c.returnDate ?? c.endDate, c.returnTime);
+  for (const c of day.pickups) consider(c, true);
+  for (const c of day.returns ?? []) consider(c, false);
   return best;
 }
 
@@ -405,28 +403,17 @@ function ProgressTimeline({
   progress,
 }: {
   chip: ChipData;
-  progress: { pct: number; label: string; status: "upcoming" | "active" | "completed" };
+  progress: RentalProgress;
 }) {
   const isActive = progress.status === "active";
   const isCompleted = progress.status === "completed";
   const isUpcoming = progress.status === "upcoming";
 
   // RED lead-up: how close we are to the pickup MOMENT (fills over a 72h horizon).
-  const pickupMs = (() => {
-    const d0 = chip.pickupDate ?? chip.startDate;
-    if (!d0) return null;
-    const d = new Date(d0 + "T00:00:00");
-    if (chip.pickupTime && /^\d\d:\d\d/.test(chip.pickupTime)) {
-      const [h, m] = chip.pickupTime.split(":").map(Number);
-      d.setHours(h, m || 0, 0, 0);
-    }
-    return d.getTime();
-  })();
+  const pickupMs = handoverTimestamp(chip.pickupDate ?? chip.startDate, chip.pickupTime, chip.accountSlug === "dbcinema_web");
   const untilPickupH = pickupMs != null ? (pickupMs - Date.now()) / 3_600_000 : 72;
   const leadFill = Math.max(6, Math.min(100, Math.round((1 - untilPickupH / 72) * 100)));
   const soon = isUpcoming && untilPickupH <= 6;
-  // Tick fast in the final stretch of a lead-up, else once a minute while live.
-  useTick(soon ? 1000 : 60_000, isActive || isUpcoming);
 
   // Bar fill + colour by lifecycle: RED lead-up → BLUE while out (incl. away —
   // it's still an ongoing rental) → GREEN once returned. The GREY for away lives
@@ -442,7 +429,11 @@ function ProgressTimeline({
     : isUpcoming
       ? soon ? "0 0 8px rgba(239,68,68,0.85)" : "0 0 6px rgba(239,68,68,0.45)"
       : "0 0 10px rgba(59,130,246,0.55), inset 0 0 6px rgba(255,255,255,0.18)";
-  const labelColor = isCompleted ? "#22c55e" : isUpcoming ? "#f87171" : "#60a5fa";
+  const labelColor =
+    progress.status === "due" ? "#fbbf24"
+    : isCompleted ? "#22c55e"
+    : isUpcoming ? "#f87171"
+    : "#60a5fa";
   const labelIcon = isCompleted ? "✓" : isUpcoming ? "⏱" : "●";
 
   return (
@@ -453,7 +444,7 @@ function ProgressTimeline({
           <span className="text-emerald-400">▶</span>
           <span className="font-mono text-emerald-200 text-[13px] font-semibold">{fmt12Short(chip.pickupTime)}</span>
           <span className="text-[#6b6f80]">·</span>
-          <span className="text-[#9ca3af]">{dayShort(chip.startDate)}</span>
+          <span className="text-[#9ca3af]">{dayShort(chip.pickupDate ?? chip.startDate)}</span>
         </span>
         <span className="text-violet-300/90 flex items-center gap-1">
           <span className="text-[#9ca3af]">{dayShort(chip.returnDate ?? chip.endDate)}</span>
@@ -553,12 +544,11 @@ function ProgressTimeline({
             </span>
           )}
         </span>
-        <span
-          className="font-mono text-[#6b6f80]"
-          style={{ letterSpacing: "0.5px" }}
-        >
-          {progress.pct.toString().padStart(2, "0")}%
-        </span>
+        {(isActive || isUpcoming || isCompleted) && (
+          <span className="font-mono text-[#6b6f80]" style={{ letterSpacing: "0.5px" }}>
+            {progress.pct.toString().padStart(2, "0")}%
+          </span>
+        )}
       </div>
     </div>
   );
@@ -613,14 +603,17 @@ function BookingCard({ chip }: { chip: ChipData }) {
   const range = fmtRange(chip.startDate, chip.endDate);
   const pickupLabel = fmtTimeWithDate(chip.pickupTime, effPickupDate);
   const returnLabel = fmtTimeWithDate(chip.returnTime, effReturnDate);
-  const progress = computeProgress(effPickupDate, effReturnDate, chip.pickupTime, chip.returnTime);
+  const progress = computeProgress(chip);
+  const pickupMs = handoverTimestamp(effPickupDate, chip.pickupTime, chip.accountSlug === "dbcinema_web");
+  const pickupSoon = progress.status === "upcoming" && pickupMs !== null && pickupMs - Date.now() <= 6 * 3_600_000;
+  useTick(pickupSoon ? 1_000 : 60_000, progress.status === "upcoming" || progress.status === "active" || progress.status === "time-unavailable");
   const noteLines = splitNotes(chip.notes);
-  // Card accent by lifecycle so the whole card reads at a glance (Daniel):
-  // RED = lead-up to pickup, BLUE = out, GREEN = returned, GREY = away all day.
+  // The card accent distinguishes scheduled progress from a completed return.
   const lifeState = kind === "away" ? "away" : progress.status;
   const stateAccent =
     lifeState === "completed" ? "#22c55e"
     : lifeState === "upcoming" ? "#ef4444"
+    : lifeState === "due" ? "#fbbf24"
     : lifeState === "away" ? "#9ca3af"
     : "#3b82f6";
   // Whole-card background tint: GREEN once returned, GREY while away/out-all-day

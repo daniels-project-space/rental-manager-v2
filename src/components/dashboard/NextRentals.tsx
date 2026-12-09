@@ -28,6 +28,7 @@ type ItemTile = { name: string; image_url: string | null; qty: number };
 
 type ConcurrentReturn = {
   reservation_id: string;
+  event_key?: string;
   renter_name: string | null;
   account_slug: string;
   start_date: string | null;
@@ -50,6 +51,13 @@ type Pickup = Omit<ConcurrentReturn, "role"> & {
   role: "pickup";
   concurrent_returns: ConcurrentReturn[];
 };
+
+const handoverKey = (event: Pick<ConcurrentReturn, "event_key" | "reservation_id">) => event.event_key ?? event.reservation_id;
+
+function itemCount(event: Pick<ConcurrentReturn, "event_key" | "items" | "item_tiles">) {
+  if (!event.item_tiles.length) return event.items.length;
+  return event.event_key ? event.item_tiles.reduce((count, item) => count + item.qty, 0) : event.item_tiles.length;
+}
 
 // Bucket for visual density.
 type Density = "hero" | "medium" | "compact" | "passed";
@@ -147,13 +155,14 @@ function OutChips({
   tiles,
   items,
   density,
+  totalCount,
 }: {
   tiles: ItemTile[];
   items: string[];
   density: Density;
+  totalCount: number;
 }) {
   const hasTiles = tiles.length > 0;
-  const totalCount = hasTiles ? tiles.length : items.length;
 
   // Compact + passed: collapse to a single item-count chip — keeps the rail tidy.
   if (density === "compact" || density === "passed") {
@@ -238,17 +247,15 @@ function InChips({
   if (returns.length === 0) return null;
 
   if (density === "compact" || density === "passed") {
-    const totalItems = returns.reduce(
-      (acc, r) => acc + (r.item_tiles.length > 0 ? r.item_tiles.length : r.items.length),
-      0,
-    );
+    const totalItems = returns.reduce((count, event) => count + itemCount(event), 0);
+    const renters = new Set(returns.map(event => event.reservation_id)).size;
     return (
       <div className="mt-2 flex items-center gap-2">
         <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300/80">
           ← Back
         </span>
         <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
-          {returns.length} renter{returns.length === 1 ? "" : "s"} · {totalItems}{" "}
+          {renters} renter{renters === 1 ? "" : "s"} · {totalItems}{" "}
           {totalItems === 1 ? "item" : "items"}
         </span>
       </div>
@@ -266,7 +273,7 @@ function InChips({
           const hasTiles = tiles.length > 0;
           return (
             <div
-              key={r.reservation_id}
+              key={handoverKey(r)}
               className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-amber-200"
             >
               <div className="flex items-center gap-2 text-[11px]">
@@ -421,7 +428,7 @@ const PickupCard = memo(function PickupCard({
         <ProgressBar density={density} />
       </div>
 
-      <OutChips tiles={pickup.item_tiles} items={pickup.items} density={density} />
+      <OutChips tiles={pickup.item_tiles} items={pickup.items} density={density} totalCount={itemCount(pickup)} />
       <InChips returns={pickup.concurrent_returns} density={density} />
     </div>
   );
@@ -465,7 +472,7 @@ function EmptyState({ day }: { day: "today" | "tomorrow" }) {
         ⏱
       </div>
       <div className="mt-3 text-base font-semibold text-slate-200">All clear</div>
-      <div className="mt-1 text-xs text-slate-500">No pickups scheduled for {day}.</div>
+      <div className="mt-1 text-xs text-slate-500">No handovers scheduled for {day}.</div>
     </div>
   );
 }
@@ -508,12 +515,12 @@ export function NextRentals() {
   // Identify the next-up pickup (first one >= now today; first one tomorrow).
   const nextUpId = useMemo(() => {
     if (!data || data.pickups.length === 0) return null;
-    if (day === "tomorrow") return data.pickups[0].reservation_id;
+    if (day === "tomorrow") return handoverKey(data.pickups[0]);
     const nowHM = `${String(now.getHours()).padStart(2, "0")}:${String(
       now.getMinutes(),
     ).padStart(2, "0")}`;
     const next = data.pickups.find((p) => (p.pickup_time ?? "23:59") >= nowHM) ?? data.pickups[0];
-    return next.reservation_id;
+    return handoverKey(next);
   }, [data, now, day]);
 
   /**
@@ -573,9 +580,10 @@ export function NextRentals() {
   }
 
   const pickupCount = data?.pickups.length ?? 0;
-  const returnCount =
-    (data?.unpairedReturns.length ?? 0) +
-    (data?.pickups.reduce((acc, p) => acc + p.concurrent_returns.length, 0) ?? 0);
+  const returnCount = new Set([
+    ...(data?.unpairedReturns ?? []),
+    ...(data?.pickups.flatMap(p => p.concurrent_returns) ?? []),
+  ].map(handoverKey)).size;
   const headerDate = useMemo(() => formatHeaderDate(day), [day]);
 
   return (
@@ -649,18 +657,19 @@ export function NextRentals() {
             <SkeletonCard />
           </div>
         ) : data.pickups.length === 0 ? (
-          <EmptyState day={day} />
+          data.unpairedReturns.length === 0 && <EmptyState day={day} />
         ) : (
           <div className="relative ml-1.5 space-y-3 border-l border-emerald-500/20 pl-4">
             {data.pickups.map((p) => {
-              const isNext = p.reservation_id === nextUpId;
+              const key = handoverKey(p);
+              const isNext = key === nextUpId;
               const minutes = minutesUntil(p.pickup_time);
               const density = densityFor(isNext, minutes);
               const progressPct = progressPctFor(isNext, minutes);
               const countdown = countdownLabel(minutes);
               return (
                 <PickupCard
-                  key={p.reservation_id}
+                  key={key}
                   pickup={p as Pickup}
                   density={density}
                   progressPct={progressPct}
@@ -672,35 +681,45 @@ export function NextRentals() {
           </div>
         )}
 
-        {/* Footer — unpaired returns as a horizontal scroll of amber pills. */}
         {data && data.unpairedReturns.length > 0 && (
-          <div className="mt-4 border-t border-slate-800 pt-3">
+          <div className={data.pickups.length > 0 ? "mt-4 border-t border-slate-800 pt-3" : undefined}>
             <h3 className="mb-2 text-[11px] font-bold uppercase tracking-wider text-amber-300">
-              Other returns {day}
+              {data.pickups.length > 0 ? "Other returns" : "Returns"} {day}
             </h3>
-            <div className="flex gap-2 overflow-x-auto pb-1 [scrollbar-width:thin]">
+            <div className="flex items-start gap-2 overflow-x-auto p-0.5 pb-1 [scrollbar-width:thin]">
               {data.unpairedReturns.map((r) => {
-                const count = r.item_tiles.length > 0 ? r.item_tiles.length : r.items.length;
+                const count = itemCount(r);
                 const initial = (r.renter_name ?? "?").trim().charAt(0).toUpperCase() || "?";
-                const fullInfo = `${fmtTime(r.return_time) ?? "--:--"} · ${
-                  r.renter_name ?? "—"
-                } · ${count} ${count === 1 ? "item" : "items"}`;
+                const time = fmtTime(r.return_time);
+                const renter = r.renter_name ?? "Unknown renter";
+                const itemTotal = `${count} ${count === 1 ? "item" : "items"}`;
+                const equipment = r.item_tiles.length
+                  ? r.item_tiles.map(({ name, qty }) => qty > 1 ? `${name} ×${qty}` : name)
+                  : r.items;
                 return (
-                  <span
-                    key={r.reservation_id}
-                    title={fullInfo}
-                    className="shrink-0 inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200 transition-colors duration-150 hover:bg-amber-500/20"
-                  >
-                    <span className="font-semibold tabular-nums">
-                      {fmtTime(r.return_time) ?? "--:--"}
-                    </span>
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-500/20 text-[10px] font-bold text-amber-100">
-                      {initial}
-                    </span>
-                    <span className="text-amber-300/70 text-[10px] tabular-nums">
-                      {count} {count === 1 ? "item" : "items"}
-                    </span>
-                  </span>
+                  <details key={handoverKey(r)} className="group max-w-full shrink-0">
+                    <summary
+                      aria-label={`Return ${time ?? "time unavailable"}, ${renter}, ${itemTotal}`}
+                      className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200 transition-colors duration-150 hover:bg-amber-500/20 focus-visible:outline-2 focus-visible:outline-amber-300 [&::-webkit-details-marker]:hidden"
+                    >
+                      <span className="font-semibold tabular-nums">{time ?? "--:--"}</span>
+                      <span aria-hidden className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-500/20 text-[10px] font-bold text-amber-100">
+                        {initial}
+                      </span>
+                      <span className="text-[10px] tabular-nums text-amber-300/70">{itemTotal}</span>
+                      <span aria-hidden className="transition-transform group-open:rotate-180">▾</span>
+                    </summary>
+                    <div className="mt-2 max-w-56 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200">
+                      <p className="font-semibold [overflow-wrap:anywhere]">{renter}</p>
+                      {equipment.length > 0 ? (
+                        <ul className="mt-1 list-disc space-y-0.5 pl-4 [overflow-wrap:anywhere]">
+                          {equipment.map((label, index) => <li key={index}>{label}</li>)}
+                        </ul>
+                      ) : (
+                        <p className="mt-1 text-slate-400">No equipment listed.</p>
+                      )}
+                    </div>
+                  </details>
                 );
               })}
             </div>

@@ -1,19 +1,34 @@
 "use client";
 
 import { useState } from "react";
-import { useAction, usePaginatedQuery } from "convex/react";
+import { useAction, useConvexAuth, usePaginatedQuery, useQuery } from "convex/react";
 import { api } from "../../../convex/_generated/api";
+import { StorefrontSubstitutionReview } from "./StorefrontSubstitutionReview";
 
 type Filter = "all" | "marketing" | "other";
 type Draft = { marketingOnly: boolean; expectedUpdatedAt: number };
 
 export function MarketingListingsPanel() {
+  const { isAuthenticated, isLoading } = useConvexAuth();
+  const owner = useQuery(api.auth.state, isAuthenticated ? {} : "skip");
+  if (isLoading || (isAuthenticated && owner === undefined))
+    return <p role="status" className="p-4 text-sm text-white/55">Checking your owner session…</p>;
+  if (!isAuthenticated || owner?.authenticated !== true || owner.isOwner !== true)
+    return <section data-testid="marketing-listings-panel" className="rounded-2xl border border-white/10 bg-[#101114] p-4 text-sm text-white/65">
+      <h2 className="font-semibold text-white">Catalogue controls</h2>
+      <p className="mt-1">Sign in with the Rental Manager owner account to review listings or approve substitutions.</p>
+    </section>;
+  return <OwnerMarketingListingsPanel />;
+}
+
+function OwnerMarketingListingsPanel() {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [substitutionProduct, setSubstitutionProduct] = useState<{ productId: number; name: string } | null>(null);
   const { results, status, loadMore } = usePaginatedQuery(
     api.hygglo_products.adminMarketingListings,
     { accountSlug: "dbcinema", search: search.trim() || undefined },
@@ -122,14 +137,14 @@ export function MarketingListingsPanel() {
           const draft = drafts[String(item.productId)];
           const selected = draft?.marketingOnly ?? item.marketingOnly;
           return (
+            <article key={item.productId} className="min-w-0 overflow-hidden rounded-xl border border-white/10">
             <button
-              key={item.productId}
               type="button"
               data-marketing-listing={item.productId}
               aria-pressed={selected}
               aria-label={`${item.name}. ${selected ? "Marketing only" : "Not marketing only"}. Click to ${selected ? "remove tag" : "mark marketing only"}.`}
               onClick={() => toggle(item.productId, item.marketingOnly, item.updatedAt)}
-              className={`group flex min-h-40 min-w-0 flex-col rounded-xl border p-4 text-left transition ${selected ? "border-amber-300/55 bg-amber-300/[0.07] hover:bg-amber-300/[0.11]" : "border-white/10 bg-white/[0.025] hover:border-white/20 hover:bg-white/[0.05]"}`}
+              className={`group flex min-h-40 w-full min-w-0 flex-col border p-4 text-left transition ${selected ? "border-amber-300/55 bg-amber-300/[0.07] hover:bg-amber-300/[0.11]" : "border-transparent bg-white/[0.025] hover:bg-white/[0.05]"}`}
             >
               <div className="flex w-full items-start justify-between gap-3">
                 <div className="min-w-0">
@@ -150,6 +165,10 @@ export function MarketingListingsPanel() {
                 </span>
               </div>
             </button>
+            <button type="button" onClick={() => setSubstitutionProduct({ productId: item.productId, name: item.name })}
+              aria-label={`Review substitutions for ${item.name}`}
+              className="w-full border-t border-white/10 px-4 py-2 text-left text-xs text-amber-200 hover:bg-white/[0.08]">Review substitutions</button>
+            </article>
           );
         })}
         {status !== "LoadingFirstPage" && !visible.length && <p className="col-span-full py-8 text-center text-sm text-white/45">No listings match this search and filter.</p>}
@@ -160,6 +179,13 @@ export function MarketingListingsPanel() {
         {status === "CanLoadMore" && <button type="button" onClick={() => loadMore(24)} className="rounded-lg border border-white/15 px-4 py-2 text-xs text-white/70 hover:border-amber-200/60 hover:text-amber-100">Show more listings</button>}
         {status === "LoadingMore" && <span className="text-xs text-white/45">Loading more…</span>}
       </footer>
+      {substitutionProduct && <StorefrontSubstitutionReview
+        key={substitutionProduct.productId}
+        productId={substitutionProduct.productId}
+        listingName={substitutionProduct.name}
+        onClose={() => setSubstitutionProduct(null)}
+        onSaved={notice => { setMessage(notice); setError(""); setSubstitutionProduct(null); }}
+      />}
     </section>
   );
 }

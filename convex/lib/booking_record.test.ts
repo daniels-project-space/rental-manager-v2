@@ -32,9 +32,10 @@ describe("Native historical rental records",()=>{
   const r=record(),block=bookingRecordText(r),request={items:[{name:"TTArtisan 11mm",quantity:1}],start_date:"2026-10-22",end_date:"2026-10-24"};
   const prices=[{names:["TTArtisan 11mm"],kind:"rental" as const,total_gbp:60,days:3,quantity:1,start_date:request.start_date,end_date:request.end_date,call_id:"new-native",source:"native_inquiry_basket"}];
   const draft=block+"\n\nTTArtisan 11mm is £60 for 22 to 24 October.";
-  expect(unsupportedPriceClaims(draft,prices,request,"",r)).toEqual([]);
-  expect(unsupportedPriceClaims(draft.replace("£60","£42"),prices,request,"",r)).not.toEqual([]);
-  expect(unsupportedPriceClaims(draft.replace("£42","£43"),prices,request,"",r)).not.toEqual([]);
+  expect(unsupportedPriceClaims(draft,prices,request,"",r)).not.toEqual([]);
+  expect(unsupportedPriceClaims(draft,prices,request,"",r,null,true)).toEqual([]);
+  expect(unsupportedPriceClaims(draft.replace("£60","£42"),prices,request,"",r,null,true)).not.toEqual([]);
+  expect(unsupportedPriceClaims(draft.replace("£42","£43"),prices,request,"",r,null,true)).not.toEqual([]);
   expect(withoutBookingRecord(block+"\n"+block,r)).toContain("£42");
   expect(hasSingleBookingRecord(block+"\n"+block,r)).toBe(false);
  });
