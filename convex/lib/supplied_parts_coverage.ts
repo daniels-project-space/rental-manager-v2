@@ -23,7 +23,9 @@ export function coverReviewedSuppliedParts(declared:Declared,items:Master[],revi
   const components=declared.components.map(c=>({...c}));const unmatched:string[]=[];
   const bindings:Array<{masterId:string;part:string;pieceQty:number;piecesPerCountedUnit:number;requiredCountedUnits:number}>=[];
   for(const text of declared.unmatched){
-    const match=text.match(/^(\d+)x (.+)$/);const qty=match?Number(match[1]):0;const name=match?.[2]??"";const partRole=role(name);
+    const match=text.match(/^(\d+)x (.+)$/);const qty=match?Number(match[1]):0;
+    const name=(match?.[2]??"").replace(/\s*\(as pictured\)/gi," ").replace(/^(?:one)\s+/i,"").replace(/\s+/g," ").trim();
+    const partRole=role(name);
     if(!partRole||!Number.isSafeInteger(qty)||qty<1){unmatched.push(text);continue;}
     const candidates=masters.flatMap(master=>{
       const identities=[master.name_canonical,...master.aliases??[]];const allowed=new Set(identities.flatMap(words));

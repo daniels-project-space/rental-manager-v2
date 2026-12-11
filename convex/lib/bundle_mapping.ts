@@ -6,8 +6,11 @@ import { declaredLensIdentity } from "./declared_lens_identity";
 
 type Inventory = CountedMaster & { _id: unknown; name_canonical: string; kind?: string; qty?: number; aliases?: string[]; lens_mount?: string | null; status?: string; is_marketing_only?: boolean; track_independent_stock?: boolean };
 const mountTokens = new Set(["ef", "l", "rf", "e", "pl", "mount"]);
+// Multi-letter Roman generations alias to digits ("Nano II" and "Nano 2").
+// Single letters stay put: "V-mount" is not a 5, and a bare "x" is not 10.
+const numeralAlias: Record<string, string> = { ii:"2", iii:"3", iv:"4", vi:"6", vii:"7", viii:"8", ix:"9" };
 const tokens = (text: string) => (text.toLowerCase().replace(/(\d+)\s*(?:wah|wh|watt[ -]?hours?)\b/g,"$1wh").replace(/ø/g,"o").replace(/\bg\s*-?\s*master\b/g, "gm").replace(/\bfx\s+(\d+)\b/g, "fx$1").replace(/\ba\s+7\b/g, "a7").replace(/\ba7\s*(s|r)?\s*(iii|iv|ii|v)\b/g, "a7$1$2").match(/[a-z0-9]+/g) ?? [])
-  .map(token => token.length > 3 && token.endsWith("s") ? token.slice(0, -1) : token);
+  .map(token => numeralAlias[token] ?? (token.length > 3 && token.endsWith("s") ? token.slice(0, -1) : token));
 // Whole generic supplied hardware lines do not describe independent rentals.
 // Named or explicitly tracked matching pools still participate in coverage.
 const bundledHardware = /^(?:(?:mounting\s+)?(?:clamps?|clips?|brackets?)|antennas?|side\s+handles?|barn\s+doors?|soft\s+diffusion(?:\s+sheets?)?|power\s+adapters?|charging\s+cases?|fluid\s+head\s+handles?|remote triggers? for off-camera control|nozzle attachments?(?: \([^)]*\))?|filled smoke chamber fillings(?: \([^)]*\))?|rod rig systems?|manual follow focus wheels?|(?:DJI\s+)?(?:adapter|quick[- ]release|mounting)\s+plates?|sandbags?|gel\s+(?:kits?|sets?|sheets?))$/i;
@@ -42,7 +45,7 @@ function componentIdentity(name:string,items:Inventory[],genericHardware:boolean
     return result;
   };
   // An integrated tripod head is part of that tripod, not an extra standalone head.
-  const modelName = name.replace(/\s*\((?:featuring|capable of|same sensor as)\b[^)]*\)/gi, "");
+  const modelName = name.replace(/\s*\((?:featuring|capable of|same sensor as|as pictured)\b[^)]*\)/gi, "");
   const identityName = /\btripod\b.*\bwith\s+(?:an?\s+)?(?:integrated\s+)?fluid\s+head\b/i.test(modelName)
     ? modelName.split(/\bwith\b/i)[0].replace(/\bheavy[- ]duty\b/ig,"") : modelName;
   const lineTokens = new Set(tokens(identityName));
@@ -85,10 +88,20 @@ function componentIdentity(name:string,items:Inventory[],genericHardware:boolean
     const exactTrackedHardware = genericHardware && item.track_independent_stock === true &&
       all.join(" ") === tokens(name).join(" ");
     if (genericHardware && !exactTrackedHardware) continue;
-    if ((!exactTrackedHardware && required.length < 2) || !required.every(token => lineTokens.has(token))) continue;
-    if (required.length > specificity) { picked = item; specificity = required.length; ambiguous = false; }
-    else if (required.length === specificity && picked?._id !== item._id) ambiguous = true;
+    const missing = required.filter(token => !lineTokens.has(token));
+    // "5-in-1 reflector" is the panel. The catalogue noun "panel" is often omitted.
+    const reflectorPanel = missing.length === 1 && missing[0] === "panel" && /\b5\s*-\s*in\s*-\s*1\b/i.test(identityName) && /\breflector\b/i.test(identityName);
+    if ((!exactTrackedHardware && required.length < 2) || missing.length > 0 && !reflectorPanel) continue;
+    const score = required.length - missing.length;
+    if (score > specificity) { picked = item; specificity = score; ambiguous = false; }
+    else if (score === specificity && picked?._id !== item._id) ambiguous = true;
     }
+  }
+  // Generated copy names the pictured RGB panels "Aputure MC Pro". That
+  // parenthetical points at the bound panel; it is not a second light we stock.
+  if (!picked && !ambiguous && /\(as pictured\)/i.test(name) && /\brgb\b/i.test(identityName) && /\blights?\b/i.test(identityName)) {
+    const panels = candidates.filter(item => [item.name_canonical, ...(item.aliases ?? [])].some(alias => /^(?:led light panels rgb|rgb led light panels)$/i.test(alias.trim())));
+    if (panels.length === 1) picked = panels[0];
   }
   // An incidental line needs the full canonical/alias identity, not a fuzzy
   // guess from "batteries" or "card" to an unrelated stock pool.

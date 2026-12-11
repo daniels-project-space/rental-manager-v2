@@ -156,7 +156,7 @@ export function extractComponents(desc: string): {
     const q = p.match(/^(\d{1,2})\s*x?\s+(.*)$/);
     if (!q && /^(?:please\s+return\b|[([]\s*compatible\s+with\b)/i.test(p)) continue;
     const qty = q ? parseInt(q[1], 10) : 1;
-    let name = (q ? q[2] : p).trim().replace(/[.,;]+$/, "");
+    let name = (q ? q[2] : p).trim().replace(/[.,;]+$/, "").replace(/^(?:one)\s+/i, "");
     // Duplicate 1× wrappers are arithmetically identical. Different nested
     // counts remain ambiguous unless an existing reviewed allocation proves it.
     if(qty===1)name=name.replace(/^1\s*x\s+/i,"");
@@ -168,6 +168,8 @@ export function extractComponents(desc: string): {
     // A fragment with no letters or digits is a leftover delimiter, not a
     // component: a lone "*" survived the numeric-split fallback.
     if (!/[a-z0-9]/i.test(name)) continue;
+    // A contents heading cut off mid-word ("Camera &") is not a second body.
+    if (/^(?:cameras?|lenses?|media|audio|support|accessories|lighting|power|mounting|carry)\s*&\s*$/i.test(name)) continue;
     if (!name || NOISE_RE.test(name) || isProtectivePackaging(name) || ADDON_RE.test(name) || /\(\s*optional\s*\)\s*$/i.test(name)) continue;
     // Model and mount suffixes participate in identity and ambiguity checks.
     // Truncating here can silently turn a different kit into available stock.

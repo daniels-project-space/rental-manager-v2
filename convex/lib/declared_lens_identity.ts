@@ -1,13 +1,15 @@
 import { tokenize } from "./item_name_match";
 
 type Lens = { _id: unknown; name_canonical: string; aliases?: string[]; kind?: string; lens_mount?: string | null };
-const labels = tokenize("lens lenses zoom telephoto full frame mount professional wide angle set");
+const labels = tokenize("lens lenses zoom telephoto full frame mount professional wide angle set camera mirrorless cinema digital 4k");
 // G / GM / OSS are series labels this catalogue records on different names of
 // one lens. The 90mm macro is "G OSS" and the legacy alias "Sony GM 90mm".
 // Those labels may come from any same-focal name of that item. Aperture,
 // generation, macro and manufacturer tokens still have to sit on one name.
 const seriesLabels = new Set(["g", "gm", "oss"]);
+const sharedBrands = new Set(["sony", "canon", "blackmagic", "bmpcc", "fujifilm", "fuji", "nikon", "panasonic", "leica"]);
 const normalize = (text:string) => text.replace(/\bg\s*-?\s*master\b/gi,"GM").replace(/\bL[ -]series\b/gi,"")
+  .replace(/\bfx\s+(\d+)\b/gi,"FX$1")
   .replace(/\bSony\s+FE\b/gi,"Sony E")
   // Canon motor/stabilization labels do not change focal range, aperture or generation.
   .replace(/\bCanon\b([^;]*)/gi, (_,rest)=>"Canon"+rest.replace(/\b(?:USM|IS)\b/gi,"").replace(/\bL\b(?![ -]mount)/gi,""));
@@ -29,7 +31,16 @@ export function declaredLensIdentity<T extends Lens>(name: string, items: T[], c
   // metadata as that reader did; never override an explicitly different mount.
   const mount=normalize(name).match(/\b(ef|rf|pl|e|l)[ -]mount\b/i)?.[1]?.toLowerCase()
     ?? (/\bSony\s+FE\b/i.test(name)?"e":undefined);
-  const query = [...tokenize(normalize(name))].filter(t => !labels.has(t) && t!==mount);
+  // One bullet can name the bound body and its lens ("28-70mm Zoom Lens Sony FX 3").
+  // Drop that body's model tokens. Keep the shared brand so the lens maker still has to match.
+  const lineWords = tokenize(normalize(name));
+  const cameraHits = items.filter(item => ["camera", "camera_body"].includes(item.kind ?? "") &&
+    [item.name_canonical, ...(item.aliases ?? [])].some(surface => {
+      const words = tokenize(normalize(surface));
+      return words.size >= 2 && [...words].every(token => lineWords.has(token));
+    }));
+  const cameraWords = cameraHits.length === 1 ? tokenize(normalize(cameraHits[0].name_canonical)) : new Set<string>();
+  const query = [...lineWords].filter(t => !labels.has(t) && t!==mount && !(cameraWords.has(t) && !sharedBrands.has(t)));
   const prepare = (item: T, alias: string) => {
     const key=JSON.stringify([alias,item.lens_mount]);
     let prepared=cache?.get(key);
