@@ -40,6 +40,7 @@ import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
   MAX_NOTIFICATION_DELIVERY_ATTEMPTS,
+  NOTIFICATION_CLAIM_STALE_MS,
   notificationAttemptDue,
   notificationClaimAvailable,
   notificationRetryDelayMs,
@@ -293,6 +294,8 @@ export const replayRecentPreferenceSuppressedLowResponseRateAlerts = internalMut
         telegram_ok: undefined,
         telegram_eligible: undefined,
         telegram_suppressed: undefined,
+        telegram_send_started_at: undefined,
+        telegram_uncertain_at: undefined,
       });
       replayed++;
     }
@@ -443,6 +446,21 @@ export const claimPending = internalMutation({
     const claimed: Doc<"notification_events">[] = [];
     for (const event of rows) {
       if (claimed.length >= limit) break;
+      const staleClaim = typeof event.dispatch_claimed_at === "number" &&
+        now - event.dispatch_claimed_at >= NOTIFICATION_CLAIM_STALE_MS;
+      if (staleClaim && typeof event.telegram_send_started_at === "number") {
+        // The worker died after starting an external Telegram request. The
+        // provider may have accepted it, so never steal this claim and resend.
+        await ctx.db.patch(event._id, {
+          telegram_uncertain_at: event.telegram_send_started_at,
+          telegram_send_started_at: undefined,
+          delivery_exhausted_at: now,
+          dispatch_claimed_at: undefined,
+          delivery_attempts: (event.delivery_attempts ?? 0) + 1,
+          last_attempt_at: now,
+        });
+        continue;
+      }
       // Retry/exhaustion gating is unchanged — an event that is backing off or
       // has burned its attempts is not claimable in the first place.
       if (!notificationAttemptDue(event, now)) continue;
@@ -467,6 +485,18 @@ export const claimPending = internalMutation({
   },
 });
 
+/** Durable marker written immediately before the external Telegram request. */
+export const markTelegramAttemptStarted = internalMutation({
+  args: { id: v.id("notification_events"), claimAt: v.number() },
+  handler: async (ctx, { id, claimAt }) => {
+    const event = await ctx.db.get(id);
+    if (!event || event.dispatch_claimed_at !== claimAt || event.delivered_at !== undefined ||
+        event.delivery_exhausted_at !== undefined || event.telegram_send_started_at !== undefined) return false;
+    await ctx.db.patch(id, { telegram_send_started_at: Date.now() });
+    return true;
+  },
+});
+
 /**
  * Release claims without recording a delivery attempt. Used when the dispatcher
  * throws mid-flight: the events must go back in the pool for a later run rather
@@ -474,12 +504,12 @@ export const claimPending = internalMutation({
  * touch delivery_attempts — nothing was concluded about deliverability.
  */
 export const releaseClaims = internalMutation({
-  args: { ids: v.array(v.id("notification_events")) },
-  handler: async (ctx, { ids }) => {
+  args: { claims: v.array(v.object({ id: v.id("notification_events"), claimAt: v.number() })) },
+  handler: async (ctx, { claims }) => {
     let released = 0;
-    for (const id of ids) {
+    for (const { id, claimAt } of claims) {
       const existing = await ctx.db.get(id);
-      if (!existing || existing.dispatch_claimed_at === undefined) continue;
+      if (!existing || existing.dispatch_claimed_at !== claimAt) continue;
       await ctx.db.patch(id, { dispatch_claimed_at: undefined });
       released++;
     }
@@ -496,34 +526,36 @@ export const getSubscriptions = internalQuery({
 
 export const markDelivered = internalMutation({
   args: {
-    ids: v.array(v.id("notification_events")),
+    claims: v.array(v.object({ id: v.id("notification_events"), claimAt: v.number() })),
     // Per-event channel outcome (how many pushes landed / Telegram ok) so a
     // "delivered" event that reached NO channel is visible in the data.
     outcomes: v.optional(
       v.array(
         v.object({
           id: v.id("notification_events"),
+          claimAt: v.number(),
           push_ok: v.number(),
           push_eligible: v.optional(v.number()),
           push_suppressed: v.optional(v.number()),
           telegram_ok: v.boolean(),
+          telegram_uncertain: v.optional(v.boolean()),
           telegram_eligible: v.optional(v.boolean()),
           telegram_suppressed: v.optional(v.boolean()),
         }),
       ),
     ),
   },
-  handler: async (ctx, { ids, outcomes }) => {
+  handler: async (ctx, { claims, outcomes }) => {
     const now = Date.now();
     const byId = new Map((outcomes ?? []).map((o) => [o.id, o]));
     let delivered = 0;
     let retryable = 0;
     let exhausted = 0;
     let retryAfterMs: number | undefined;
-    for (const id of ids) {
+    for (const { id, claimAt } of claims) {
       const o = byId.get(id);
       const existing = await ctx.db.get(id);
-      if (!existing) continue;
+      if (!existing || existing.dispatch_claimed_at !== claimAt || !o) continue;
       const attempts = (existing.delivery_attempts ?? 0) + 1;
       const eligibleChannels = o
         ? (o.push_eligible ?? 0) + (o.telegram_eligible ? 1 : 0)
@@ -537,21 +569,25 @@ export const markDelivered = internalMutation({
       const succeeded = !!o && (o.push_ok > 0 || o.telegram_ok || preferenceSuppressed);
       await ctx.db.patch(id, {
         ...(succeeded ? { delivered_at: now } : {}),
-        // Always release the claim. On success delivered_at makes the row
-        // unclaimable anyway; on failure the event must be freely re-claimable
-        // by the next dispatcher once notificationAttemptDue() lets it retry,
-        // otherwise 58cd554's retry/exhaustion ladder would stall.
+        // Always release the claim. Confirmed failures can retry after their
+        // backoff; uncertain Telegram outcomes are exhausted above so they
+        // cannot duplicate a message that may already have reached the bot.
         dispatch_claimed_at: undefined,
+        telegram_send_started_at: undefined,
         delivery_attempts: attempts,
         last_attempt_at: now,
-        ...(!succeeded && attempts >= MAX_NOTIFICATION_DELIVERY_ATTEMPTS
+        ...(succeeded ? { delivery_exhausted_at: undefined } : o.telegram_uncertain
+          ? { delivery_exhausted_at: now, telegram_uncertain_at: now }
+          : attempts >= MAX_NOTIFICATION_DELIVERY_ATTEMPTS
           ? { delivery_exhausted_at: now }
           : {}),
+        ...(o.telegram_uncertain ? { telegram_uncertain_at: now } : o.telegram_ok ? { telegram_uncertain_at: undefined } : {}),
         ...(o ? {
           push_ok: o.push_ok,
           push_eligible: o.push_eligible ?? 0,
           push_suppressed: o.push_suppressed ?? 0,
           telegram_ok: o.telegram_ok,
+          telegram_uncertain: o.telegram_uncertain ?? false,
           telegram_eligible: o.telegram_eligible ?? false,
           telegram_suppressed: o.telegram_suppressed ?? false,
         } : {}),

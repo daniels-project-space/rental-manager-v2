@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getFunctionName } from "convex/server";
 vi.mock("web-push",()=>({default:{setVapidDetails:vi.fn(),sendNotification:vi.fn(async()=>({statusCode:201}))}}));
-vi.mock("./lib/telegram_convex",()=>({automatedTelegramAlertsEnabled:()=>false}));
+const telegramSwitch = vi.hoisted(() => ({ enabled: false }));
+vi.mock("./lib/telegram_convex",()=>({automatedTelegramAlertsEnabled:()=>telegramSwitch.enabled}));
 import webpush from "web-push";
 import { dispatchPending } from "./notifications_send";
 import { receive } from "./dbcinema_notifications";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-afterEach(()=>{vi.unstubAllEnvs();vi.clearAllMocks()});
+afterEach(()=>{telegramSwitch.enabled=false;vi.unstubAllEnvs();vi.unstubAllGlobals();vi.clearAllMocks()});
 async function dispatch(type:string,extra:any={}){
  vi.stubEnv("VAPID_PUBLIC_KEY","fixture-public");vi.stubEnv("VAPID_PRIVATE_KEY","fixture-private");
  const row={_id:"fixture-notice",type,thread_id:"fixture-thread",account_slug:"diogo",title:"Fixture alert",body:"Sony FX3",url:"/?thread=fixture-thread",created_at:Date.now(),...extra};
@@ -27,6 +28,41 @@ describe("actual notification dispatcher with isolated transports",()=>{
   expect(calls).toHaveLength(3);
   const share=JSON.parse(String(calls.find(c=>c[0].endpoint==="https://my_share.example.invalid")![1]!));
   expect(share).toMatchObject({title:"🎉 Wohoo, you made £40.50!",body:"Sony FX3 on Diogo · Your 50% share"});
+ });
+ it("does not automatically replay Telegram when an accepted send may have timed out",async()=>{
+  telegramSwitch.enabled=true;vi.stubEnv("TELEGRAM_BOT_TOKEN","fixture-token");vi.stubEnv("TELEGRAM_CHAT_ID_DANIEL","fixture-chat");
+  const row={_id:"fixture-telegram",type:"booking_confirmed",thread_id:"fixture-thread",account_slug:"dbcinema_web",title:"Rental confirmed",body:"Sony FX3",url:"/?thread=fixture-thread",created_at:Date.now(),dispatch_claimed_at:123,copy_data:{net:100,gross:120,currency:"GBP",item_name:"Sony FX3"}};
+  const fetchMock=vi.fn(async()=>{throw new Error("connection closed after request was accepted")});vi.stubGlobal("fetch",fetchMock);
+  const runMutation=vi.fn(async(ref:any,_args:any)=>{
+   const name=getFunctionName(ref);
+   if(name==="notifications:claimPending")return [row];
+   if(name==="notifications:markTelegramAttemptStarted")return true;
+   if(name==="notifications:markDelivered")return {delivered:0,retryable:0,exhausted:1};
+   return {};
+  });
+  const scheduler={runAfter:vi.fn()};
+  await(dispatchPending as any)._handler({runMutation,runQuery:async()=>[],scheduler},{})
+  const saved=runMutation.mock.calls.find(([ref]:any[])=>getFunctionName(ref)==="notifications:markDelivered")?.[1] as any;
+  expect(fetchMock).toHaveBeenCalledOnce();
+  expect(saved.outcomes[0]).toMatchObject({telegram_ok:false,telegram_uncertain:true});
+  expect(scheduler.runAfter).not.toHaveBeenCalled();
+ });
+ it("continues backoff retries when Telegram explicitly rejects a request",async()=>{
+  telegramSwitch.enabled=true;vi.stubEnv("TELEGRAM_BOT_TOKEN","fixture-token");vi.stubEnv("TELEGRAM_CHAT_ID_DANIEL","fixture-chat");
+  const row={_id:"fixture-telegram-rejected",type:"booking_confirmed",thread_id:"fixture-thread",account_slug:"dbcinema_web",title:"Rental confirmed",body:"Sony FX3",url:"/?thread=fixture-thread",created_at:Date.now(),dispatch_claimed_at:124,copy_data:{net:100,gross:120,currency:"GBP",item_name:"Sony FX3"}};
+  const fetchMock=vi.fn(async()=>({ok:false,status:429,text:async()=>JSON.stringify({ok:false,description:"Too Many Requests"})}));vi.stubGlobal("fetch",fetchMock);
+  const runMutation=vi.fn(async(ref:any,_args:any)=>{
+   const name=getFunctionName(ref);
+   if(name==="notifications:claimPending")return [row];
+   if(name==="notifications:markTelegramAttemptStarted")return true;
+   if(name==="notifications:markDelivered")return {delivered:0,retryable:1,exhausted:0,retryAfterMs:300000};
+   return {};
+  });
+  const scheduler={runAfter:vi.fn()};
+  await(dispatchPending as any)._handler({runMutation,runQuery:async()=>[],scheduler},{})
+  const saved=runMutation.mock.calls.find(([ref]:any[])=>getFunctionName(ref)==="notifications:markDelivered")?.[1] as any;
+  expect(saved.outcomes[0]).toMatchObject({telegram_ok:false,telegram_uncertain:false});
+  expect(scheduler.runAfter).toHaveBeenCalledOnce();
  });
 });
 
