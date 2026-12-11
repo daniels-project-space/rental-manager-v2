@@ -504,6 +504,14 @@ export const revokeStorefrontSubstitutionRule = mutation({
   },
 });
 
+const HYGGLO_MARKETING_ACCOUNTS = ["dbcinema", "diogo", "leo"] as const;
+type HyggloMarketingAccount = (typeof HYGGLO_MARKETING_ACCOUNTS)[number];
+const marketingAccount = v.union(
+  v.literal(HYGGLO_MARKETING_ACCOUNTS[0]),
+  v.literal(HYGGLO_MARKETING_ACCOUNTS[1]),
+  v.literal(HYGGLO_MARKETING_ACCOUNTS[2]),
+);
+
 const marketingChange = v.object({
   productId: v.number(),
   marketingOnly: v.union(v.boolean(), v.null()),
@@ -550,8 +558,13 @@ export const adminMarketingListings = query({
   },
 });
 
-/** Atomic, conflict-checked edit of per-listing marketing-only tags. */
-async function saveMarketingOverrides(ctx: MutationCtx, accountSlug: "dbcinema", changes: Array<{productId:number;marketingOnly:boolean|null;expectedUpdatedAt?:number}>, limit: number) {
+/** Atomic, conflict-checked edit of per-listing marketing-only tags.
+ * Every Hygglo seller account can be corrected here. The public catalogue
+ * action stays DB Cinema-only because it also pushes the customer-site webhook. */
+async function saveMarketingOverrides(ctx: MutationCtx, accountSlug: HyggloMarketingAccount, changes: Array<{productId:number;marketingOnly:boolean|null;expectedUpdatedAt?:number}>, limit: number) {
+    if (!(HYGGLO_MARKETING_ACCOUNTS as readonly string[]).includes(accountSlug)) {
+      throw new Error("Marketing tags can only be saved for a Hygglo account.");
+    }
     if (!changes.length || changes.length > limit || new Set(changes.map((change) => change.productId)).size !== changes.length) {
       throw new Error(`Save between 1 and ${limit} distinct listings at a time.`);
     }
@@ -587,7 +600,7 @@ async function saveMarketingOverrides(ctx: MutationCtx, accountSlug: "dbcinema",
 }
 
 export const __saveMarketingOverrides = internalMutation({
-  args: { accountSlug: v.literal("dbcinema"), changes: v.array(marketingChange) },
+  args: { accountSlug: marketingAccount, changes: v.array(marketingChange) },
   handler: async (ctx, { accountSlug, changes }) => saveMarketingOverrides(ctx, accountSlug, changes, 50),
 });
 

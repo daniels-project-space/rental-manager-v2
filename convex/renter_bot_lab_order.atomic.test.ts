@@ -7,6 +7,7 @@ import { setDraft } from "./replyInbox";
 import { renterToolReceipts } from "../src/lib/renter-tool-evidence";
 import { renterPriceEvidence } from "../src/lib/renter-price-evidence";
 import { quoteCompleteBasketAmendment } from "./renter_bot_lab_order";
+import { londonToday } from "./lib/effectiveDates";
 
 function fixture() {
   const tables: Record<string, any[]> = {
@@ -725,11 +726,17 @@ describe("complete setup acceptance is one transaction",()=>{
 });
 
 describe("combined basket and date acceptance is one transaction",()=>{
+ // The backdate guard rejects a pickup before London today. "10 to 12 December"
+ // still takes its year from this quote, including the one-day-shorter refusal.
+ function decemberOffer(today=londonToday()){
+  const year=Number(today.slice(0,4)),offerYear=today<=`${year}-12-10`?year:year+1;
+  return {start:`${offerYear}-12-10`,end:`${offerYear}-12-12`};
+ }
  async function offerFixture(){
-  const {tables,ctx}=setupAtomicAddition();
+  const {tables,ctx}=setupAtomicAddition(),offer=decemberOffer();
   tables.hygglo_messages[0].message_id="renter-change";
   tables.hygglo_messages[0].body_text="Could I extend to 10–12 December and add the Blazar Remus 100mm with its PL to L mount?";
-  const result=await (quoteCompleteBasketAmendment as any)._handler(ctx,{thread_id:"__probe__atomic",start_date:"2026-12-10",end_date:"2026-12-12",
+  const result=await (quoteCompleteBasketAmendment as any)._handler(ctx,{thread_id:"__probe__atomic",start_date:offer.start,end_date:offer.end,
    items:[{product_id:1,qty:1},{product_id:2,qty:1},{product_id:3,qty:1}]});
   expect(result).toMatchObject({ok:true,source:"native_lab_proposal",complete_basket:true,quote:{total_gbp:expect.any(Number)}});
   const quote={quote_key:"complete-basket-test",proposed_basket:true as const,start_date:result.quote.start_date,end_date:result.quote.end_date,
@@ -740,15 +747,15 @@ describe("combined basket and date acceptance is one transaction",()=>{
   tables.hygglo_messages.push({_id:"owner",thread_id:"__probe__atomic",message_id:"owner-offer",sender:"owner",body_text:"I can make that complete change for 10 to 12 December at the quoted total. Would you like me to update it?",fetched_at:2,hygglo_sent_at:2,_creationTime:2,
    quoted_inquiries:[{context_key:context,epoch:0,quoted_for_message_id:"renter-change",quote}]});
   tables.hygglo_messages.push({_id:"accept",thread_id:"__probe__atomic",message_id:"renter-accept",sender:"renter",body_text:"Yes, please update it to the BMPCC 6K Full Frame, Blazar Remus 100mm and PL to L mount for 10 to 12 December.",fetched_at:3,hygglo_sent_at:3,_creationTime:3});
-  return {tables,ctx,quote};
+  return {tables,ctx,quote,offer};
  }
  const accept=(ctx:any,request_message_id="renter-accept")=>(applyAcceptedCompleteBasketOffer as any)._handler(ctx,{thread_id:"__probe__atomic",request_message_id});
  it("applies the complete Native basket and both dates together, then retries without a second edit",async()=>{
-  const {tables,ctx}=await offerFixture();
+  const {tables,ctx,offer}=await offerFixture();
   const result=await accept(ctx);
-  expect(result).toMatchObject({ok:true,action_performed:true,order:{start_date:"2026-12-10",end_date:"2026-12-12",total_gbp:291},context_transition:{before_revision:0,after_revision:1}});
+  expect(result).toMatchObject({ok:true,action_performed:true,order:{start_date:offer.start,end_date:offer.end,total_gbp:291},context_transition:{before_revision:0,after_revision:1}});
   expect(tables.renter_bot_lab_orders[0].items.map((i:any)=>i.product_id).sort()).toEqual([1,2,3]);
-  expect(tables.renter_bot_lab_orders[0]).toMatchObject({start_date:"2026-12-10",end_date:"2026-12-12"});
+  expect(tables.renter_bot_lab_orders[0]).toMatchObject({start_date:offer.start,end_date:offer.end});
   expect(tables.renter_bot_lab_orders[0].changes).toHaveLength(1);
   expect(await accept(ctx)).toMatchObject({ok:true,already_applied:true,action_performed:false});
   expect(tables.renter_bot_lab_orders[0].changes).toHaveLength(1);
