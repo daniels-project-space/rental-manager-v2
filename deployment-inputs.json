@@ -501,6 +501,7 @@
       "convex/grounding_audit.ts",
       "convex/health.ts",
       "convex/historical_revenue.ts",
+      "convex/hm_stock_read.ts",
       "convex/http.ts",
       "convex/hygglo.ts",
       "convex/hygglo_history.ts",
