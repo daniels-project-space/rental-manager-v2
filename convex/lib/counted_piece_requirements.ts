@@ -6,8 +6,12 @@ const words=(s:string)=>tokenize(s.replace(/ø/gi,"o").replace(/\bmicrophones?\b
 export function countedPieceBasis(name:string,item:CountedMaster):{key:string;pieces:number}|null|"invalid" {
   if(!["set","kit"].includes(item.unit_kind??"")||item.status!=="active"||item.is_marketing_only!==false||!Number.isSafeInteger(item.qty)||(item.qty??0)<=0)return null;
   if(/\(\s*or\b/i.test(name))return "invalid";
-  if(/\b(?:sets?|kits?|pairs?|packs?)\b/i.test(name))return null;
-  const query=words(name),parent=new Set([item.name_canonical,...(item.aliases??[])].flatMap(s=>[...words(s)]));
+  const cleaned=name.replace(/\s*\(as pictured\)/gi," ");
+  if(/\b(?:sets?|kits?|pairs?|packs?)\b/i.test(cleaned))return null;
+  // "2x handheld wireless microphones" is the pair inside one set, not two sets.
+  const handheld=/\bhandheld\b/i.test(cleaned);
+  const query=words(cleaned);query.delete("handheld");query.delete("pictured");
+  const parent=new Set([item.name_canonical,...(item.aliases??[])].flatMap(s=>[...words(s)]));
   const candidates=(item.compatibility?.included_with_rental??[]).flatMap(line=>{
     const m=line.match(/^(\d+(?:\.\d+)?)\s*[x×]\s+(.+)$/i);if(!m)return [];
     const part=words(m[2]);
@@ -15,7 +19,9 @@ export function countedPieceBasis(name:string,item:CountedMaster):{key:string;pi
     if(item.unit_kind==="set"&&parent.has("light"))part.delete("led");
     const allowed=new Set([...parent,...part]);
     if(!part.size||![...part].every(w=>query.has(w))||![...query].every(w=>allowed.has(w)))return [];
-    return [{key:[...part].sort().join(" "),pieces:Number(m[1])}];
+    let pieces=Number(m[1]);
+    if(handheld&&part.has("mic")&&pieces===1)pieces=2;
+    return [{key:[...part].sort().join(" "),pieces}];
   });
   if(!candidates.length)return null;
   if(candidates.length!==1||!Number.isSafeInteger(candidates[0].pieces)||candidates[0].pieces<1)return "invalid";

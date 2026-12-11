@@ -525,3 +525,85 @@ it('ignores bold Carry headings while keeping the actual counted kit lines',()=>
  expect(parsed.components.map(c=>c.name)).toContain('256GB SDXC V90 card');
  expect(parsed.components.some(c=>/Carry:|[*]/.test(c.name))).toBe(false);
 });
+
+describe("bucket A listing description gaps", () => {
+  const owned = (id: string, name: string, extra: Record<string, unknown> = {}) => ({
+    _id: id, name_canonical: name, status: "active", is_marketing_only: false, qty: 4, aliases: [] as string[], ...extra,
+  });
+  const resolve = (line: string, items: ReturnType<typeof owned>[], binding: { item_id: string; qty: number }[], primary?: string) =>
+    resolveListingComponents(items as any, binding, primary ?? binding[0].item_id, 1, `Included in this rental:\n• ${line}`);
+  const clean = (line: string, items: ReturnType<typeof owned>[], binding: { item_id: string; qty: number }[], primary?: string) => {
+    const result = resolve(line, items, binding, primary);
+    expect(result.coverage?.unresolved ?? []).toEqual([]);
+    expect(result.coverage?.missing ?? []).toEqual([]);
+    expect(result.complete).toBe(true);
+    expect(result.owned).toBe(true);
+    return result;
+  };
+
+  it("uses the inner count of a generated 1x wrapper when the binding proves it", () => {
+    const panels = owned("panels", "LED light panels RGB", { kind: "lighting", qty: 3, aliases: ["RGB LED Light Panels"] });
+    const result = clean("1x 2x Aputure MC Pro RGB light (as pictured)", [panels], [{ item_id: "panels", qty: 2 }]);
+    expect(result.components.find(c => c.item_id === "panels")?.units_per_listing).toBe(2);
+  });
+  it("counts two handheld JBL microphones as the one bound set", () => {
+    const jbl = owned("jbl", "JBL wireless microphones", { kind: "audio", unit_kind: "set", qty: 1, compatibility: { included_with_rental: ["1x wireless mic", "1x dongle/receiver"] } });
+    const result = clean("1x 2x JBL handheld wireless microphones (as pictured)", [jbl], [{ item_id: "jbl", qty: 1 }]);
+    expect(result.components.find(c => c.item_id === "jbl")?.units_per_listing).toBe(1);
+  });
+  it("covers generated speaker-stand copy from the recorded stand on the speaker", () => {
+    const speaker = owned("speaker", "JBL Club 120 speaker", { kind: "dj_audio", qty: 2, compatibility: { included_with_rental: ["1x JBL PartyBox Club 120 speaker", "1x speaker stand"] } });
+    const result = clean("1x 2x Speaker stands (adjustable height)", [speaker], [{ item_id: "speaker", qty: 2 }]);
+    expect(result.components.find(c => c.item_id === "speaker")?.units_per_listing).toBe(2);
+  });
+  it("does not leave a generated battery wrapper ambiguous", () => {
+    const body = owned("fx3", "Sony FX3", { kind: "camera", qty: 4 });
+    const vMount = owned("vmount", "V-mount 150Wh", { kind: "power", qty: 4, track_independent_stock: true });
+    clean("1x 2x NP-F batteries", [body], [{ item_id: "fx3", qty: 1 }]);
+    clean("1x 2x FXLion Nano V-Mount batteries", [body, vMount], [{ item_id: "fx3", qty: 1 }]);
+  });
+  it("keeps a contradictory nested camera count unresolved", () => {
+    const camera = owned("action", "DJI Osmo Action Pro 5", { kind: "camera", qty: 4 });
+    const text = "Included in this rental: • 1x Cameras: • 1x 3× DJI Osmo Action 5 Pro cameras • 1x Carrying bag";
+    expect(resolveBundleMapping(text, [camera]).unmatched).toEqual(["Ambiguous quantity: 1x 3x DJI Osmo Action 5 Pro cameras"]);
+    const result = resolveListingComponents([camera] as any, [{ item_id: "action", qty: 1 }], "action", 1, text);
+    expect(result.complete).toBe(false);
+    expect(result.coverage?.unresolved).toContain("Ambiguous quantity: 1x 3x DJI Osmo Action 5 Pro cameras");
+  });
+  it("reads a combined FX3 and 28-70 bullet as the two bound items", () => {
+    const body = owned("fx3", "Sony FX3", { kind: "camera_body", qty: 4 });
+    const lens = owned("zoom", "Sony 28-70mm", { kind: "lens", qty: 2 });
+    const card = owned("card", "CFexpress Type A card", { kind: "storage_card", qty: 4 });
+    const result = clean("1x Sony 28-70mm Zoom Lens Sony FX 3 Mirrorless camera cinema full frame 4k fx3", [body, lens, card], [{ item_id: "fx3", qty: 1 }, { item_id: "card", qty: 1 }, { item_id: "zoom", qty: 1 }], "fx3");
+    expect(result.components.map(c => c.item_id)).toEqual(expect.arrayContaining(["fx3", "zoom", "card"]));
+    const unresolved = resolve("1x Sony 28-70mm Zoom Lens Sony FX 6 Mirrorless camera", [body, lens], [{ item_id: "fx3", qty: 1 }, { item_id: "zoom", qty: 1 }]);
+    expect(unresolved.complete).toBe(false);
+    expect(unresolved.coverage?.unresolved?.join(" ")).toMatch(/FX 6|fx6/i);
+  });
+  it("covers a JBL receiver line from the bound wireless set", () => {
+    const jbl = owned("jbl", "JBL wireless microphones", { kind: "audio", unit_kind: "set", qty: 1, aliases: ["jbl wireless mics", "jbl wireless microphone"], compatibility: { included_with_rental: ["1x wireless mic", "1x dongle/receiver"] } });
+    for (const line of ["1x JBL wireless receiver (as pictured)", "1x One JBL wireless receiver"]) {
+      const result = clean(line, [jbl], [{ item_id: "jbl", qty: 1 }]);
+      expect(result.components.find(c => c.item_id === "jbl")?.units_per_listing).toBe(1);
+    }
+  });
+  it("reads the 85cm 5-in-1 reflector line as the bound panel", () => {
+    const panel = owned("reflector", "5-in-1 reflector panel", { kind: "lighting", qty: 1 });
+    const result = clean("1x 85cm 5-in-1 Reflector (featuring gold, silver, black, white, and translucent diffuser surfaces)", [panel], [{ item_id: "reflector", qty: 1 }]);
+    expect(result.components.find(c => c.item_id === "reflector")?.units_per_listing).toBe(1);
+  });
+  it("drops a truncated Camera heading without dropping a real mixed line", () => {
+    const body = owned("fx3", "Sony FX3", { kind: "camera", qty: 4 });
+    const lens = owned("gm", "Sony 24-70mm f2.8 GM", { kind: "lens", qty: 4 });
+    const card = owned("card", "CFexpress Type A card", { kind: "storage_card", qty: 4 });
+    clean("1x Camera &", [body, lens, card], [{ item_id: "fx3", qty: 1 }, { item_id: "gm", qty: 1 }, { item_id: "card", qty: 1 }]);
+    expect(extractComponents("Included in this rental:\n• 1x Camera & Lens").components.map(c => c.name)).toEqual(["Camera & Lens"]);
+  });
+  it("aliases Tilta Nucleus Nano 2 to the bound Nano II", () => {
+    const focus = owned("nano", "Tilta Nucleus Nano II", { kind: "stabilizer", qty: 1, aliases: ["Tilta Nucleus Nano 2 follow focus"] });
+    const result = clean("Tilta Nucleus Nano 2 follow focus", [focus], [{ item_id: "nano", qty: 1 }]);
+    expect(result.components.find(c => c.item_id === "nano")?.units_per_listing).toBe(1);
+    const bare = owned("nano", "Tilta Nucleus Nano II", { kind: "stabilizer", qty: 1 });
+    clean("1x Tilta Nucleus Nano 2 follow focus", [bare], [{ item_id: "nano", qty: 1 }]);
+  });
+});
