@@ -8,15 +8,19 @@ vi.mock("./lib/shared_stock_cache", () => ({
     { masterItemId: "lens", active: true, quantityOwned: 1, windows: [] },
   ] }),
 }));
-vi.mock("./lib/listing_inventory", () => ({
-  resolveListingComponents: (_items: unknown, override: { item_id: string; qty: number }[] | undefined, primary?: string) => {
+const listingResolve = vi.hoisted(() => {
+  const defaultResolveListingComponents = (_items: unknown, override: { item_id: string; qty: number }[] | undefined, primary?: string) => {
     const components = (override?.length ? override : primary ? [{ item_id: primary, qty: 1 }] : [])
       .map(c => ({ item_id: c.item_id, units_per_listing: c.qty, stock_required: true }));
     return { components, complete: components.length > 0, owned: true };
-  },
-}));
+  };
+  return { defaultResolveListingComponents, resolveListingComponents: vi.fn(defaultResolveListingComponents) };
+});
+vi.mock("./lib/listing_inventory", () => ({ resolveListingComponents: listingResolve.resolveListingComponents }));
 import http from "./http";
 import { hmStockRead, read, parseRequest, assertAllowlisted } from "./hm_stock_read";
+import { resolveListingComponents } from "./lib/listing_inventory";
+import { resolveListingComponents as realResolveListingComponents } from "./lib/listing_components";
 import { getFunctionName } from "convex/server";
 
 const TOKEN = "fixture-token-0123456789abcdef0123456789abcdef";
@@ -28,7 +32,11 @@ const request = (body: unknown, token: string | null = TOKEN) => new Request("ht
 });
 const invoke = (ctx: unknown, req: Request) => (hmStockRead as any)._handler(ctx, req);
 const enable = () => { vi.stubEnv("HM_STOCK_READ_TOKEN_SHA256", `${"0".repeat(64)},${DIGEST}`); vi.stubEnv("HM_STOCK_READ_ENABLED", "true"); };
-afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.clearAllMocks();
+  vi.mocked(resolveListingComponents).mockImplementation(listingResolve.defaultResolveListingComponents as never);
+});
 
 // Minimal read-only fake of the Convex db reader.
 function fakeDb(rows: Record<string, any[]>) {
@@ -154,7 +162,7 @@ describe("internal read query", () => {
     expect(text).not.toContain(LEAK); expect(text).not.toContain("999"); expect(text).not.toContain("888");
     expect(text).not.toContain("1234567"); expect(text).not.toContain("Diogo only listing");
     expect(value.listings.map((l: any) => l.productId)).toEqual([101]);
-    expect(value.listings[0]).toMatchObject({ components: [{ masterItemId: "cam", qty: 1 }], kitContents: ["3x batteries", "128GB card"], priceTiers: [{ days: 1, pricePerDay: 80 }, { days: 3, pricePerDay: 66.67 }] });
+    expect(value.listings[0]).toMatchObject({ components: [{ masterItemId: "cam", qty: 1 }], mappingComplete: true, mappingGaps: null, kitContents: ["3x batteries", "128GB card"], priceTiers: [{ days: 1, pricePerDay: 80 }, { days: 3, pricePerDay: 66.67 }] });
     const cam = value.items.find((i: any) => i.masterItemId === "cam"), lens = value.items.find((i: any) => i.masterItemId === "lens");
     expect(cam).toMatchObject({ quantityOwned: 2, blackouts: [{ start: "2027-02-01", end: "2027-02-02" }] });
     expect(cam.windows).toHaveLength(1); expect(cam.heldWebsite).toHaveLength(1); expect(cam.pending).toHaveLength(1);
@@ -179,6 +187,88 @@ describe("internal read query", () => {
     expect(() => assertAllowlisted(own)).not.toThrow();
     expect(JSON.stringify(own)).not.toContain(LEAK); expect(JSON.stringify(own)).not.toContain("999");
     expect((await run({ op: "booking", account: "leo", hyggloOrderId: "7654321" })).booking).toBeNull();
+  });
+  it("reports mapping gaps for an unmatched description line and null when the mapping is complete", async () => {
+    vi.mocked(resolveListingComponents).mockImplementation(realResolveListingComponents as never);
+    const rows = fixtureRows() as Record<string, any[]>;
+    // Declared contents only fill a partial override when every line is explicitly not marketing-only.
+    // Leave the lens unset so a body-only override still reports it as missing.
+    rows.items = rows.items.map(item => item._id === "lens" ? { ...item, is_marketing_only: undefined } : item);
+    rows.hygglo_products = [
+      { accountSlug: "leo", productId: 301, name: "FX3 body", isPublished: true, isMarketingOnly: false, masterItemId: "cam", prices: [{ days: 1, pricePerDay: 80 }] },
+      { accountSlug: "leo", productId: 302, name: "Widget kit", isPublished: true, isMarketingOnly: false, masterItemId: "cam",
+        description: "Included in this rental: • 1x Foo Bar widget", prices: [{ days: 1, pricePerDay: 40 }] },
+      { accountSlug: "leo", productId: 303, name: "FX3 and lens", isPublished: true, isMarketingOnly: false, masterItemId: "cam",
+        description: "Included in this rental: • 1x Fixture FX3 • 1x Fixture 24-70", prices: [{ days: 1, pricePerDay: 90 }] },
+    ];
+    rows.listing_resolution_override = [
+      { account_slug: "leo", product_id: 301, components: [{ item_id: "cam", qty: 1 }] },
+      { account_slug: "leo", product_id: 303, components: [{ item_id: "cam", qty: 1 }] },
+    ];
+    const value = await (read as any)._handler({ db: fakeDb(rows) }, { op: "snapshot", account: "leo" });
+    expect(() => assertAllowlisted(value)).not.toThrow();
+    const text = JSON.stringify(value);
+    expect(text).not.toContain(LEAK);
+    const byId = Object.fromEntries(value.listings.map((listing: any) => [listing.productId, listing]));
+    expect(byId[301]).toMatchObject({ mappingComplete: true, mappingGaps: null, components: [{ masterItemId: "cam", qty: 1 }] });
+    expect(byId[302].mappingComplete).toBe(false);
+    expect(byId[302].mappingGaps).toEqual({
+      unresolved: ["1x Foo Bar widget"], missing: [], blockers: ["no_override_or_declared_contents"],
+    });
+    expect(JSON.stringify(byId[302].mappingGaps)).not.toContain("item_id");
+    expect(byId[303].mappingComplete).toBe(false);
+    expect(byId[303].mappingGaps).toEqual({ unresolved: [], missing: [{ name: "Fixture 24-70", qty: 1 }], blockers: [] });
+    expect(JSON.stringify(byId[303].mappingGaps)).not.toContain("item_id");
+    expect(JSON.stringify(byId[303].mappingGaps)).not.toContain("lens");
+  });
+  it("derives blocker codes from each completeness failure", async () => {
+    const stocked = { item_id: "cam", units_per_listing: 1, stock_required: true, owned: true as boolean | null };
+    const resolved = (patch: Record<string, unknown>) => ({
+      components: [stocked], complete: false, owned: null, valid_quantity: true, source: "listing_override",
+      coverage: { missing: [] as { name: string; qty: number; item_id: string }[], unresolved: [] as string[], structured: true },
+      unresolved_default_adapters: [] as string[], applied_stock_rules: [] as { stock_review_required?: boolean }[],
+      ...patch,
+    });
+    vi.mocked(resolveListingComponents).mockImplementation(((_items: unknown, _override: unknown, _primary: unknown, _qty: unknown, _description: unknown, _ctx: unknown, name?: string) => {
+      if (name === "Stock review") return resolved({ applied_stock_rules: [{ stock_review_required: true }] });
+      if (name === "Adapter gap") return resolved({ unresolved_default_adapters: ["Supplied stock cam (1)"] });
+      if (name === "Loose prose") return resolved({ coverage: { missing: [], unresolved: ["1x loose prose"], structured: false } });
+      if (name === "Bad quantity") return resolved({ valid_quantity: false });
+      if (name === "Unknown component") return resolved({ components: [{ ...stocked, owned: null }] });
+      if (name === "Known unowned") return resolved({ complete: true, owned: false, components: [{ ...stocked, owned: false }] });
+      if (name === "Accessory only") return resolved({ complete: true, components: [{ ...stocked, stock_required: false }] });
+      if (name === "4x V-Mount 150Wh") return resolved({ source: "primary_item_only", applied_stock_rules: [{ stock_review_required: true }] });
+      return resolved({ complete: true });
+    }) as never);
+    const rows = fixtureRows() as Record<string, any[]>;
+    rows.items = [...rows.items, { _id: "vmount", name_canonical: "V-mount 150Wh", kind: "power", unit_kind: "unit", qty: 4, status: "active", is_marketing_only: false }];
+    rows.hygglo_products = ["Stock review", "Adapter gap", "Loose prose", "Bad quantity", "Unknown component", "Known unowned", "Accessory only", "4x V-Mount 150Wh"]
+      .map((name, index) => ({ accountSlug: "leo", productId: 400 + index, name, isPublished: true, isMarketingOnly: false, masterItemId: "cam" }));
+    const value = await (read as any)._handler({ db: fakeDb(rows) }, { op: "snapshot", account: "leo" });
+    expect(() => assertAllowlisted(value)).not.toThrow();
+    const gaps = Object.fromEntries(value.listings.map((listing: any) => [listing.title, listing.mappingGaps]));
+    expect(value.listings.find((listing: any) => listing.title === "Known unowned")).toMatchObject({ mappingComplete: true, owned: false, mappingGaps: null });
+    expect(gaps["Stock review"].blockers).toEqual(["stock_review_required"]);
+    expect(gaps["Adapter gap"]).toEqual({ unresolved: [], missing: [], blockers: ["unresolved_default_adapters"] });
+    expect(JSON.stringify(gaps["Adapter gap"])).not.toContain("Supplied stock");
+    expect(gaps["Loose prose"]).toEqual({ unresolved: ["1x loose prose"], missing: [], blockers: ["not_structured"] });
+    expect(gaps["Bad quantity"].blockers).toEqual(["invalid_quantity"]);
+    expect(gaps["Unknown component"].blockers).toEqual(["component_unowned"]);
+    expect(gaps["Accessory only"]).toEqual({ unresolved: [], missing: [], blockers: ["no_stock_components"] });
+    expect(gaps["4x V-Mount 150Wh"].blockers).toEqual(["stock_review_required"]);
+    expect(JSON.stringify(value)).not.toContain(LEAK);
+  });
+  it("reports resolver_error when component resolution throws, without the thrown detail", async () => {
+    vi.mocked(resolveListingComponents).mockImplementation(() => { throw new Error("PRIVATE RESOLVER DETAIL"); });
+    const value = await run({ op: "snapshot", account: "leo" });
+    expect(value.listings[0]).toMatchObject({
+      mappingComplete: false, components: [{ masterItemId: "cam", qty: 1 }],
+      mappingGaps: { unresolved: [], missing: [], blockers: ["resolver_error"] },
+    });
+    expect(() => assertAllowlisted(value)).not.toThrow();
+    const text = JSON.stringify(value);
+    expect(text).not.toContain("PRIVATE RESOLVER DETAIL");
+    expect(text).not.toContain(LEAK);
   });
   it("parseRequest never forwards unknown keys", () => {
     expect(parseRequest({ version: 1, op: "snapshot", account: "leo" })).toEqual({ args: { op: "snapshot", account: "leo" } });

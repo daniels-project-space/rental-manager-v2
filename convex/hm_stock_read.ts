@@ -30,6 +30,7 @@ import { readSharedStock } from "./lib/shared_stock_cache";
 import { repairHeldUnits } from "./lib/availability";
 import { resolveListingComponents } from "./lib/listing_inventory";
 import { createBundleMappingContext } from "./lib/bundle_mapping";
+import { powerListingPrimary } from "./lib/power_listing_identity";
 import { describeTiers, inclusiveRentalDays, rentalQuote } from "./lib/hygglo_pricing";
 import { londonStockInstant, TURNAROUND_BUFFER_MINUTES } from "./lib/confirmed_schedule";
 
@@ -81,6 +82,52 @@ function reservationUnits(r: Doc<"reservations">): Map<string, number> {
   return out;
 }
 
+/** Public gap report. `unresolved` lines are Hygglo description lines, same surface as kitContents. */
+type MappingGaps = {
+  unresolved: string[];
+  missing: { name: string; qty: number }[];
+  blockers: string[];
+};
+
+const resolverErrorGaps = (): MappingGaps => ({ unresolved: [], missing: [], blockers: ["resolver_error"] });
+
+/**
+ * Same counted V-mount title gate as `titlePack` in listing_components.ts.
+ * A title pack can satisfy the mapping source without an override or declared contents.
+ */
+function titlePackSuppliesMapping(listingName: string | undefined, inventory: Doc<"items">[]) {
+  if (!listingName) return false;
+  return Boolean(powerListingPrimary(listingName, inventory) &&
+    /(?:^|\b)(\d{1,2})\s*[x×](?:\b|\s)|\(\s*(\d{1,2})\s*[x×]\s*\)/i.test(listingName));
+}
+
+/**
+ * Why `resolveListingComponents(...).complete` (and the stock-component filter) is false.
+ * Codes follow that function's completeness conjuncts. Description misses stay in
+ * `unresolved` / `missing` and are not repeated here. `missing` drops internal ids.
+ */
+function explainMappingGaps(
+  resolved: ReturnType<typeof resolveListingComponents>,
+  reportedCount: number,
+  listingName: string | undefined,
+  inventory: Doc<"items">[],
+): MappingGaps {
+  const coverage = resolved.coverage;
+  const blockers: string[] = [];
+  if (resolved.applied_stock_rules.some(rule => rule.stock_review_required)) blockers.push("stock_review_required");
+  if (resolved.unresolved_default_adapters.length) blockers.push("unresolved_default_adapters");
+  if (coverage && !coverage.structured) blockers.push("not_structured");
+  if (resolved.source === "primary_item_only" && !titlePackSuppliesMapping(listingName, inventory)) blockers.push("no_override_or_declared_contents");
+  if (!resolved.valid_quantity) blockers.push("invalid_quantity");
+  if (resolved.components.some(component => component.owned === null)) blockers.push("component_unowned");
+  if (resolved.complete && reportedCount === 0) blockers.push("no_stock_components");
+  return {
+    unresolved: [...(coverage?.unresolved ?? [])],
+    missing: (coverage?.missing ?? []).map(item => ({ name: item.name, qty: item.qty })),
+    blockers,
+  };
+}
+
 function reservationWindow(r: Doc<"reservations">): { start: number; end: number } | null {
   const start = r.pickup_date ?? r.start_date, end = r.return_date ?? r.end_date;
   if (!validDate(start) || !validDate(end) || end < start) return null;
@@ -101,19 +148,25 @@ async function listingsForAccount(ctx: QueryCtx, account: HmAccount, inventory: 
   return products.map(product => {
     const override = overrideByProduct.get(product.productId);
     const primary = product.stockIdentityOverride?.itemId ?? product.masterItemId;
+    let resolved: ReturnType<typeof resolveListingComponents> | undefined;
+    try {
+      resolved = resolveListingComponents(inventory,
+        override?.components.map(c => ({ item_id: String(c.item_id), qty: c.qty })),
+        primary ? String(primary) : undefined, 1, product.description, context, product.name);
+    } catch { resolved = undefined; }
     let components: { masterItemId: string; qty: number }[] = [];
     let complete = false;
     let owned: boolean | null = null;
-    try {
-      const resolved = resolveListingComponents(inventory,
-        override?.components.map(c => ({ item_id: String(c.item_id), qty: c.qty })),
-        primary ? String(primary) : undefined, 1, product.description, context, product.name);
+    let mappingGaps: MappingGaps | null;
+    if (!resolved) {
+      components = primary && byId.has(String(primary)) ? [{ masterItemId: String(primary), qty: 1 }] : [];
+      mappingGaps = resolverErrorGaps();
+    } else {
       components = resolved.components.filter(c => c.stock_required && byId.has(c.item_id))
         .map(c => ({ masterItemId: c.item_id, qty: c.units_per_listing }));
       complete = resolved.complete && components.length > 0;
       owned = resolved.owned ?? null;
-    } catch {
-      components = primary && byId.has(String(primary)) ? [{ masterItemId: String(primary), qty: 1 }] : [];
+      mappingGaps = complete ? null : explainMappingGaps(resolved, components.length, product.name, inventory);
     }
     const kitLines = override?.owner_confirmed_kit_contents?.lines
       ?? (primary ? byId.get(String(primary))?.owner_verified_kit?.contents ?? byId.get(String(primary))?.compatibility?.included_with_rental : undefined)
@@ -125,7 +178,7 @@ async function listingsForAccount(ctx: QueryCtx, account: HmAccount, inventory: 
       marketingOnly: product.isMarketingOnlyOverride ?? product.isMarketingOnly, minimumRentalDays: product.minimumRentalDays ?? null,
       valuationGbp: typeof product.valuation === "number" ? product.valuation : null,
       priceTiers: tiers, priceSummary: describeTiers(tiers), publicUrl: product.publicUrl ?? product.listings?.[0]?.publicUrl ?? null,
-      components, mappingComplete: complete, owned, kitContents: kitLines.filter((l): l is string => typeof l === "string").slice(0, 60),
+      components, mappingComplete: complete, mappingGaps, owned, kitContents: kitLines.filter((l): l is string => typeof l === "string").slice(0, 60),
       hyggloUnavailableDates: (product.unavailableDates ?? []).flatMap<string | { from: string; to: string }>((d: unknown) =>
         typeof d === "string" ? [d.slice(0, 10)] : d && typeof d === "object" && "from" in d && "to" in d
           ? [{ from: String((d as { from: unknown }).from).slice(0, 10), to: String((d as { to: unknown }).to).slice(0, 10) }] : []),
