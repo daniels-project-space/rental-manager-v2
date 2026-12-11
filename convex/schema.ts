@@ -2831,14 +2831,18 @@ const operationalSchema = defineSchema({
     telegram_ok: v.optional(v.boolean()),
     telegram_eligible: v.optional(v.boolean()),
     telegram_suppressed: v.optional(v.boolean()),
+    // A Telegram timeout can follow an accepted send. Keep that external-send
+    // ambiguity durable so the automatic retry loop cannot duplicate it.
+    telegram_send_started_at: v.optional(v.number()),
+    telegram_uncertain_at: v.optional(v.number()),
     delivery_attempts: v.optional(v.number()),
     last_attempt_at: v.optional(v.number()),
     delivery_exhausted_at: v.optional(v.number()),
     // Dispatch claim (2026-08-14): set by notifications.claimPending inside a
     // single serializable mutation so two overlapping dispatchPending actions
     // cannot both pick up the same still-undelivered row and both send it.
-    // Cleared by markDelivered / releaseClaims; a claim older than
-    // NOTIFICATION_CLAIM_STALE_MS is treated as abandoned and re-claimable.
+    // Cleared by markDelivered / releaseClaims. A stale claim is re-claimed
+    // unless a Telegram request had started; that case is held as uncertain.
     dispatch_claimed_at: v.optional(v.number()),
   })
     .index("by_created", ["created_at"])

@@ -114,7 +114,8 @@ describe("selected phone renewal capability",()=>{
  });
 });
 
-import { claimPending, listRecent, queueNotificationEvents } from "./notifications";
+import { claimPending, listRecent, markDelivered, markTelegramAttemptStarted, queueNotificationEvents } from "./notifications";
+import { NOTIFICATION_CLAIM_STALE_MS } from "./lib/notification_events";
 import { rentalReminderEvent } from "./lib/rental_timing_notifications";
 
 describe("real timing event queue, bell and delivery claims",()=>{
@@ -168,6 +169,30 @@ describe("real timing event queue, bell and delivery claims",()=>{
     expect(await invoke(claimPending, g.ctx, {})).toEqual([]);
     expect(g.writes.every(write => write.id !== "rental")).toBe(true);
   } finally { vi.restoreAllMocks(); }
+ });
+ it("does not reclaim a stale event after a Telegram send started without a receipt",async()=>{
+  vi.spyOn(Date,"now").mockReturnValue(now);
+  try{
+   const f=fixture(),id=await f.ctx.db.insert("notification_events",{type:"booking_confirmed",thread_id:"fixture",account_slug:"dbcinema_web",title:"Rental confirmed",body:"Camera",url:"/",created_at:now,dispatch_claimed_at:now-NOTIFICATION_CLAIM_STALE_MS-1,telegram_send_started_at:now-NOTIFICATION_CLAIM_STALE_MS});
+   expect(await invoke(claimPending,f.ctx,{})).toEqual([]);
+   const event=f.rows.find(row=>row._id===id);
+   expect(event).toMatchObject({delivery_exhausted_at:now,telegram_uncertain_at:now-NOTIFICATION_CLAIM_STALE_MS,delivery_attempts:1,last_attempt_at:now});
+   expect(event.dispatch_claimed_at).toBeUndefined();
+   expect(await invoke(claimPending,f.ctx,{})).toEqual([]);
+  }finally{vi.restoreAllMocks()}
+ });
+ it("records a transport timeout as uncertain and permanently stops automatic replay",async()=>{
+  vi.spyOn(Date,"now").mockReturnValue(now);
+  try{
+   const f=fixture(),id=await f.ctx.db.insert("notification_events",{type:"booking_confirmed",thread_id:"fixture",account_slug:"dbcinema_web",title:"Rental confirmed",body:"Camera",url:"/",created_at:now});
+   const [claimed]=await invoke(claimPending,f.ctx,{});expect(claimed._id).toBe(id);
+   expect(await invoke(markTelegramAttemptStarted,f.ctx,{id,claimAt:claimed.dispatch_claimed_at})).toBe(true);
+   await invoke(markDelivered,f.ctx,{claims:[{id,claimAt:claimed.dispatch_claimed_at}],outcomes:[{id,claimAt:claimed.dispatch_claimed_at,push_ok:0,push_eligible:0,push_suppressed:0,telegram_ok:false,telegram_uncertain:true,telegram_eligible:true,telegram_suppressed:false}]});
+   const event=f.rows.find(row=>row._id===id);
+   expect(event).toMatchObject({delivery_exhausted_at:now,telegram_uncertain_at:now});
+   expect(event.telegram_send_started_at).toBeUndefined();
+   expect(await invoke(claimPending,f.ctx,{})).toEqual([]);
+  }finally{vi.restoreAllMocks()}
  });
  it("refreshes both reminder countdowns on a delayed claim and drops cancelled, rescheduled and expired claims",async()=>{
   vi.spyOn(Date,"now").mockReturnValue(now);
