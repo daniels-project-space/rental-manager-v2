@@ -28,8 +28,9 @@ function isProtectivePackaging(name:string):boolean {
   // Match the whole remaining line: mixed equipment must remain unresolved.
   const packaging = name.replace(/\s+for (?:safe transport|safe handling|sensor protection)$/i, "");
   return PROTECTIVE_PACKAGING_RE.test(packaging) ||
-    /^(?:protective\s+)?(?:camera|kit)\s+bags?$/i.test(packaging) ||
-    /^(?:camera|kit) bags?$|^lens caps? for (?:both|the) lenses$|^(?:Canon\s+)?[a-z]+-?\d+[a-z]*\s+lens hood$/i.test(packaging) ||
+    // "main" / "primary" only say which bag. They are not a second product.
+    /^(?:(?:main|primary|protective)\s+)*(?:camera|kit)\s+bags?$/i.test(packaging) ||
+    /^lens caps? for (?:both|the) lenses$|^(?:Canon\s+)?[a-z]+-?\d+[a-z]*\s+lens hood$/i.test(packaging) ||
     /^(?:original\s+)?(?:[a-z0-9-]+\s+)?camera straps?$|^protective transport (?:cover|case)$/i.test(packaging) ||
     /^(?:(?:protective|hard)\s+)?(?:lens\s+)?(?:pouch(?:es)?(?:\/cases?)?|cases?(?:\/pouch(?:es)?)?)$/i.test(packaging) ||
     /\bcarry(?:ing)?\s+(?:case|bag)\s*$/i.test(name) && !/\b(?:with|and|plus)\b|[+]/i.test(name);

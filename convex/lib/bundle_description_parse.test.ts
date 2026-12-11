@@ -497,6 +497,10 @@ The card is compatible with Sony FX6 and 2× A7SIII cameras.`).components).toEqu
     expect(extractComponents("Included in this rental: • 1× Sony FX3 • 2× Sony GM 24-70mm f2.8").components).toHaveLength(2);
     expect(extractComponents("Contents: • 1× protective transport case with Sony FX3").components).toHaveLength(1);
   });
+  it.each(["kit bag", "camera bag", "protective kit bag", "main kit bag", "primary kit bag", "main camera bag", "primary protective kit bag"])("treats %s as packaging rather than stocked gear", name => {
+    expect(extractComponents(`Included in this rental:\n• 1x ${name}`).components).toEqual([]);
+    expect(extractComponents(`Included in this rental:\n• 1x ${name} with ND filter`).components.map(c => c.name)).toEqual([`${name} with ND filter`]);
+  });
   it("resolves cosmetic lens labels without substituting aperture or maker", () => {
     const items:any[]=[{_id:"lens",name_canonical:"Sony GM 24-70mm f2.8",kind:"lens",qty:4,status:"active",is_marketing_only:false}];
     expect(resolveBundleMapping("Contents: • 1× professional Sony 24-70mm f2.8 GM (G Master) lens",items).components[0]?.item_id).toBe("lens");
