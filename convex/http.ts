@@ -19,6 +19,7 @@ import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { authComponent, createAuth } from "./auth";
 import { hmStockRead } from "./hm_stock_read";
+import { hmDraftWrite, hmDraftWriteMethodNotAllowed } from "./hm_draft_write";
 
 const http = httpRouter();
 authComponent.registerRoutes(http, createAuth);
@@ -163,6 +164,14 @@ http.route({ path: "/dbcinema/storefront-read", method: "POST", handler: storefr
 
 /** Hygglo Manager private read-only stock transport; see convex/hm_stock_read.ts. */
 http.route({ path: "/hygglo-manager/stock-read", method: "POST", handler: hmStockRead });
+
+/** Hygglo Manager draft-only write; see convex/hm_draft_write.ts. POST only. */
+http.route({ path: "/hygglo-manager/draft-write", method: "POST", handler: hmDraftWrite });
+http.route({ path: "/hygglo-manager/draft-write", method: "GET", handler: hmDraftWriteMethodNotAllowed });
+http.route({ path: "/hygglo-manager/draft-write", method: "PUT", handler: hmDraftWriteMethodNotAllowed });
+http.route({ path: "/hygglo-manager/draft-write", method: "PATCH", handler: hmDraftWriteMethodNotAllowed });
+http.route({ path: "/hygglo-manager/draft-write", method: "DELETE", handler: hmDraftWriteMethodNotAllowed });
+http.route({ path: "/hygglo-manager/draft-write", method: "OPTIONS", handler: hmDraftWriteMethodNotAllowed });
 
 export const storefrontMarketingWrite = httpAction(async (ctx, request) => {
   const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), {
