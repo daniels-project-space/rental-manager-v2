@@ -225,6 +225,7 @@ const operationalSchema = defineSchema({
     .index("by_canonical_name", ["name_canonical"])
     .index("by_slug", ["slug"])
     .index("by_kind", ["kind"])
+    .index("by_status", ["status"])
     .index("by_lab_source_inventory_id", ["lab_source_inventory_id"])
     .searchIndex("search_substitution_stock", { searchField: "name_canonical", filterFields: ["status", "is_marketing_only"] }),
 
