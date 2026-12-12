@@ -65,6 +65,8 @@ import type { QueryCtx } from "./_generated/server";
 import { v } from "convex/values";
 import { draftEvidenceValidator } from "./lib/renter_draft_evidence";
 import { currentDraftApproval, currentDraftReview, draftContextKey, sameDraftApproval } from "./lib/draft_review";
+import { legacyRenterDraftSuppressed } from "./lib/hm_draft_pilot";
+import { hmInboxDraftSource, loadPendingHmDraft } from "./lib/hm_inbox_draft";
 import { replyStockWindow, replyStockWindowEnvelope, type ReplyStockWindow } from "./lib/reply_stock_dates";
 import { loadReplyQueueRequestRows } from "./lib/reply_queue_requests";
 import { replyPartitionKey, compareReplyQueue } from "./lib/reply_queue_partitions";
@@ -700,7 +702,10 @@ export async function assembleTile(
   // Double-booking check for dated reservations/requests (null otherwise).
   const stockWindow=replyStockWindow(reservation,mentionMessages,Date.now());
   const availability = computeAvailability(reservation, availCtx, richItems, stockWindow,slug);
-  const draftApproval = currentDraftApproval(conv,{message_id:latestMsg?.message_id,epoch:hub?.draftEpoch??0,context_key:draftContextKey(reservation,conv?.inquiry_items,simOrder)});
+  const draftScope = { message_id: latestMsg?.message_id, epoch: hub?.draftEpoch ?? 0, context_key: draftContextKey(reservation, conv?.inquiry_items, simOrder) };
+  const hmDraft = await loadPendingHmDraft(ctx, threadId, latestMsg?.message_id);
+  const draftSource = hmInboxDraftSource(conv, hmDraft, { thread_id: threadId, account: slug ?? null, ...draftScope });
+  const draftApproval = currentDraftApproval(draftSource, draftScope);
 
   return {
     thread_id: threadId,
@@ -757,16 +762,15 @@ export async function assembleTile(
     last_msg_at: conv?.last_msg_at ?? lastRenterAt,
     preview: latestMsg?.body_text ?? "",
     search_text: mentionMessages.map(message=>message.body_text??"").join(" ").slice(0,12000),
-    ai_draft_review: currentDraftReview(conv?.ai_draft_review, { message_id: latestMsg?.message_id,
-      epoch: hub?.draftEpoch ?? 0, context_key: draftContextKey(reservation, conv?.inquiry_items, simOrder) }),
-    has_draft: !!conv?.ai_draft_text,
-    ai_draft_text: conv?.ai_draft_text ?? null,
-    ai_draft_confidence: conv?.ai_draft_confidence ?? null,
-    ai_draft_flags: conv?.ai_draft_flags ?? null,
-    ai_draft_evidence: conv?.ai_draft_evidence ?? null,
+    ai_draft_review: currentDraftReview(draftSource?.ai_draft_review, draftScope),
+    has_draft: !!draftSource?.ai_draft_text,
+    ai_draft_text: draftSource?.ai_draft_text ?? null,
+    ai_draft_confidence: draftSource?.ai_draft_confidence ?? null,
+    ai_draft_flags: draftSource?.ai_draft_flags ?? null,
+    ai_draft_evidence: draftSource?.ai_draft_evidence ?? null,
     ai_draft_approval: draftApproval,
     // The preview belongs to an exact message, booking context and logic epoch.
-    ai_draft_stale: !!conv?.ai_draft_text && !draftApproval,
+    ai_draft_stale: !!draftSource?.ai_draft_text && !draftApproval,
     location: computeLocation(reservation, slug, hub ?? null),
   };
 }
@@ -2052,6 +2056,8 @@ export const threadsNeedingDraft = internalQuery({
     );
     const out: string[] = [];
     for (const c of convs) {
+      // Pilot account drafts come from Hygglo Manager while that switch is on.
+      if (legacyRenterDraftSuppressed(c.account_slug, c.thread_id)) continue;
       const booking = await getBotBooking(ctx, c.thread_id);
       if (c.ai_draft_review) {
         const [latest] = await recentThreadMessages(ctx, c.thread_id, 1);
@@ -2409,10 +2415,14 @@ export const getDraftApprovalContext = query({
       epoch: settings?.draft_epoch ?? 0,
       context_key: draftContextKey(booking, conv?.inquiry_items, await getLabOrder(ctx, thread_id)),
     };
+    const hmDraft = await loadPendingHmDraft(ctx, thread_id, latest?.message_id);
+    const draftSource = hmInboxDraftSource(conv, hmDraft, {
+      thread_id, account: conv?.account_slug ?? booking?.account_slug ?? null, ...scope,
+    });
     return {
       account_slug: conv?.account_slug ?? booking?.account_slug ?? null,
-      stored_draft_text: conv?.ai_draft_text ?? null,
-      draft_approval: currentDraftApproval(conv, scope),
+      stored_draft_text: draftSource?.ai_draft_text ?? null,
+      draft_approval: currentDraftApproval(draftSource, scope),
     };
   },
 });
@@ -2430,19 +2440,22 @@ export const recheckCopiedDraftStock = internalQuery({
     const settings=await ctx.db.query("settings").first();
     const booking=await getBotBooking(ctx,thread_id);
     const labOrder=await getLabOrder(ctx,thread_id);
-    const current=currentDraftApproval(conv,{message_id:latest?.message_id,epoch:settings?.draft_epoch??0,
-      context_key:draftContextKey(booking,conv?.inquiry_items,labOrder)});
+    const draftScope={message_id:latest?.message_id,epoch:settings?.draft_epoch??0,
+      context_key:draftContextKey(booking,conv?.inquiry_items,labOrder)};
+    const hmDraft=await loadPendingHmDraft(ctx,thread_id,latest?.message_id);
+    const draftSource=hmInboxDraftSource(conv,hmDraft,{thread_id,account:account_slug,...draftScope});
+    const current=currentDraftApproval(draftSource,draftScope);
     if ((conv?.account_slug??booking?.account_slug)!==account_slug || !sameDraftApproval(current,draft_approval))
       return {ok:false,reason:"stale_draft"};
     const currentStage=rentalStage(booking,londonToday());
-    let evidence=conv?.ai_draft_evidence;
-    const selection=inquiryOffersForText(evidence,conv?.ai_draft_text,text);
+    let evidence=draftSource?.ai_draft_evidence;
+    const selection=inquiryOffersForText(evidence,draftSource?.ai_draft_text,text);
     if(selection.supported){
       if(!selection.ok)return {ok:false,reason:"native_quote_text_unverified"};
       const keys=new Set(selection.quotes.map(q=>q.quote_key));
       evidence={...evidence!,stock_quotes:selection.quotes,recommendation_quotes:evidence?.recommendation_quotes?.filter(q=>keys.has(q.quote_key))};
     }
-    const values=nativeInformationForText(evidence,conv?.ai_draft_text,text);
+    const values=nativeInformationForText(evidence,draftSource?.ai_draft_text,text);
     if(!values.ok)return {ok:false,reason:"replacement_value_text_unverified"};
     for(const comparison of values.comparisons)for(const proof of [comparison.original,comparison.alternative]){
       const id=ctx.db.normalizeId("items",proof.item_id),item=id?await ctx.db.get(id):null;

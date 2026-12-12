@@ -13,6 +13,7 @@ import { amendedDraftContext, currentDraftReview, type DraftContextTransition, t
 import { unknownKitItems } from "./lib/renter_kit_evidence";
 import { canonicalGenerationError, canonicalGenerationException, type CanonicalGenerationError, type GenerationDiagnosticStage } from "./lib/canonical_generation_error";
 import { renterBotDraftEndpoint } from "./lib/renter_bot_draft_endpoint";
+import { legacyRenterDraftSuppressed } from "./lib/hm_draft_pilot";
 import { hasCompleteRenterBotLabTurnBinding, renterBotLabTurnBindingMatches } from "./lib/renter_bot_lab_turn_binding";
 
 import {renterAccountVoice} from "./lib/renter_account_voice";
@@ -150,6 +151,9 @@ export const generateDraft = action({
     let c = await ctx.runQuery(internal.replyInbox.getThreadContext, {
       thread_id,
     });
+    if (legacyRenterDraftSuppressed(c.account_slug, thread_id)) {
+      return { status: "skipped", reason: "hygglo_manager_draft_active" };
+    }
     const heldReview = currentDraftReview(c.draft_review, { message_id: c.last_message_id,
       epoch: c.draft_epoch, context_key: c.draft_context_key });
     if (heldReview && !retry_review) return { status: "skipped", reason: heldReview.reason,
@@ -804,6 +808,8 @@ export const generateDraft = action({
           factsClaimed?: unknown;
           owner_checks?: OwnerCheck[];
           needs_human?: boolean;
+          skipped?: boolean;
+          reason?: string;
           usedTools?: boolean;
           resolvedItems?: Array<{ name: string; dailyRateGbp?: number }>;
           itemsWithoutKitData?: string[];
@@ -848,6 +854,9 @@ export const generateDraft = action({
           } | null;
         };
         generationDiagnosticStage = "response_processing";
+        if (j.skipped === true && j.reason === "hygglo_manager_draft_active") {
+          return { status: "skipped", reason: "hygglo_manager_draft_active" };
+        }
         ownerChecks = j.owner_checks ?? [];
         generationMeta = {
           model_id: j.model_id, draft_intent: j.intent, draft_stage: j.conversation_stage,

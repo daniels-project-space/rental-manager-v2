@@ -107,6 +107,7 @@ import type * as gantt_input_admin from "../gantt_input_admin.js";
 import type * as grounding_audit from "../grounding_audit.js";
 import type * as health from "../health.js";
 import type * as historical_revenue from "../historical_revenue.js";
+import type * as hm_draft_write from "../hm_draft_write.js";
 import type * as hm_stock_read from "../hm_stock_read.js";
 import type * as hm_thread_read from "../hm_thread_read.js";
 import type * as http from "../http.js";
@@ -639,6 +640,7 @@ declare const fullApi: ApiFromModules<{
   grounding_audit: typeof grounding_audit;
   health: typeof health;
   historical_revenue: typeof historical_revenue;
+  hm_draft_write: typeof hm_draft_write;
   hm_stock_read: typeof hm_stock_read;
   hm_thread_read: typeof hm_thread_read;
   http: typeof http;

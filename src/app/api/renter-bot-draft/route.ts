@@ -6,6 +6,7 @@ import { RENTER_BOT_OUTPUT_SCHEMA, parseRenterBotOutput, validateRenterBotOutput
 import { nativeOwnerChecks } from "../../../../convex/lib/owner_checks";
 import { itemTechnicalContext, type ItemTechnicalEvidence } from "../../../../convex/lib/item_technical_context";
 import { renterBotRuntimeAllowed } from "../../../../convex/lib/renter_bot_runtime";
+import { legacyRenterDraftSuppressed } from "../../../../convex/lib/hm_draft_pilot";
 import { hasCompleteRenterBotLabTurnBinding } from "../../../../convex/lib/renter_bot_lab_turn_binding";
 import { explicitRecommendationUse } from "../../../../convex/lib/recommendation_basket";
 import { minimumRentalContext, minimumRentalPrompt, requestedBasketEvidence, type MinimumRentalContext } from "../../../../convex/lib/minimum_rental";
@@ -426,6 +427,10 @@ const renterBotDraftHandler = async function POST(req: Request, rawConvex: Conve
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const rc: any = await convex.query(api.renter_bot_tools.get_renter_context, { thread_id });
     account_slug = rc?.account_slug ?? "";
+    // Go-live default #2: leo is drafted by Hygglo Manager while that switch is on.
+    if (legacyRenterDraftSuppressed(account_slug, thread_id)) {
+      return NextResponse.json({ ok: true, skipped: true, reason: "hygglo_manager_draft_active", draft: "" });
+    }
     rentalRequest=rc?.rental_request??PRIMARY_RENTAL_REQUEST;
     activeRequestStage=rc?.active_request_stage;
     rentalRequests=Array.isArray(rc?.rental_requests)?rc.rental_requests:[];
