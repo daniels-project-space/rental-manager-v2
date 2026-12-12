@@ -3,6 +3,7 @@ import { internalAction, internalMutation } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
 import type { Id } from "./_generated/dataModel";
+import { protectsOwnDuplicateListing } from "./lib/go_live_listing_default";
 
 /**
  * Propagate a verified listing mapping to its IDENTICAL twin on another account.
@@ -102,6 +103,9 @@ export const apply = internalMutation({
       if (src.components.length === 0) continue;
 
       for (const target of unmapped) {
+        // The renter account's own copy of a known duplicate (DIOGO_651, and
+        // the Pyxis bodies DIOGO_CA7 / DANIEL_D74) is not replaced by a twin.
+        if (protectsOwnDuplicateListing(target.account_slug, target.product_id)) continue;
         planned.push({
           title: (rows[0].name ?? "").slice(0, 70),
           from: `${mapped[0].account_slug}#${mapped[0].product_id}`,
