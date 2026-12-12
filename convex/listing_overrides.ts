@@ -1,8 +1,10 @@
 import { deleteStockInput, insertStockInput, patchStockInput } from "./lib/stock_input_writes";
 import { mutation, query, requireOwner } from "./owner_functions";
+import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import type {MutationCtx,QueryCtx} from "./_generated/server";
 import type {Doc,Id} from "./_generated/dataModel";
+import { goLiveClearsMarketing } from "./lib/go_live_listing_default";
 
 async function currentOverride(ctx:QueryCtx,account:string,product:number) {
   const rows=await ctx.db.query("listing_resolution_override").withIndex("by_account_product",q=>q.eq("account_slug",account).eq("product_id",product)).collect();
@@ -39,6 +41,63 @@ export const getRevision=query({args:{account_slug:v.string(),product_id:v.numbe
   try{return {available:true as const,revision:JSON.stringify(await currentOverride(ctx,a.account_slug,a.product_id))};}
   catch(error){return {available:false as const,message:error instanceof Error?error.message:"Mapping unavailable"};}
 }});
+
+/** Owner-only, bounded listing review for the DB Cinema stock map. */
+export const mappingReviewPage = query({
+  args: {
+    account_slug: v.literal("dbcinema"),
+    paginationOpts: paginationOptsValidator,
+  },
+  handler: async (ctx, args) => {
+    await requireOwner(ctx, true);
+    if (args.paginationOpts.numItems > 25) {
+      throw new Error("Listing review pages are limited to 25 rows.");
+    }
+    const result = await ctx.db
+      .query("hygglo_products")
+      .withIndex("by_account", q => q.eq("accountSlug", args.account_slug))
+      .order("asc")
+      .paginate(args.paginationOpts);
+    const page = await Promise.all(result.page.map(async product => {
+      const [overrideRows, listing, primary] = await Promise.all([
+        ctx.db.query("listing_resolution_override")
+          .withIndex("by_account_product", q => q.eq("account_slug", args.account_slug).eq("product_id", product.productId))
+          .take(2),
+        product.description ? Promise.resolve(null) : ctx.db.query("online_listings")
+          .withIndex("by_account_product", q => q.eq("account_slug", args.account_slug).eq("product_id", product.productId))
+          .first(),
+        product.masterItemId ? ctx.db.get(product.masterItemId) : Promise.resolve(null),
+      ]);
+      const mappingConflict = overrideRows.length > 1;
+      const override = mappingConflict ? null : overrideRows[0] ?? null;
+      const description = product.description ?? listing?.description ?? "";
+      return {
+        productId: product.productId,
+        name: product.name ?? `Listing #${product.productId}`,
+        isPublished: product.isPublished ?? false,
+        isMarketingOnly: goLiveClearsMarketing(product) ? false : (product.isMarketingOnlyOverride ?? product.isMarketingOnly ?? false),
+        masterItemId: product.masterItemId ? String(product.masterItemId) : null,
+        primaryItem: primary ? {
+          id: String(primary._id),
+          name: primary.name_canonical,
+          status: primary.status,
+          qty: primary.qty,
+          marketingOnly: primary.is_marketing_only,
+        } : null,
+        description: description.slice(0, 2400),
+        resolutionDescription: description.slice(0, 20000),
+        descriptionTruncated: description.length > 20000,
+        override: override ? {
+          components: override.components.map(c => ({ item_id: String(c.item_id), qty: c.qty })),
+          note: override.note ?? null,
+        } : null,
+        revision: mappingConflict ? null : JSON.stringify(override),
+        mappingConflict,
+      };
+    }));
+    return { ...result, page };
+  },
+});
 
 /** Pin a Hygglo listing (account#product_id) to its true item composition. */
 export const setOverride = mutation({

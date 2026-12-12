@@ -1,5 +1,10 @@
+import { goLiveClearsMarketing } from "./go_live_listing_default";
+
 /** Auto classification cannot make a proved, owned V-mount battery pack marketing-only. */
 export function resolvedMarketingOnly(product:any,resolved:any,items:any[]) {
+  // Verified go-live bindings outrank a stale marketing override. Held and
+  // unbound listings fall through and keep the current flag.
+  if(goLiveClearsMarketing(product))return false;
   if(typeof product.isMarketingOnlyOverride === "boolean")return product.isMarketingOnlyOverride;
   const powerPack=/v[ -]?mount/i.test(product.name??"") && /\d+\s*(?:wh|wah)\b/i.test(product.name??"") && !/camera|bmpcc|blackmagic|komodo|pyxis/i.test(product.name??"");
   if(powerPack && resolved.complete && resolved.owned === true && resolved.components.length && resolved.components.every((c:any)=>items.find(i=>String(i._id)===c.item_id)?.kind === "power"))return false;
