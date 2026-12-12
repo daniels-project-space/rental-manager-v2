@@ -19,6 +19,8 @@ const listingResolve = vi.hoisted(() => {
 vi.mock("./lib/listing_inventory", () => ({ resolveListingComponents: listingResolve.resolveListingComponents }));
 import http from "./http";
 import { hmStockRead, read, parseRequest, assertAllowlisted } from "./hm_stock_read";
+import { GO_LIVE_CLEARED_LISTINGS, GO_LIVE_HELD_LISTINGS } from "./lib/go_live_listing_default";
+import { resolvedMarketingOnly } from "./lib/power_listing_identity";
 import { resolveListingComponents } from "./lib/listing_inventory";
 import { resolveListingComponents as realResolveListingComponents } from "./lib/listing_components";
 import { getFunctionName } from "convex/server";
@@ -269,6 +271,38 @@ describe("internal read query", () => {
     const text = JSON.stringify(value);
     expect(text).not.toContain("PRIVATE RESOLVER DETAIL");
     expect(text).not.toContain(LEAK);
+  });
+  it("reports go-live marketing clearance from resolvedMarketingOnly", async () => {
+    const rows = fixtureRows() as Record<string, any[]>;
+    const product = (account: string, productId: number, name: string, flags: { isMarketingOnly: boolean; isMarketingOnlyOverride?: boolean }) => ({
+      accountSlug: account, productId, name, isPublished: true, masterItemId: "cam", ...flags,
+    });
+    const cleared = GO_LIVE_CLEARED_LISTINGS.map(listing => product(listing.account, listing.productId, listing.code, { isMarketingOnly: true, isMarketingOnlyOverride: true }));
+    const held = GO_LIVE_HELD_LISTINGS.map(listing => product(listing.account, listing.productId, listing.code, { isMarketingOnly: true, isMarketingOnlyOverride: true }));
+    const explicitHold = product("leo", 999001, "explicit hold", { isMarketingOnly: false, isMarketingOnlyOverride: true });
+    const retiredLeoA6d = product("leo", 1107041, "retired LEO_A6D id", { isMarketingOnly: true });
+    rows.hygglo_products = [...cleared, ...held, explicitHold, retiredLeoA6d];
+    const flagsFor = async (account: "leo" | "diogo" | "dbcinema") => {
+      const value = await (read as any)._handler({ db: fakeDb(rows) }, { op: "snapshot", account });
+      expect(() => assertAllowlisted(value)).not.toThrow();
+      return Object.fromEntries(value.listings.map((listing: { productId: number; marketingOnly: boolean }) => [listing.productId, listing.marketingOnly]));
+    };
+    const flags = { leo: await flagsFor("leo"), diogo: await flagsFor("diogo"), dbcinema: await flagsFor("dbcinema") };
+    const resolved = { complete: true, owned: true, components: [{ item_id: "cam" }] };
+    for (const listing of GO_LIVE_CLEARED_LISTINGS) {
+      const row = cleared.find(item => item.accountSlug === listing.account && item.productId === listing.productId)!;
+      expect(flags[listing.account][listing.productId], listing.code).toBe(resolvedMarketingOnly(row, resolved, rows.items));
+      expect(flags[listing.account][listing.productId], listing.code).toBe(false);
+    }
+    for (const listing of GO_LIVE_HELD_LISTINGS) {
+      const row = held.find(item => item.accountSlug === listing.account && item.productId === listing.productId)!;
+      expect(flags[listing.account][listing.productId], listing.code).toBe(resolvedMarketingOnly(row, resolved, rows.items));
+      expect(flags[listing.account][listing.productId], listing.code).toBe(true);
+    }
+    expect(flags.leo[1172496]).toBe(false);
+    expect(flags.leo[1107041]).toBe(true);
+    expect(flags.leo[999001]).toBe(resolvedMarketingOnly(explicitHold, resolved, rows.items));
+    expect(flags.leo[999001]).toBe(true);
   });
   it("parseRequest never forwards unknown keys", () => {
     expect(parseRequest({ version: 1, op: "snapshot", account: "leo" })).toEqual({ args: { op: "snapshot", account: "leo" } });

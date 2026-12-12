@@ -26,7 +26,7 @@ export const GO_LIVE_CLEARED_LISTINGS: readonly GoLiveListing[] = [
   { code: "LEO_155", account: "leo", productId: 1172906 },
   { code: "LEO_534", account: "leo", productId: 1172912 },
   { code: "LEO_EA6", account: "leo", productId: 1172909 },
-  { code: "LEO_A6D", account: "leo", productId: 1107041 },
+  { code: "LEO_A6D", account: "leo", productId: 1172496 },
   { code: "LEO_FD5", account: "leo", productId: 1172930 },
   { code: "LEO_EA9", account: "leo", productId: 1172916 },
   { code: "DIOGO_E46", account: "diogo", productId: 1173851 },
