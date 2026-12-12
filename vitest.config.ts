@@ -180,6 +180,7 @@ export default defineConfig({
       "convex/items.storefront-stock.test.ts",
       "convex/storefront-read.test.ts",
       "convex/hm_stock_read.test.ts",
+      "convex/hm_thread_read.test.ts",
       "convex/storefront-marketing-write.test.ts",
       "convex/hygglo_products.marketing-overrides.test.ts",
       "convex/storefront-canonical-kits.test.ts",
