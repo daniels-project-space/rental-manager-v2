@@ -30,7 +30,7 @@ import { readSharedStock } from "./lib/shared_stock_cache";
 import { repairHeldUnits } from "./lib/availability";
 import { resolveListingComponents } from "./lib/listing_inventory";
 import { createBundleMappingContext } from "./lib/bundle_mapping";
-import { powerListingPrimary } from "./lib/power_listing_identity";
+import { powerListingPrimary, resolvedMarketingOnly } from "./lib/power_listing_identity";
 import { describeTiers, inclusiveRentalDays, rentalQuote } from "./lib/hygglo_pricing";
 import { londonStockInstant, TURNAROUND_BUFFER_MINUTES } from "./lib/confirmed_schedule";
 
@@ -175,7 +175,7 @@ async function listingsForAccount(ctx: QueryCtx, account: HmAccount, inventory: 
       ? [{ days: p.days, pricePerDay: p.pricePerDay, ...(typeof p.price === "number" ? { price: p.price } : {}) }] : []);
     return {
       productId: product.productId, title: product.name ?? null, published: product.isPublished ?? null,
-      marketingOnly: product.isMarketingOnlyOverride ?? product.isMarketingOnly, minimumRentalDays: product.minimumRentalDays ?? null,
+      marketingOnly: resolvedMarketingOnly(product, resolved ?? { complete: false, owned: null, components: [] }, inventory), minimumRentalDays: product.minimumRentalDays ?? null,
       valuationGbp: typeof product.valuation === "number" ? product.valuation : null,
       priceTiers: tiers, priceSummary: describeTiers(tiers), publicUrl: product.publicUrl ?? product.listings?.[0]?.publicUrl ?? null,
       components, mappingComplete: complete, mappingGaps, owned, kitContents: kitLines.filter((l): l is string => typeof l === "string").slice(0, 60),

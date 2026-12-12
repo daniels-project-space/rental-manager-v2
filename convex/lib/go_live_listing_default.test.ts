@@ -40,6 +40,17 @@ describe("go-live default #4 marketing clearance", () => {
     }
   });
 
+  it("binds LEO_A6D to product 1172496", () => {
+    expect(GO_LIVE_CLEARED_LISTINGS.find(row => row.code === "LEO_A6D")).toEqual({
+      code: "LEO_A6D", account: "leo", productId: 1172496,
+    });
+    expect(goLiveClearsMarketing({ accountSlug: "leo", productId: 1172496 })).toBe(true);
+    expect(goLiveClearsMarketing({ accountSlug: "leo", productId: 1107041 })).toBe(false);
+    expect(resolvedMarketingOnly({
+      accountSlug: "leo", productId: 1172496, isMarketingOnly: true, isMarketingOnlyOverride: true, name: "LEO_A6D",
+    }, bound, [])).toBe(false);
+  });
+
   it("leaves unbound marketing listings human", () => {
     const unbound = { accountSlug: "leo", productId: 1172796, isMarketingOnly: true, name: "unbound" };
     expect(goLiveClearsMarketing(unbound)).toBe(false);
