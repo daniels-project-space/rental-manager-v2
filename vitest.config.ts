@@ -177,6 +177,7 @@ export default defineConfig({
       "convex/items.storefront-stock.test.ts",
       "convex/storefront-read.test.ts",
       "convex/hm_stock_read.test.ts",
+      "convex/hm_thread_read.test.ts",
       "convex/hm_draft_write.test.ts",
       "convex/lib/hm_draft_pilot.test.ts",
       "convex/lib/hm_inbox_draft.test.ts",

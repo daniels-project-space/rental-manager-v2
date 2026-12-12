@@ -90,10 +90,10 @@ function configureVapid(): boolean {
 async function sendTelegramWithButton(
   text: string,
   buttonUrl: string,
-): Promise<boolean> {
+): Promise<"sent" | "rejected" | "uncertain"> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID_DANIEL;
-  if (!token || !chatId) return false;
+  if (!token || !chatId) return "rejected";
   try {
     const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: "POST",
@@ -107,14 +107,24 @@ async function sendTelegramWithButton(
         },
       }),
     });
+    const raw = await res.text();
+    let response: { ok?: unknown; result?: { message_id?: unknown }; description?: unknown } | null = null;
+    try { response = JSON.parse(raw); } catch { /* An unreadable reply may follow an accepted send. */ }
     if (!res.ok) {
-      console.warn("[notifications] telegram send failed", res.status, (await res.text()).slice(0, 200));
-      return false;
+      console.warn("[notifications] telegram send failed", res.status, raw.slice(0, 200));
+      // Telegram's explicit 4xx rejection is safe to retry. A 5xx can be
+      // returned after Telegram accepted the message, so do not replay it.
+      return res.status >= 500 || !response || response.ok !== false ? "uncertain" : "rejected";
     }
-    return true;
+    if (response?.ok === true && response.result?.message_id !== undefined) return "sent";
+    if (response?.ok === false) return "rejected";
+    console.warn("[notifications] telegram returned an unreadable send receipt; automatic replay disabled");
+    return "uncertain";
   } catch (err) {
-    console.warn("[notifications] telegram send threw", String(err));
-    return false;
+    // The request may have reached Telegram even though its response did not
+    // reach this worker. Retrying here can send the same alert twice.
+    console.warn("[notifications] telegram send outcome uncertain; automatic replay disabled", String(err));
+    return "uncertain";
   }
 }
 
@@ -137,10 +147,12 @@ export const dispatchPending = internalAction({
     let pushed = 0;
     const outcomes: Array<{
       id: (typeof events)[number]["_id"];
+      claimAt: number;
       push_ok: number;
       push_eligible: number;
       push_suppressed: number;
       telegram_ok: boolean;
+      telegram_uncertain: boolean;
       telegram_eligible: boolean;
       telegram_suppressed: boolean;
     }> = [];
@@ -195,6 +207,7 @@ export const dispatchPending = internalAction({
         // 2) System-generated Telegram is opt-in. This preserves browser/PWA
         //    notifications but stops unsolicited messages by default.
         let telegramOk = false;
+        let telegramUncertain = false;
         const telegramEnabled = automatedTelegramAlertsEnabled();
         const telegramEligible = telegramEnabled && subscriptionReceivesNotification(
           telegramNotificationMode(process.env.NOTIF_TELEGRAM_MODE),
@@ -207,23 +220,34 @@ export const dispatchPending = internalAction({
             e,
             telegramNotificationMode(process.env.NOTIF_TELEGRAM_MODE),
           );
-          telegramOk = await sendTelegramWithButton(
-            `${tgCopy.title}\n${tgCopy.body}`,
-            absUrl,
+          const claimAt = e.dispatch_claimed_at;
+          const canSend = typeof claimAt === "number" && await ctx.runMutation(
+            internal.notifications.markTelegramAttemptStarted,
+            { id: e._id, claimAt },
           );
+          if (canSend) {
+            const telegramResult = await sendTelegramWithButton(`${tgCopy.title}\n${tgCopy.body}`, absUrl);
+            telegramOk = telegramResult === "sent";
+            telegramUncertain = telegramResult === "uncertain";
+          }
         }
         const eligibleChannels = eligibleSubs.length + (telegramEligible ? 1 : 0);
         const suppressedChannels = pushSuppressed + (telegramSuppressed ? 1 : 0);
         const intentionallySuppressed = eligibleChannels === 0 && suppressedChannels > 0;
         if (eventPushed === 0 && !telegramOk && !intentionallySuppressed) {
-          console.warn(`[notifications] event ${String(e._id)} (${e.type}) reached NO channel — check subscriptions/Telegram env`);
+          const message = telegramUncertain
+            ? "Telegram may have accepted this alert; it will not be sent again automatically."
+            : "event reached NO channel — check subscriptions/Telegram env";
+          console.warn(`[notifications] event ${String(e._id)} (${e.type}): ${message}`);
         }
         outcomes.push({
           id: e._id,
+          claimAt: e.dispatch_claimed_at!,
           push_ok: eventPushed,
           push_eligible: eligibleSubs.length,
           push_suppressed: pushSuppressed,
           telegram_ok: telegramOk,
+          telegram_uncertain: telegramUncertain,
           telegram_eligible: telegramEligible,
           telegram_suppressed: telegramSuppressed,
         });
@@ -237,20 +261,20 @@ export const dispatchPending = internalAction({
       const untouched = events.filter((e) => !attempted.has(String(e._id)));
       if (outcomes.length > 0) {
         await ctx.runMutation(internal.notifications.markDelivered, {
-          ids: outcomes.map((o) => o.id),
+          claims: outcomes.map((o) => ({ id: o.id, claimAt: o.claimAt })),
           outcomes,
         });
       }
       if (untouched.length > 0) {
         await ctx.runMutation(internal.notifications.releaseClaims, {
-          ids: untouched.map((e) => e._id),
+          claims: untouched.map((e) => ({ id: e._id, claimAt: e.dispatch_claimed_at! })),
         });
       }
       throw err;
     }
 
     const delivery = await ctx.runMutation(internal.notifications.markDelivered, {
-      ids: events.map((e) => e._id),
+      claims: events.map((e) => ({ id: e._id, claimAt: e.dispatch_claimed_at! })),
       outcomes,
     });
     if (delivery.retryable > 0 && delivery.retryAfterMs !== undefined) {

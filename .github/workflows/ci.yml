@@ -2,10 +2,10 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, vercel-production]
     paths-ignore: ['**.md', 'docs/**', '.serena/**']
   pull_request:
-    branches: [main]
+    branches: [main, vercel-production]
   workflow_dispatch:
     inputs:
       publish_backend:
@@ -87,7 +87,10 @@ jobs:
   deploy-backend:
     name: Publish backend without rebuilding an unchanged website
     needs: typecheck
-    if: github.ref == 'refs/heads/main' && vars.RM_SPLIT_DEPLOYMENTS == 'enabled' && ((github.event_name == 'push' && needs.typecheck.outputs.backend == 'true' && needs.typecheck.outputs.website == 'false') || (github.event_name == 'workflow_dispatch' && inputs.publish_backend == true))
+    # Publish whenever backend inputs changed, including mixed website+backend
+    # commits. Stays limited to push (and on-demand dispatch) on main, so
+    # pull requests and vercel-production pushes never publish Convex.
+    if: github.ref == 'refs/heads/main' && vars.RM_SPLIT_DEPLOYMENTS == 'enabled' && ((github.event_name == 'push' && needs.typecheck.outputs.backend == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_backend == true))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency:

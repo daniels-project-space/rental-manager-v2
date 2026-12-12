@@ -504,6 +504,7 @@
       "convex/historical_revenue.ts",
       "convex/hm_draft_write.ts",
       "convex/hm_stock_read.ts",
+      "convex/hm_thread_read.ts",
       "convex/http.ts",
       "convex/hygglo.ts",
       "convex/hygglo_history.ts",

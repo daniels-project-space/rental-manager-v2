@@ -20,6 +20,7 @@ import { internal } from "./_generated/api";
 import { authComponent, createAuth } from "./auth";
 import { hmStockRead } from "./hm_stock_read";
 import { hmDraftWrite, hmDraftWriteMethodNotAllowed } from "./hm_draft_write";
+import { hmThreadRead } from "./hm_thread_read";
 
 const http = httpRouter();
 authComponent.registerRoutes(http, createAuth);
@@ -164,6 +165,11 @@ http.route({ path: "/dbcinema/storefront-read", method: "POST", handler: storefr
 
 /** Hygglo Manager private read-only stock transport; see convex/hm_stock_read.ts. */
 http.route({ path: "/hygglo-manager/stock-read", method: "POST", handler: hmStockRead });
+
+/** Hygglo Manager private read-only thread transport; see convex/hm_thread_read.ts. */
+for (const method of ["POST", "GET", "PUT", "DELETE", "OPTIONS", "PATCH"] as const) {
+  http.route({ path: "/hygglo-manager/thread-read", method, handler: hmThreadRead });
+}
 
 /** Hygglo Manager draft-only write; see convex/hm_draft_write.ts. POST only. */
 http.route({ path: "/hygglo-manager/draft-write", method: "POST", handler: hmDraftWrite });
