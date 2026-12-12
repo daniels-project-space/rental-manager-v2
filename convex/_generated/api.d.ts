@@ -108,6 +108,7 @@ import type * as grounding_audit from "../grounding_audit.js";
 import type * as health from "../health.js";
 import type * as historical_revenue from "../historical_revenue.js";
 import type * as hm_stock_read from "../hm_stock_read.js";
+import type * as hm_thread_read from "../hm_thread_read.js";
 import type * as http from "../http.js";
 import type * as hygglo from "../hygglo.js";
 import type * as hygglo_history from "../hygglo_history.js";
@@ -639,6 +640,7 @@ declare const fullApi: ApiFromModules<{
   health: typeof health;
   historical_revenue: typeof historical_revenue;
   hm_stock_read: typeof hm_stock_read;
+  hm_thread_read: typeof hm_thread_read;
   http: typeof http;
   hygglo: typeof hygglo;
   hygglo_history: typeof hygglo_history;
