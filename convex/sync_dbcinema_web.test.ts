@@ -680,6 +680,9 @@ it('updates stock-review money without releasing the original stock or approving
  expect(realisedMonthRevenue([row()],'2026-11').netGbp).toBe(139);
  expect([...rows.values()].filter(r=>r.table==='website_cash_months'&&r.month==='2026-11')).toMatchObject([{receivedPence:15100,refundedPence:1200}]);
  const before=structuredClone(row());await invoke(upsertStockReviewFinancialBatch,ctx,{facts:[fact]});expect(row()).toEqual(before);
+ // Convex returns stored object keys in canonical order, which must not turn a replay into a conflict.
+ await ctx.db.patch(row()._id,{site_rental_revenue:{cashPence:13900,complete:true,creditPence:0,currency:'GBP',version:1}});
+ await invoke(upsertStockReviewFinancialBatch,ctx,{facts:[fact]});
  await expect(invoke(upsertStockReviewFinancialBatch,ctx,{facts:[{...fact,rentalRevenue:moneyReceipt(14000)}]})).rejects.toThrow('Conflicting stock-review financial revision');
  await invoke(upsertSiteBookingsBatch,ctx,{bookings:[source],reconcile:false});expect(row()).toEqual(before);
  await invoke(upsertSiteBookingsBatch,ctx,{bookings:[{...source,revision:3}],reconcile:false});
@@ -731,6 +734,21 @@ it('polls stock-review financial facts through the same revision and stock fence
  expect(await invoke(syncDbcinemaWeb,actionCtx,{})).toMatchObject({ok:true});
  const saved=[...rows.values()].find(r=>r.table==='reservations');expect(saved).toMatchObject({status:'confirmed',site_stock_review:true,net_to_owner_gbp:139});
  expect(realisedMonthRevenue([saved],'2026-11').netGbp).toBe(139);
+});
+
+it('isolates an old conflicting revision while syncing sibling bookings and financial reviews',async()=>{
+ vi.stubEnv('DBCINEMA_CONVEX_URL','https://website.example.invalid');vi.stubEnv('DBCINEMA_ADMIN_TOKEN','fixture-token');
+ const facts=[{id:'review',revision:4,status:'pending_verification',rentalRevenue:moneyReceipt(6500)}];
+ vi.stubGlobal('fetch',vi.fn(async()=>Response.json({status:'success',value:{authorized:true,
+   bookings:[booking({id:'good-1'}),booking({id:'old-conflict'}),booking({id:'good-2'})],stockReviewFinancial:facts,isDone:true}})));
+ const accepted:string[]=[];let reviewApplied=false;
+ const ctx={runMutation:vi.fn(async(ref:unknown,args:any)=>{
+   if(getFunctionName(ref as any).endsWith('upsertStockReviewFinancialBatch')){reviewApplied=true;return {updated:1}}
+   if(args.bookings.some((b:any)=>b.id==='old-conflict'))throw Error('Conflicting website rental revision');
+   accepted.push(...args.bookings.map((b:any)=>b.id));return {upserted:args.bookings.length,mapped_units:0,unmapped_units:0};
+ })};
+ expect(await invoke(syncDbcinemaWeb,ctx,{})).toMatchObject({ok:true,upserted:2,conflicting_revisions:1});
+ expect(accepted).toEqual(['good-1','good-2']);expect(reviewApplied).toBe(true);
 });
 
 it('upgrades only an exact unchanged legacy projection at the same source revision',async()=>{

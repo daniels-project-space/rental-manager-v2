@@ -364,6 +364,7 @@ export function LifetimeRevenue() {
         />
 
         <CardHeader title="Lifetime Revenue" />
+        <p className="relative mb-2 text-xs text-slate-400">Totals include rental earnings and credited compensation. Select a month to see the breakdown.</p>
         {earningsReview && earningsReview.records.length > 0 && <details className="relative my-3 rounded-xl border border-amber-400/30 bg-amber-400/5 px-3 py-2.5 text-xs text-amber-100">
           <summary className="cursor-pointer font-medium">Some Hygglo earnings need review</summary>
           <p className="mt-2">Hygglo reported an amount that needs checking against the invoice and any separate compensation.</p>
@@ -726,6 +727,7 @@ export function LifetimeRevenue() {
                     >
                       <div style={{ color: "#e4e6eb", marginBottom: 6, fontWeight: 600 }}>{label}</div>
                       {chartMode === "bars" && <div data-revenue-bar-total style={{ display: "flex", justifyContent: "space-between", gap: 16, paddingBottom: 6, marginBottom: 6, borderBottom: "1px solid rgba(255,255,255,0.12)", color: "#fff", fontWeight: 700 }}><span>Actual revenue</span><span>{fmtGbp(barTotal)}</span></div>}
+                      {chartMode === "bars" && <div style={{ color: "#cbd5e1", marginBottom: 6 }}>Rentals {fmtGbp(barTotal - (Number(barData?.damageClaims) || 0))} · compensation {fmtGbp(Number(barData?.damageClaims) || 0)}</div>}
                       {rows.map((p, i) => {
                         const series = SERIES.find((s) => s.key === p.name);
                         const niceLabel =

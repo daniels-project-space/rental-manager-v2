@@ -1,4 +1,5 @@
 import { useReservationReadModel } from "./lib/reservation_read_queries";
+import { claimRevenuePayout } from "./lib/claimRevenue";
 import { readFullInventory } from "./lib/inventory_read";
 import { websiteCaseView, type WebsiteCaseRow } from "./lib/websiteCases";
 import { loadHandoffReservations } from "./lib/handoff_reservations";
@@ -423,6 +424,7 @@ type ClaimRowLite = WebsiteCaseRow & {
   payout_amount_gbp?: number;
   credited_to_month?: string;
   credited_at?: number;
+  revenue_excluded_at?: number;
   created_at: number;
 };
 function buildInsuranceCard(claimRows: ClaimRowLite[]) {
@@ -443,7 +445,7 @@ function buildInsuranceCard(claimRows: ClaimRowLite[]) {
     const st = claimStage(c);
     if (st !== "added_to_revenue" && st !== "denied" && st !== "closed") { openCount++; openAmount += c.amount_gbp; continue; }
     if (c.claim_date >= yearStart) {
-      if (st === "added_to_revenue") { settledCountYTD++; settledAmountYTD += (c.payout_amount_gbp ?? c.amount_gbp); }
+      if (st === "added_to_revenue" && c.revenue_excluded_at === undefined) { settledCountYTD++; settledAmountYTD += (c.payout_amount_gbp ?? c.amount_gbp); }
       else if (st === "denied") { deniedCountYTD++; }
     }
   }
@@ -468,6 +470,7 @@ function buildInsuranceCard(claimRows: ClaimRowLite[]) {
       payoutAmountGbp: c.payout_amount_gbp ?? null,
       creditedToMonth: c.credited_to_month ?? null,
       creditedAt: c.credited_at ?? null,
+      revenueExcluded: c.revenue_excluded_at !== undefined,
       createdAt: c.created_at,
     })),
   };
@@ -1950,8 +1953,8 @@ export const getStatsDrawerData = query({
     let claims_value_gbp = 0;
     for (const c of claimRows) {
       const credited = (c as any).credited_to_month as string | undefined;
-      const payout   = (c as any).payout_amount_gbp as number | undefined;
-      if (credited === currentMonth && typeof payout === "number") {
+      const payout = claimRevenuePayout(c);
+      if (credited === currentMonth && payout > 0) {
         claims_count += 1;
         claims_value_gbp += payout;
       }
@@ -3433,8 +3436,8 @@ async function loadRentalHeadlineStats(
         .withIndex("by_account", (q) => q.eq("account_slug", accountSlug)).collect()
     : await ctx.db.query("insurance_claims").collect();
   const claimsThisMonth = claimRows.reduce((sum, claim) => {
-    const payout = claim.payout_amount_gbp;
-    return claim.credited_to_month === monthKey && typeof payout === "number" && Number.isFinite(payout)
+    const payout = claimRevenuePayout(claim);
+    return claim.credited_to_month === monthKey && payout > 0
       ? sum + payout
       : sum;
   }, 0);
@@ -3494,6 +3497,7 @@ async function loadRentalHeadlineStats(
     monthly: {
       month: monthKey,
       confirmed_revenue: confirmedRevenue,
+      claims_value_gbp: Math.round(claimsThisMonth * 100) / 100,
       pending_review_value_gbp: pendingReviewStats.month_value_gbp,
       projected: projection.projected,
       target_gbp: projection.target,

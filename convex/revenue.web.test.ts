@@ -71,6 +71,21 @@ describe("website lifetime revenue", () => {
     expect(result.totalRevenue).toBe(3340);
     expect(result.sourceSnapshots.find((s: any) => s.month === "2026-12").sources).toMatchObject([{ kind: "claim", amountPence: 330000 }]);
   });
+  it("omits an owner-excluded claim from totals and source details while retaining other compensation", async () => {
+    vi.setSystemTime(new Date("2026-12-15T12:00:00Z"));
+    const fixtures = [row("rental", "diogo", "2026-12-02", 40, { status: "completed", order_step: "REVIEWED" })];
+    const claims = [
+      { _id: "excluded", account_slug: "diogo", credited_to_month: "2026-12", payout_amount_gbp: 3300, revenue_excluded_at: 1 },
+      { _id: "retained", account_slug: "diogo", credited_to_month: "2026-12", payout_amount_gbp: 25 },
+    ];
+    const result = await compute(null, context(undefined, [], [], fixtures, [], claims));
+    expect(result.months.find((r: any) => r.month === "2026-12")).toMatchObject({ revenue: 65, damageClaims: 25 });
+    expect(result.sourceSnapshots.find((s: any) => s.month === "2026-12").sources).not.toContainEqual(expect.objectContaining({ id: "excluded" }));
+    const history = [{ month: "2026-12", total_revenue_gbp: 40, total_overall_made_gbp: 3340,
+      damage_costs_gbp: 3300, dbcinema_revenue_gbp: 40 }];
+    const withOldAggregate = await compute(null, context(undefined, history, [], fixtures, [], claims));
+    expect(withOldAggregate.months.find((r: any) => r.month === "2026-12")).toMatchObject({ revenue: 65, damageClaims: 25 });
+  });
   it("includes only invoice-backed cancellation proceeds in the payout month", async () => {
     vi.setSystemTime(new Date("2026-12-15T12:00:00Z"));
     const fixtures = [

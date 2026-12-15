@@ -558,6 +558,7 @@
       "convex/lib/catalogue_read_cache.ts",
       "convex/lib/catalogue_readiness.ts",
       "convex/lib/checkout_delivery_quote.ts",
+      "convex/lib/claimRevenue.ts",
       "convex/lib/claim_date_scope.ts",
       "convex/lib/claim_duration.ts",
       "convex/lib/co_occurrence.ts",

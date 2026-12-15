@@ -110,7 +110,7 @@ type SiteBooking = {
 
 export const syncDbcinemaWeb = internalAction({
   args: {},
-  handler: async (ctx): Promise<{ ok: boolean; reason?: string; upserted?: number; mapped_units?: number; unmapped_units?: number }> => {
+  handler: async (ctx): Promise<{ ok: boolean; reason?: string; upserted?: number; mapped_units?: number; unmapped_units?: number; conflicting_revisions?: number }> => {
     const url = process.env.DBCINEMA_CONVEX_URL;
     const token = process.env.DBCINEMA_ADMIN_TOKEN;
     if (!url || !token) {
@@ -118,7 +118,26 @@ export const syncDbcinemaWeb = internalAction({
       return { ok: false, reason: "missing_config" };
     }
     let cursor: string | null = null;
-    let upserted = 0, mapped_units = 0, unmapped_units = 0;
+    let upserted = 0, mapped_units = 0, unmapped_units = 0, conflicting_revisions = 0;
+    // A single old conflicting mirror must not prevent unrelated bookings and
+    // financial reviews from syncing. Keep the revision fence on every write.
+    const applyPage = async (bookings: SiteBooking[]): Promise<void> => {
+      try {
+        const res = await ctx.runMutation(upsertBatchRef, { bookings, reconcile: false });
+        upserted += res.upserted; mapped_units += res.mapped_units; unmapped_units += res.unmapped_units;
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.includes("Conflicting website rental revision")) throw error;
+        if (!bookings.length) throw error;
+        if (bookings.length === 1) {
+          conflicting_revisions++;
+          console.warn("[dbcinema_web sync] conflicting revision requires review", bookings[0].id);
+          return;
+        }
+        const half = Math.floor(bookings.length / 2);
+        await applyPage(bookings.slice(0, half));
+        await applyPage(bookings.slice(half));
+      }
+    };
     try {
       for (let page = 0; page < 100; page++) {
         const resp = await fetch(`${url.replace(/\/$/, "")}/api/query`, {
@@ -139,11 +158,10 @@ export const syncDbcinemaWeb = internalAction({
         const payload = json.value as { authorized?: boolean; bookings?: SiteBooking[]; stockReviewFinancial?: unknown[]; isDone?: boolean; continueCursor?: string };
         if (!resp.ok || !payload?.authorized || !Array.isArray(payload.bookings) || typeof payload.isDone !== "boolean") return { ok: false, reason: "invalid_feed" };
         if (payload.stockReviewFinancial !== undefined && !Array.isArray(payload.stockReviewFinancial)) return { ok: false, reason: "invalid_feed" };
-        const res = await ctx.runMutation(upsertBatchRef, { bookings: payload.bookings, reconcile: false });
+        await applyPage(payload.bookings);
         if (payload.stockReviewFinancial?.length)
           await ctx.runMutation((internal as any).sync_dbcinema_web.upsertStockReviewFinancialBatch, { facts: payload.stockReviewFinancial });
-        upserted += res.upserted; mapped_units += res.mapped_units; unmapped_units += res.unmapped_units;
-        if (payload.isDone) return { ok: true, upserted, mapped_units, unmapped_units };
+        if (payload.isDone) return { ok: true, upserted, mapped_units, unmapped_units, conflicting_revisions };
         if (!payload.continueCursor || payload.continueCursor === cursor) return { ok: false, reason: "invalid_cursor" };
         cursor = payload.continueCursor;
       }
@@ -230,12 +248,15 @@ export const upsertStockReviewFinancialBatch = internalMutation({
         // while the website reports unresolved stock.
         ...(mine.site_verification ? { site_verification: { ...mine.site_verification, approved: false } } : {}),
       };
+      const savedReceipt = mine.site_rental_revenue;
+      const sameReceipt = !!savedReceipt && savedReceipt.version === receipt.version &&
+        savedReceipt.currency === receipt.currency && savedReceipt.complete === receipt.complete &&
+        (!receipt.complete || savedReceipt.complete && savedReceipt.cashPence === receipt.cashPence &&
+          savedReceipt.creditPence === receipt.creditPence);
       if (fact.revision === mine.site_review_financial_revision &&
-          JSON.stringify({ ...fields, site_verification: undefined }) !== JSON.stringify({
-            booking_status: mine.booking_status, site_stock_review: mine.site_stock_review,
-            site_review_financial_revision: mine.site_review_financial_revision, site_rental_revenue: mine.site_rental_revenue,
-            net_to_owner_gbp: mine.net_to_owner_gbp, revenue_date: mine.revenue_date, site_verification: undefined,
-          })) throw Error("Conflicting stock-review financial revision");
+          (mine.booking_status !== fields.booking_status || mine.site_stock_review !== true || !sameReceipt ||
+           mine.net_to_owner_gbp !== fields.net_to_owner_gbp || mine.revenue_date !== fields.revenue_date))
+        throw Error("Conflicting stock-review financial revision");
       const before = getEarningsContribution(mine);
       const after = getEarningsContribution({ ...mine, ...fields });
       if (fact.revision !== mine.site_review_financial_revision) {

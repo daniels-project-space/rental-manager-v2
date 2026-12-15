@@ -1,4 +1,5 @@
 import { v } from "convex/values";
+import { claimRevenuePayout } from "./lib/claimRevenue";
 import { query, mutation, requireOwner } from "./owner_functions";
 import { realisedMonthRevenue } from "./lib/reservations/monthRevenue";
 import { allocate, balances, pence, validMonth } from "./lib/finance/payouts";
@@ -28,7 +29,7 @@ async function monthSource(ctx: QueryCtx, month: string) {
     realisedMonthRevenue(rentals, month).netGbp +
       claims
         .filter((c) => c.credited_to_month === month)
-        .reduce((s, c) => s + (c.payout_amount_gbp ?? 0), 0),
+        .reduce((s, c) => s + claimRevenuePayout(c), 0),
   );
 }
 function expensesFor(entries: Doc<"finance_entries">[], month: string) {
