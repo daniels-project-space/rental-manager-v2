@@ -270,7 +270,8 @@ export async function processDateStockTransfer(ctx: MutationCtx, args: {
       phase !== "prepare" && phase !== "commit" && phase !== "abort" ||
       !validIdentity(args.bookingId) || !validIdentity(operationId) ||
       typeof sourceRevision !== "number" || !Number.isSafeInteger(sourceRevision) || sourceRevision < 1 ||
-      !Number.isSafeInteger(args.bookingRevision) || args.bookingRevision <= sourceRevision) return { reason: "date_transfer_conflict" };
+      !Number.isSafeInteger(args.bookingRevision) || args.bookingRevision <= sourceRevision ||
+      paidPending && args.bookingRevision !== sourceRevision + 1) return { reason: "date_transfer_conflict" };
 
   let oldWindows: StockOccupancyWindow[], newWindows: StockOccupancyWindow[], oldFingerprint: string, newFingerprint: string;
   try {
@@ -295,11 +296,14 @@ export async function processDateStockTransfer(ctx: MutationCtx, args: {
     },
   });
   const targetPaidRequest = paidPending ? paidRequest(rawDateTransferSourceWindows(args.proposed), args.bookingRevision) : undefined;
-  let paidClaimFingerprint: string | undefined;
+  let paidClaimFingerprint: string | undefined, targetPaidCanonicalRequest: string | undefined;
   if (targetPaidRequest) {
     try {
       validateItems(targetPaidRequest.args.items);
       paidClaimFingerprint = inputFingerprint(targetPaidRequest.args.items);
+      targetPaidCanonicalRequest = canonicalJson(targetPaidRequest);
+      if (!validFingerprint(paidClaimFingerprint) || targetPaidCanonicalRequest.length > 16384)
+        return { reason: "date_transfer_conflict" };
     } catch { return { reason: "date_transfer_conflict" }; }
   }
   const payloadDigest = await cacheByteDigest(new TextEncoder().encode(canonicalJson(args.targetPayload)).buffer);
@@ -399,9 +403,9 @@ export async function processDateStockTransfer(ctx: MutationCtx, args: {
     });
     return reply("prepared");
   }
-  if (sourcePaidClaim && targetPaidRequest && paidClaimFingerprint) {
+  if (sourcePaidClaim && targetPaidCanonicalRequest && paidClaimFingerprint) {
     await ctx.db.patch(sourcePaidClaim._id, {
-      booking_revision: args.bookingRevision, fingerprint: paidClaimFingerprint, canonical_request: canonicalJson(targetPaidRequest),
+      booking_revision: args.bookingRevision, fingerprint: paidClaimFingerprint, canonical_request: targetPaidCanonicalRequest,
       items: proposed, updated_at: now,
     });
   }
