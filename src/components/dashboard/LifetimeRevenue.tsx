@@ -727,7 +727,7 @@ export function LifetimeRevenue() {
                     >
                       <div style={{ color: "#e4e6eb", marginBottom: 6, fontWeight: 600 }}>{label}</div>
                       {chartMode === "bars" && <div data-revenue-bar-total style={{ display: "flex", justifyContent: "space-between", gap: 16, paddingBottom: 6, marginBottom: 6, borderBottom: "1px solid rgba(255,255,255,0.12)", color: "#fff", fontWeight: 700 }}><span>Actual revenue</span><span>{fmtGbp(barTotal)}</span></div>}
-                      {chartMode === "bars" && <div style={{ color: "#cbd5e1", marginBottom: 6 }}>Rentals {fmtGbp(barTotal - (Number(barData?.damageClaims) || 0))} · compensation {fmtGbp(Number(barData?.damageClaims) || 0)}</div>}
+                      {chartMode === "bars" && <div style={{ color: "#cbd5e1", marginBottom: 6 }}>Rentals {cashPounds(Math.round((barTotal - (Number(barData?.damageClaims) || 0)) * 100))} · compensation {cashPounds(Math.round((Number(barData?.damageClaims) || 0) * 100))}</div>}
                       {rows.map((p, i) => {
                         const series = SERIES.find((s) => s.key === p.name);
                         const niceLabel =

@@ -87,6 +87,9 @@ function fmtGbp(n: number): string {
 function fmtGbpFull(n: number): string {
   return "£" + Math.round(n).toLocaleString("en-GB");
 }
+function fmtGbpExact(n: number): string {
+  return "£" + n.toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
 
 function SegmentedBar({
   ongoing,
@@ -681,7 +684,7 @@ function StatsGridDetails() {
                 {data.confirmed.done_count} done, {data.confirmed.active_count} active, {data.confirmed.upcoming_count} upcoming · {data.confirmed.total_rentals} rentals
               </span>
               <span className="block text-slate-400 text-[11px] leading-tight mt-1">
-                Rentals {fmtGbpFull(data.confirmed.month_revenue - (data.confirmed.claims_value_gbp ?? 0))} · compensation {fmtGbpFull(data.confirmed.claims_value_gbp ?? 0)}
+                Rentals {fmtGbpExact(data.confirmed.month_revenue - (data.confirmed.claims_value_gbp ?? 0))} · compensation {fmtGbpExact(data.confirmed.claims_value_gbp ?? 0)}
               </span>
             </span>
           )}
