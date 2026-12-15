@@ -3444,7 +3444,7 @@ async function loadRentalHeadlineStats(
   // The direct dashboard can show a count without exposing booking IDs or
   // customer details. Individual review links remain owner-only.
   const websiteStockReviews = accountSlug === null || accountSlug === "dbcinema_web"
-    ? await ctx.db.query("website_stock_review_alerts").withIndex("by_updated").order("desc").take(21)
+    ? await ctx.db.query("website_stock_review_alerts").withIndex("by_updated", q => q).take(21)
     : [];
   // The confirmed income total includes payouts credited to the month once.
   const confirmedRevenue = Math.round((monthly.netGbp + claimsThisMonth) * 100) / 100;
