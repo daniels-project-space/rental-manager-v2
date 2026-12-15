@@ -29,7 +29,7 @@ export const EARNINGS_BASIS_VERSION = 3;
 
 type ReservationLike = Partial<Pick<ReservationRow,
   "status" | "is_obsolete" | "account_slug" | "start_date" | "end_date" |
-  "pickup_date" | "revenue_date" | "booking_status" | "site_rental_revenue" | "net_to_owner_gbp" |
+  "pickup_date" | "revenue_date" | "booking_status" | "site_stock_review" | "site_rental_revenue" | "net_to_owner_gbp" |
   "hygglo_cancellation_revenue" | "cancellation_revenue_date"
 >> & {
   gross_paid_gbp?: number;

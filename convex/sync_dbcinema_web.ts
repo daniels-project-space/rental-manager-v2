@@ -211,7 +211,7 @@ export const upsertStockReviewFinancialBatch = internalMutation({
           renter_name: "Website rental · stock review", items: [], resolved_items: [], expanded_items: [], site_item_windows: [],
           source_filter: "dbcinema_web_site", created_at: Date.now() };
         const reservationId = await insertRevenueReservation(ctx, fields as never);
-        const after = getEarningsContribution({ _id: reservationId, _creationTime: Date.now(), ...fields });
+        const after = getEarningsContribution(fields);
         if (after) changes.push({ before: null, after });
         if (await syncWebsiteCashTiming(ctx, reservationId, fact.revision, timing)) updated++;
         if (!alert) await ctx.db.insert("website_stock_review_alerts", { bookingId: fact.id, revision: fact.revision, reservationId, createdAt: Date.now(), updatedAt: Date.now() });
