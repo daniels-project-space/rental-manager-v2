@@ -151,7 +151,7 @@ describe("cached verification rows in Active Rentals", () => {
         item_image_tiles: [], item_tiles: [], extra_text_items: [], photo_url: null, master_image_url: null,
         pickup_date: null, pickup_method: null, pickup_time: null,
         return_date: null, return_method: null, return_time: null, website_handover_period_count: 0,
-        site_verification: { status: "rejected", documentsApproved: false, approved: false },
+        site_stock_review: false, site_verification: { status: "rejected", documentsApproved: false, approved: false },
       },
     }]);
   });

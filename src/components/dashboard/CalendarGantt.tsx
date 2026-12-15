@@ -25,6 +25,7 @@ import {
 // ---------------------------------------------------------------------------
 interface Block {
   site_verification?: Pick<WebsiteVerification, "approved" | "documentsApproved" | "status"> | null;
+  site_stock_review?: boolean;
   reservation_id: string;
   qty?: number;
   start_date: string | undefined;
@@ -601,7 +602,7 @@ function BlockDetail({ block, items, accent, nowMs, onClose }: { block: Block; i
   const fmtDay = (d: string | null | undefined) =>
     d ? new Date(d + "T00:00:00Z").toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" }) : null;
   const rows: Array<[string, string | null | undefined]> = [
-    ["Status", isWebsite && !["DELIVERED","REVIEWED"].includes(block.order_step ?? "") ? websiteVerificationLabel(block.site_verification) : orderStepLabel(block.order_step)],
+    ["Status", isWebsite && !["DELIVERED","REVIEWED"].includes(block.order_step ?? "") ? websiteVerificationLabel(block.site_verification, block.site_stock_review) : orderStepLabel(block.order_step)],
     ["Renter", block.renter_name && block.renter_name !== "?" ? block.renter_name : "—"],
     // Effective (negotiated) return so an extended rental's detail matches its bar.
     ["↑ Out", [fmtDay(block.start_date), block.pickup_time?.slice(0, 5), (isWebsite ? websiteHandoverMethod(block.pickup_method, "out") : fmtMethod(block.pickup_method))].filter(Boolean).join(" · ") || null],

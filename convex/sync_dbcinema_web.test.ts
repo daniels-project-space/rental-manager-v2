@@ -13,10 +13,11 @@ import { computePollHash } from "./hygglo";
 import { bookedUnitsOnDate, repairHeldUnits } from "./lib/availability";
 import { reservationItemUnits } from "./lib/reservations/itemUnits";
 import { queueNotificationEvents } from "./notifications";
-import { adminDeleteSiteBooking, adminPurgeWebData, syncDbcinemaWeb, upsertSiteBookingsBatch } from "./sync_dbcinema_web";
+import { adminDeleteSiteBooking, adminPurgeWebData, syncDbcinemaWeb, upsertSiteBookingsBatch, upsertStockReviewFinancialBatch } from "./sync_dbcinema_web";
 import { websiteVerificationLabel } from "../src/lib/websiteVerificationLabel";
 const invoke = (f: any, ctx: any, args: any) => f._handler(ctx, args);
 it("does not claim a verification snapshot proves collection readiness or a pending card hold",()=>{
+ expect(websiteVerificationLabel({approved:true},true)).toBe("Stock needs review · check website before collection");
  expect(websiteVerificationLabel({approved:true})).toBe("Last sync: checks passed · verify on website before collection");
  expect(websiteVerificationLabel({approved:false,documentsApproved:true})).toBe("Last sync: documents approved · check website before collection");
  expect(websiteVerificationLabel({approved:false})).toBe("Last sync: verification pending · check website");
@@ -650,6 +651,86 @@ it('fails closed on a missing verification snapshot and rejects inconsistent doc
  expect([...rows.values()].find(r=>r.table==='reservations')).toMatchObject({status:'pending_review',order_step:'VERIFIED'});
  for(const snapshot of [verification({documentsApproved:true}),verification({status:'verified',archiveReady:true,documentsApproved:false,approved:true}),verification({documentsApproved:'yes'})])
   await expect(invoke(upsertSiteBookingsBatch,ctx,{bookings:[booking({revision:2,verification:snapshot})],reconcile:false})).rejects.toThrow(/website document approval/);
+});
+
+it('keeps a confirmed website booking visible when its documents are verified but account access is not yet attested',async()=>{
+ const {ctx,rows}=database();
+ const snapshot=verification({status:'verified',archiveReady:true,accountId:null,documentsApproved:true,approved:false});
+ await invoke(upsertSiteBookingsBatch,ctx,{bookings:[booking({verification:snapshot})],reconcile:false});
+ const saved=[...rows.values()].find(r=>r.table==='reservations');
+ expect(saved).toMatchObject({status:'confirmed',booking_status:'confirmed',site_verification:{accountId:null,documentsApproved:true,approved:false}});
+ await expect(invoke(upsertSiteBookingsBatch,ctx,{bookings:[booking({revision:2,verification:{...snapshot,approved:true}})],reconcile:false})).rejects.toThrow(/website verification/);
+});
+
+it('updates stock-review money without releasing the original stock or approving collection',async()=>{
+ const {ctx,rows}=database();
+ const itemId=await ctx.db.insert('items',{name_canonical:'Sony FX3',qty:2,status:'active',is_marketing_only:false});
+ const source=booking({verification:verification({status:'verified',archiveReady:true,approved:true}),
+  physicalReservations:[{rmv2ItemId:itemId,qty:1,start:Date.UTC(2035,0,1,10),end:Date.UTC(2035,0,2,18),endExclusive:true,stockWindowVersion:2,turnaroundBufferMinutes:60}],
+  rentalRevenue:moneyReceipt(15100)});
+ await invoke(upsertSiteBookingsBatch,ctx,{bookings:[source],reconcile:false});
+ const row=()=>[...rows.values()].find(r=>r.table==='reservations');
+ const old=structuredClone(row());const timing={version:1,currency:'GBP',dated:[{date:'2026-11-05',receivedPence:15100,refundedPence:1200,count:2}],undated:{receivedPence:0,refundedPence:0,count:0}};
+ const fact={id:source.id,revision:2,status:'pending_verification',rentalRevenue:moneyReceipt(13900),rentalCashTiming:timing};
+ await invoke(upsertStockReviewFinancialBatch,ctx,{facts:[fact]});
+ expect(row()).toMatchObject({status:old.status,booking_status:'pending_verification',site_stock_review:true,site_revision:1,
+   site_review_financial_revision:2,net_to_owner_gbp:139,revenue_date:'2026-11-05',site_verification:{approved:false}});
+ expect(row().site_item_windows).toEqual(old.site_item_windows);
+ expect(row().resolved_items).toEqual(old.resolved_items);
+ expect(realisedMonthRevenue([row()],'2026-11').netGbp).toBe(139);
+ expect([...rows.values()].filter(r=>r.table==='website_cash_months'&&r.month==='2026-11')).toMatchObject([{receivedPence:15100,refundedPence:1200}]);
+ const before=structuredClone(row());await invoke(upsertStockReviewFinancialBatch,ctx,{facts:[fact]});expect(row()).toEqual(before);
+ await expect(invoke(upsertStockReviewFinancialBatch,ctx,{facts:[{...fact,rentalRevenue:moneyReceipt(14000)}]})).rejects.toThrow('Conflicting stock-review financial revision');
+ await invoke(upsertSiteBookingsBatch,ctx,{bookings:[source],reconcile:false});expect(row()).toEqual(before);
+ await invoke(upsertSiteBookingsBatch,ctx,{bookings:[{...source,revision:3}],reconcile:false});
+ expect(row().site_stock_review).toBeUndefined();expect(row().site_review_financial_revision).toBeUndefined();
+ expect([...rows.values()].filter(r=>r.table==='website_stock_review_alerts')).toHaveLength(0);
+});
+
+it('keeps an orphan stock review visible and rejects older mirrors without inventing stock',async()=>{
+ const {ctx,rows}=database();const source=booking({id:'orphan-review',revision:4});
+ const itemId=await ctx.db.insert('items',{name_canonical:'Sony FX3',qty:2,status:'active',is_marketing_only:false});
+ const timing={version:1,currency:'GBP',dated:[{date:'2026-11-16',receivedPence:6500,refundedPence:0,count:1}],undated:{receivedPence:0,refundedPence:0,count:0}};
+ const fact={id:source.id,revision:5,status:'pending_verification',rentalRevenue:moneyReceipt(6500),rentalCashTiming:timing};
+ await invoke(upsertStockReviewFinancialBatch,ctx,{facts:[fact]});
+ expect([...rows.values()].filter(r=>r.table==='website_stock_review_alerts')).toMatchObject([{bookingId:source.id,revision:5}]);
+ const row=()=>[...rows.values()].find(r=>r.table==='reservations');expect(row()).toMatchObject({site_financial_only:true,site_stock_review:true,items:[],site_item_windows:[]});
+ expect(row().start_date).toBeUndefined();expect(row().end_date).toBeUndefined();
+ const stock=await loadStockSources(ctx as any);
+ expect(stockForItem(stock,rows.get(itemId),{item_name:'Sony FX3',start_date:'2035-01-01',end_date:'2035-01-01',pickup_time:'10:00',return_time:'11:00'} as any).free_units).toBe(2);
+ expect(realisedMonthRevenue([row()],'2026-11').netGbp).toBe(65);
+ await invoke(upsertSiteBookingsBatch,ctx,{bookings:[source],reconcile:false});
+ expect(row().site_financial_only).toBe(true);
+ await invoke(upsertSiteBookingsBatch,ctx,{bookings:[{...source,revision:6}],reconcile:false});
+ expect([...rows.values()].filter(r=>r.table==='reservations')).toHaveLength(1);
+ expect(row().site_financial_only).toBeUndefined();
+ expect([...rows.values()].filter(r=>r.table==='website_stock_review_alerts')).toHaveLength(0);
+});
+
+it('counts proven paid cash for a stale cancelled mirror without reactivating unconfirmed stock',async()=>{
+ const {ctx,rows}=database();const source=booking({rentalRevenue:moneyReceipt(6500)});
+ await invoke(upsertSiteBookingsBatch,ctx,{bookings:[source],reconcile:false});
+ const row=()=>[...rows.values()].find(r=>r.table==='reservations');
+ await ctx.db.patch(row()._id,{status:'cancelled',is_obsolete:true,obsolete_reason:'renter_cancelled'});
+ const timing={version:1,currency:'GBP',dated:[{date:'2026-11-16',receivedPence:6500,refundedPence:0,count:1}],undated:{receivedPence:0,refundedPence:0,count:0}};
+ await invoke(upsertStockReviewFinancialBatch,ctx,{facts:[{id:source.id,revision:2,status:'pending_verification',rentalRevenue:moneyReceipt(6500),rentalCashTiming:timing}]});
+ expect(row()).toMatchObject({status:'cancelled',is_obsolete:true,booking_status:'pending_verification',site_stock_review:true,net_to_owner_gbp:65});
+ expect(realisedMonthRevenue([row()],'2026-11').netGbp).toBe(65);
+ expect((await loadStockSources(ctx as any)).reservations).toHaveLength(0);
+});
+
+it('polls stock-review financial facts through the same revision and stock fence as the push',async()=>{
+ const {ctx,rows}=database();const source=booking({rentalRevenue:moneyReceipt(15100)});
+ await invoke(upsertSiteBookingsBatch,ctx,{bookings:[source],reconcile:false});
+ const timing={version:1,currency:'GBP',dated:[{date:'2026-11-05',receivedPence:15100,refundedPence:1200,count:2}],undated:{receivedPence:0,refundedPence:0,count:0}};
+ const fact={id:source.id,revision:2,status:'pending_verification',rentalRevenue:moneyReceipt(13900),rentalCashTiming:timing};
+ vi.stubEnv('DBCINEMA_CONVEX_URL','https://website.example.invalid');vi.stubEnv('DBCINEMA_ADMIN_TOKEN','fixture-token');
+ vi.stubGlobal('fetch',vi.fn(async()=>Response.json({status:'success',value:{authorized:true,bookings:[],stockReviewFinancial:[fact],isDone:true}})));
+ const actionCtx={...ctx,runMutation:async(ref:unknown,args:any)=>getFunctionName(ref as any).endsWith('upsertStockReviewFinancialBatch')
+   ? invoke(upsertStockReviewFinancialBatch,ctx,args) : invoke(upsertSiteBookingsBatch,ctx,args)};
+ expect(await invoke(syncDbcinemaWeb,actionCtx,{})).toMatchObject({ok:true});
+ const saved=[...rows.values()].find(r=>r.table==='reservations');expect(saved).toMatchObject({status:'confirmed',site_stock_review:true,net_to_owner_gbp:139});
+ expect(realisedMonthRevenue([saved],'2026-11').netGbp).toBe(139);
 });
 
 it('upgrades only an exact unchanged legacy projection at the same source revision',async()=>{

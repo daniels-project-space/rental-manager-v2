@@ -46,6 +46,7 @@ export type ReservationRow = {
   v1_rental_id?: string;
   account_slug?: string;
   booking_status?: string;
+  site_stock_review?: boolean;
   renter_id?: string;
   renter_name?: string;
   is_obsolete?: boolean;
@@ -97,6 +98,7 @@ export function isPaidWebsiteRevenue(r: ReservationRow): boolean {
   if (!r.site_rental_revenue) return !r.is_obsolete && r.status !== "cancelled" && r.status !== "declined" &&
     ["confirmed", "active", "returned"].includes(r.booking_status ?? "");
   if (!r.site_rental_revenue.complete || !r.revenue_date) return false;
+  if (r.site_stock_review && r.booking_status === "pending_verification") return true;
   if (r.status === "cancelled") return r.booking_status === "cancelled";
   return !r.is_obsolete && ["confirmed", "active", "returned", "pending_verification"].includes(r.booking_status ?? "");
 }

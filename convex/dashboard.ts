@@ -1648,6 +1648,7 @@ export const getStatsDrawerData = query({
           net_gbp: r.net_to_owner_gbp ?? null,
           order_step: r.order_step ?? null,
           site_verification: r.account_slug === "dbcinema_web" && r.site_verification ? { approved: r.site_verification.approved, documentsApproved: r.site_verification.documentsApproved, status: r.site_verification.status } : null,
+          site_stock_review: r.account_slug === "dbcinema_web" && r.site_stock_review === true,
           item_tiles: item_image_tiles_h.map((t) => {
             // 2026-05-23: prefer cached short_name (derived from Hygglo
             // SEO blob via DeepSeek). Fall back to raw name when no
@@ -1723,6 +1724,7 @@ export const getStatsDrawerData = query({
         net_gbp: r.net_to_owner_gbp ?? null,
         order_step: r.order_step ?? null,
           site_verification: r.account_slug === "dbcinema_web" && r.site_verification ? { approved: r.site_verification.approved, documentsApproved: r.site_verification.documentsApproved, status: r.site_verification.status } : null,
+        site_stock_review: r.account_slug === "dbcinema_web" && r.site_stock_review === true,
         item_tiles: [] as Array<{ name: string; qty: number; image_url: string | null }>,
         ...(websiteKit ?? {}),
         kind,
@@ -3472,6 +3474,7 @@ async function loadRentalHeadlineStats(
         site_verification: row.account_slug === "dbcinema_web" && row.site_verification
           ? { approved: row.site_verification.approved, documentsApproved: row.site_verification.documentsApproved, status: row.site_verification.status }
           : null,
+        site_stock_review: row.account_slug === "dbcinema_web" && row.site_stock_review === true,
         kind,
         is_ongoing: kind === "ongoing",
       };
@@ -3576,6 +3579,7 @@ export const getActiveVerificationStates = query({
             documentsApproved: verification.documentsApproved,
             status: verification.status,
           } : null,
+          site_stock_review: row.site_stock_review === true,
         } : null,
       };
     }));

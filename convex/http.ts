@@ -285,6 +285,20 @@ http.route({
     if (body && typeof body === "object" && Object.hasOwn(body, "dateStockTransfer")) {
       return Response.json({ ok: false, error: "invalid_date_stock_transfer_envelope" }, { status: 400 });
     }
+    if (body?.financialReview !== undefined) {
+      const fact = body.financialReview;
+      if (body.booking !== undefined || !fact || typeof fact !== "object" || typeof fact.id !== "string" ||
+          !Number.isSafeInteger(fact.revision) || fact.revision <= 0 || fact.status !== "pending_verification")
+        return Response.json({ ok: false, error: "invalid_financial_review" }, { status: 400 });
+      try {
+        await ctx.runMutation((internal as any).sync_dbcinema_web.upsertStockReviewFinancialBatch, { facts: [fact] });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "";
+        const permanent = /Invalid stock-review financial|Duplicate website mirrors|Conflicting stock-review financial/.test(message);
+        return Response.json({ ok: false, error: "financial_review_not_accepted" }, { status: permanent ? 422 : 503 });
+      }
+      return Response.json({ ok: true, version: 1, kind: "stock_review_financial", bookingId: fact.id, revision: fact.revision });
+    }
     const booking = body?.booking;
     if (!booking || typeof booking !== "object" || typeof booking.id !== "string") {
       return new Response(

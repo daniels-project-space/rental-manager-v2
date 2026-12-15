@@ -22,14 +22,14 @@ export function parseWebsiteVerification(raw: unknown): WebsiteVerification | un
     || !(x.updatedAt === null || (Number.isFinite(x.updatedAt) && x.updatedAt >= 0))
     || ![x.securityReady,x.archiveReady,x.requiresDroneLicence,x.approved].every(s => typeof s === "boolean") || typeof x.droneLicenceStatus !== "string") throw Error("Invalid website verification snapshot");
   if (x.documentsApproved !== undefined && typeof x.documentsApproved !== "boolean") throw Error("Invalid website document approval");
-  if (x.documentsApproved && (x.status !== "verified" || !x.accountId || !x.archiveReady || (x.requiresDroneLicence && x.droneLicenceStatus !== "approved"))) throw Error("Inconsistent website document approval");
+  if (x.documentsApproved && (x.status !== "verified" || !x.archiveReady || (x.requiresDroneLicence && x.droneLicenceStatus !== "approved"))) throw Error("Inconsistent website document approval");
   if (x.approved && x.documentsApproved === false) throw Error("Inconsistent website document approval");
   // An authenticated provider human review may approve checks still marked review.
   if (x.approved && (x.status !== "verified" || !x.accountId || !x.securityReady || !x.archiveReady || (x.requiresDroneLicence && x.droneLicenceStatus !== "approved"))) throw Error("Inconsistent website verification approval");
   return { ...x, checks: { ...x.checks } };
 }
 export function websiteVerificationLabel(snapshot: Pick<WebsiteVerification, "approved" | "documentsApproved"> | null | undefined): string {
-  return snapshot?.approved ? "Approved · ready for collection" : snapshot?.documentsApproved ? "Documents approved · card hold pending" : "Paid · awaiting verification";
+  return snapshot?.approved ? "Approved · ready for collection" : snapshot?.documentsApproved ? "Documents approved · check website before collection" : "Paid · awaiting verification";
 }
 
 /** Legacy dashboard readers expose summary totals without private provider or credit details. */

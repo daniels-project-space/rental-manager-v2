@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 vi.mock("./auth",()=>({authComponent:{safeGetAuthUser:vi.fn(async()=>({_id:'owner'}))}}));
 import { getFunctionName } from "convex/server";
-import { binding, context, deliveryDetails, refresh } from "./websiteVerification";
+import { binding, context, deliveryDetails, refresh, stockReviews } from "./websiteVerification";
 import { adminPatchRichFieldsByHyggloId, adminSetStatus, adminMarkUnreturned, getByHygglo, listPendingWithoutDecision } from "./reservations";
 const invoke=(f:any,ctx:any,args:any)=>f._handler(ctx,args);
 const args={reservationId:'reservation-1'};
@@ -16,6 +16,12 @@ afterEach(()=>{vi.unstubAllEnvs();vi.unstubAllGlobals();vi.clearAllMocks()});
 it('keeps legacy paid bookings unapproved and permits only linked website rentals',async()=>{
  const {ctx,row}=fixture();expect(await invoke(context,ctx,args)).toMatchObject({bookingId:'website-booking',verification:null,sourceRevision:2});
  row.account_slug='leo';await expect(invoke(context,ctx,args)).rejects.toThrow('Select a DB Cinema');
+});
+it('lists a bounded owner-only stock-review queue without exposing other records',async()=>{
+ const {ctx}=fixture();const records=Array.from({length:21},(_,i)=>({bookingId:`booking-${i}`,updatedAt:i,privateValue:'not-exposed'}));
+ const originalQuery=ctx.db.query;ctx.db.query=vi.fn((table:string)=>{if(table!=='website_stock_review_alerts')return originalQuery(table);return {withIndex:(index:string)=>{expect(index).toBe('by_updated');return {order:(direction:string)=>{expect(direction).toBe('desc');return {take:async(limit:number)=>{expect(limit).toBe(21);return records}}}}}}});
+ const result=await invoke(stockReviews,ctx,{});expect(result.rows).toHaveLength(20);expect(result.hasMore).toBe(true);
+ expect(result.rows[0]).toEqual({bookingId:'booking-0',updatedAt:0});expect(JSON.stringify(result)).not.toContain('not-exposed');
 });
 it('provides an exact handover link separately from the chat link for the owner', async () => {
   const { ctx, row } = fixture();

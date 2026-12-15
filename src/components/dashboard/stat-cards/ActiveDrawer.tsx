@@ -16,6 +16,7 @@ export type Kind = "ongoing" | "upcoming" | "pending";
 
 export interface Rental {
   site_verification?: Pick<WebsiteVerification, "approved" | "documentsApproved" | "status"> | null;
+  site_stock_review?: boolean;
   reservation_id: string;
   /** Convex reservation document ID used by the full calendar's row data. */
   calendar_reservation_id?: string | null;
@@ -567,7 +568,7 @@ export function RentalRow({ r, anchor }: { r: Rental; anchor?: string }) {
             {acctLabel}
           </span>
         </div>
-        {isWeb && r.calendar_reservation_id && <div className="mt-1"><button type="button" onClick={e => { e.stopPropagation(); setShowVerification(v => !v); }} className="text-[11px] text-amber-200 underline">{r.order_step === "DELIVERED" ? "Collected · rental active" : websiteVerificationLabel(r.site_verification)} · {showVerification ? "Hide checks" : "View checks"}</button>{showVerification && <WebsiteVerificationPanel key={r.calendar_reservation_id} reservationId={r.calendar_reservation_id} />}</div>}
+        {isWeb && r.calendar_reservation_id && <div className="mt-1"><button type="button" onClick={e => { e.stopPropagation(); setShowVerification(v => !v); }} className="text-[11px] text-amber-200 underline">{r.order_step === "DELIVERED" ? "Collected · rental active" : websiteVerificationLabel(r.site_verification, r.site_stock_review)} · {showVerification ? "Hide checks" : "View checks"}</button>{showVerification && <WebsiteVerificationPanel key={r.calendar_reservation_id} reservationId={r.calendar_reservation_id} />}</div>}
         {/* PASS-8: additional distinct-image tiles (deduped by image_url).
             Rendered when >1 distinct images exist for the rental. Each tile
             is 40x40, rounded, hover-title shows all collapsed item names. */}

@@ -527,6 +527,13 @@ const operationalSchema = defineSchema({
     count: v.number(),
   }).index("by_reservation", ["reservationId"]).index("by_month", ["month"]),
 
+  // A money-only stock-review observation never creates or releases stock.
+  // Keep an owner-visible incident even if no reservation mirror exists yet.
+  website_stock_review_alerts: defineTable({
+    bookingId: v.string(), revision: v.number(), reservationId: v.optional(v.id("reservations")),
+    createdAt: v.number(), updatedAt: v.number(),
+  }).index("by_booking", ["bookingId"]).index("by_updated", ["updatedAt"]),
+
   reservation_revenue_facts: defineTable({
     source_id: v.id("reservations"),
     source_creation_time: v.number(),
@@ -713,6 +720,9 @@ const operationalSchema = defineSchema({
     booking_status: v.optional(v.string()),         // raw Hygglo booking status (e.g. "pending_review", "confirmed")
     site_projection_version: v.optional(v.number()), // versioned receiver-only lifecycle derivation
     site_revision: v.optional(v.number()), // monotonically ordered website updates
+    site_review_financial_revision: v.optional(v.number()), // independent money-only observation while stock is under review
+    site_stock_review: v.optional(v.boolean()),
+    site_financial_only: v.optional(v.boolean()),
     site_verification: v.optional(websiteVerificationValidator),
     site_item_windows: v.optional(v.array(v.object({ item_id: v.id("items"), qty: v.number(), start: v.number(), end: v.number(), endExclusive:v.optional(v.boolean()),stockWindowVersion:v.optional(v.number()),turnaroundBufferMinutes:v.optional(v.number()),pickupDate:v.optional(v.string()),returnDate:v.optional(v.string()), pickupTime: v.optional(v.union(v.string(), v.null())), returnTime: v.optional(v.union(v.string(), v.null())) }))), // saved per-component hire periods and agreed clocks
     /** Reply Inbox (2026-06-22): true when Hygglo's order `actions` map currently

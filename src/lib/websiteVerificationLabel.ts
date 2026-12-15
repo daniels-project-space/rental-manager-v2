@@ -3,7 +3,8 @@ import type { WebsiteVerification } from "../../convex/lib/websiteVerification";
 type VerificationSnapshot = Pick<WebsiteVerification, "approved" | "documentsApproved"> &
   Partial<Pick<WebsiteVerification, "status">>;
 
-export function websiteVerificationLabel(snapshot: VerificationSnapshot | null | undefined): string {
+export function websiteVerificationLabel(snapshot: VerificationSnapshot | null | undefined, stockReview = false): string {
+  if (stockReview) return "Stock needs review · check website before collection";
   if (!snapshot) return "No website result · check website before collection";
   switch (snapshot.status) {
     case "rejected": return "Last sync: verification declined · check website";

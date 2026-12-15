@@ -21,7 +21,8 @@ import {
 } from "@dnd-kit/sortable";
 import { api } from "../../../convex/_generated/api";
 import type { Id } from "../../../convex/_generated/dataModel";
-import { useQuery } from "convex/react";
+import { useConvexAuth, useQuery } from "convex/react";
+import StockReviewNotice from "./StockReviewNotice";
 import { makeFunctionReference } from "convex/server";
 import { useAccount } from "@/lib/account-context";
 import { useEditMode } from "@/lib/dashboard/edit-mode-context";
@@ -302,6 +303,10 @@ export function StatsGrid() {
 
 function StatsGridDetails() {
   const { activeAccountSlug } = useAccount();
+  const { isAuthenticated } = useConvexAuth();
+  const owner = useQuery(api.auth.state, isAuthenticated ? {} : "skip");
+  const stockReviews = useQuery(api.websiteVerification.stockReviews,
+    owner?.isOwner && (activeAccountSlug === null || activeAccountSlug === "dbcinema_web") ? {} : "skip");
   const rentalHeadlines = useQuery(api.dashboard.getRentalHeadlineCoreStats, {
     accountSlug: activeAccountSlug,
   });
@@ -1015,6 +1020,7 @@ function StatsGridDetails() {
 
   return (
     <>
+      {stockReviews && <StockReviewNotice rows={stockReviews.rows} hasMore={stockReviews.hasMore} />}
       <CriticalAlerts
         conflicts={(rawData as any)?.conflicts ?? []}
         blacklist_alerts={(rawData as any)?.blacklist_alerts ?? []}

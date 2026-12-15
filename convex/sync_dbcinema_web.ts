@@ -28,7 +28,7 @@ import { applyReservationEarningsChanges, getEarningsContribution, type Earnings
  *   DBCINEMA_ADMIN_TOKEN  (the storefront's ADMIN_TOKEN)
  */
 import { syncWebsiteCases, validateWebsiteCases } from "./lib/websiteCases";
-import { internalAction, internalMutation } from "./_generated/server";
+import { internalAction, internalMutation, type MutationCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -136,9 +136,12 @@ export const syncDbcinemaWeb = internalAction({
           console.error("[dbcinema_web sync] storefront query failed:", json.errorMessage ?? json.status);
           return { ok: false, reason: "query_failed" };
         }
-        const payload = json.value as { authorized?: boolean; bookings?: SiteBooking[]; isDone?: boolean; continueCursor?: string };
+        const payload = json.value as { authorized?: boolean; bookings?: SiteBooking[]; stockReviewFinancial?: unknown[]; isDone?: boolean; continueCursor?: string };
         if (!resp.ok || !payload?.authorized || !Array.isArray(payload.bookings) || typeof payload.isDone !== "boolean") return { ok: false, reason: "invalid_feed" };
+        if (payload.stockReviewFinancial !== undefined && !Array.isArray(payload.stockReviewFinancial)) return { ok: false, reason: "invalid_feed" };
         const res = await ctx.runMutation(upsertBatchRef, { bookings: payload.bookings, reconcile: false });
+        if (payload.stockReviewFinancial?.length)
+          await ctx.runMutation((internal as any).sync_dbcinema_web.upsertStockReviewFinancialBatch, { facts: payload.stockReviewFinancial });
         upserted += res.upserted; mapped_units += res.mapped_units; unmapped_units += res.unmapped_units;
         if (payload.isDone) return { ok: true, upserted, mapped_units, unmapped_units };
         if (!payload.continueCursor || payload.continueCursor === cursor) return { ok: false, reason: "invalid_cursor" };
@@ -172,26 +175,93 @@ const SITE_STATUS_MAP: Record<string, "confirmed" | "completed" | "cancelled" | 
   cancelled: "cancelled", // retired — must not show as a phantom upcoming
 };
 
+async function ensureWebsiteAccount(ctx: MutationCtx) {
+  const account = await ctx.db.query("accounts").withIndex("by_slug", q => q.eq("slug", WEB_SLUG)).first();
+  if (!account) await ctx.db.insert("accounts", { slug: WEB_SLUG, display_name: "DB Cinema Web",
+    notes: "DB Cinema's direct rental website (db-cinema-v2 storefront).", created_at: Date.now(), updated_at: Date.now() });
+}
+
+/** Apply money-only observations without changing or releasing the saved stock allocation. */
+export const upsertStockReviewFinancialBatch = internalMutation({
+  args: { facts: v.array(v.any()) },
+  handler: async (ctx, { facts }) => {
+    if (facts.length > 100) throw Error("Stock-review financial pages are limited to 100 rentals");
+    if (facts.length) await ensureWebsiteAccount(ctx);
+    let updated = 0;
+    const changes: EarningsContributionChange[] = [];
+    for (const fact of facts) {
+      if (!fact || typeof fact.id !== "string" || !fact.id || fact.status !== "pending_verification" ||
+          !Number.isSafeInteger(fact.revision) || fact.revision <= 0) throw Error("Invalid stock-review financial observation");
+      const alert = await ctx.db.query("website_stock_review_alerts").withIndex("by_booking", q => q.eq("bookingId", fact.id)).unique();
+      if (alert && fact.revision < alert.revision) continue;
+      const rows = await ctx.db.query("reservations").withIndex("by_hygglo_order_id", q => q.eq("hygglo_order_id", fact.id)).collect();
+      const candidates = rows.filter(row => row.account_slug === WEB_SLUG);
+      if (candidates.length > 1) throw Error("Duplicate website mirrors require review");
+      const receipt = websiteRentalRevenue(fact.rentalRevenue);
+      const timing = parseWebsiteCashTiming(fact.rentalCashTiming, receipt.complete ? receipt.cashPence : undefined);
+      const revenueDate = timing?.dated.find(day => day.receivedPence > 0)?.date;
+      if (!candidates.length) {
+        // A real paid rental can be reported without inventing a stock claim.
+        // This explicitly financial-only row has no dates, equipment or stock
+        // windows; an ordinary, newer mirror replaces it after review.
+        const fields = { account_slug: WEB_SLUG, hygglo_order_id: fact.id, status: "pending_review", booking_status: "pending_verification",
+          order_step: "VERIFIED", is_obsolete: false, site_stock_review: true, site_financial_only: true,
+          site_review_financial_revision: fact.revision, site_revision: 0, site_rental_revenue: receipt,
+          net_to_owner_gbp: receipt.complete ? receipt.cashPence / 100 : undefined, revenue_date: revenueDate,
+          renter_name: "Website rental · stock review", items: [], resolved_items: [], expanded_items: [], site_item_windows: [],
+          source_filter: "dbcinema_web_site", created_at: Date.now() };
+        const reservationId = await insertRevenueReservation(ctx, fields as never);
+        const after = getEarningsContribution(fields);
+        if (after) changes.push({ before: null, after });
+        if (await syncWebsiteCashTiming(ctx, reservationId, fact.revision, timing)) updated++;
+        if (!alert) await ctx.db.insert("website_stock_review_alerts", { bookingId: fact.id, revision: fact.revision, reservationId, createdAt: Date.now(), updatedAt: Date.now() });
+        else await ctx.db.patch(alert._id, { revision: fact.revision, reservationId, updatedAt: Date.now() });
+        updated++;
+        continue;
+      }
+      const mine = candidates[0];
+      if (fact.revision < (mine.site_revision ?? 0) || fact.revision < (mine.site_review_financial_revision ?? 0) ||
+          await dateTransferBlocksOrdinaryMirror(ctx, fact.id, fact.revision, mine.site_revision ?? 0)) continue;
+      const fields = {
+        booking_status: "pending_verification", site_stock_review: true, site_review_financial_revision: fact.revision,
+        site_rental_revenue: receipt, net_to_owner_gbp: receipt.complete ? receipt.cashPence / 100 : undefined,
+        revenue_date: revenueDate,
+        // Never allow an older, fully approved mirror to authorize collection
+        // while the website reports unresolved stock.
+        ...(mine.site_verification ? { site_verification: { ...mine.site_verification, approved: false } } : {}),
+      };
+      if (fact.revision === mine.site_review_financial_revision &&
+          JSON.stringify({ ...fields, site_verification: undefined }) !== JSON.stringify({
+            booking_status: mine.booking_status, site_stock_review: mine.site_stock_review,
+            site_review_financial_revision: mine.site_review_financial_revision, site_rental_revenue: mine.site_rental_revenue,
+            net_to_owner_gbp: mine.net_to_owner_gbp, revenue_date: mine.revenue_date, site_verification: undefined,
+          })) throw Error("Conflicting stock-review financial revision");
+      const before = getEarningsContribution(mine);
+      const after = getEarningsContribution({ ...mine, ...fields });
+      if (fact.revision !== mine.site_review_financial_revision) {
+        await patchRevenueReservation(ctx, mine._id, fields);
+        if (before?.date !== after?.date || before?.revenue !== after?.revenue) changes.push({ before, after });
+        updated++;
+      }
+      if (!alert) await ctx.db.insert("website_stock_review_alerts", { bookingId: fact.id, revision: fact.revision, reservationId: mine._id, createdAt: Date.now(), updatedAt: Date.now() });
+      else if (fact.revision > alert.revision || alert.reservationId !== mine._id)
+        await ctx.db.patch(alert._id, { revision: fact.revision, reservationId: mine._id, updatedAt: Date.now() });
+      if (await syncWebsiteCashTiming(ctx, mine._id, fact.revision, timing)) updated++;
+    }
+    if (updated) await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.refresh, {});
+    await applyReservationEarningsChanges(ctx, changes);
+    return { updated };
+  },
+});
+
 export const upsertSiteBookingsBatch = internalMutation({
   // reconcile: when false, SKIP the "cancel anything missing from the feed"
   // sweep. The event-driven webhook pushes ONE booking, so reconciling against
   // it would cancel every other web reservation. Paged pulls also pass false; cancellations arrive as explicit records.
   args: { bookings: v.array(v.any()), reconcile: v.optional(v.boolean()) },
   handler: async (ctx, { bookings, reconcile }) => {
-    // Ensure the account row exists so the switcher pill + avatar render.
-    const acct = await ctx.db
-      .query("accounts")
-      .withIndex("by_slug", (q) => q.eq("slug", WEB_SLUG))
-      .first();
-    if (!acct) {
-      await ctx.db.insert("accounts", {
-        slug: WEB_SLUG,
-        display_name: "DB Cinema Web",
-        notes: "DB Cinema's direct rental website (db-cinema-v2 storefront).",
-        created_at: Date.now(),
-        updated_at: Date.now(),
-      });
-    }
+    // Both the full mirror and financial-only path share this account.
+    await ensureWebsiteAccount(ctx);
 
     // Build product_id → item composition for the dbcinema account.
     //
@@ -442,6 +512,9 @@ export const upsertSiteBookingsBatch = internalMutation({
         obsolete_reason: status === "cancelled" ? "renter_cancelled" : undefined,
         source_filter: "dbcinema_web_site",
         booking_status: b.status,
+        site_stock_review: undefined,
+        site_financial_only: undefined,
+        site_review_financial_revision: undefined,
         platform_close_pending:false,
         site_projection_version: SITE_PROJECTION_VERSION,
         site_revision: b.revision ?? 0,
@@ -470,6 +543,13 @@ export const upsertSiteBookingsBatch = internalMutation({
         .withIndex("by_hygglo_order_id", (q) => q.eq("hygglo_order_id", b.id))
         .collect();
       const mine = existing.find((r) => r.account_slug === WEB_SLUG);
+      const activeReview = await ctx.db.query("website_stock_review_alerts")
+        .withIndex("by_booking", q => q.eq("bookingId", b.id)).unique();
+      const reviewFloor = Math.max(mine?.site_review_financial_revision ?? 0, activeReview?.revision ?? 0);
+      if (reviewFloor > 0 && (b.revision ?? 0) <= reviewFloor) {
+        receipts.push({ bookingId: b.id, receivedRevision: b.revision ?? 0, appliedRevision: mine?.site_revision ?? null, outcome: "stale" });
+        skipped++; continue;
+      }
       let dateStockTransferAcknowledgement: DateStockTransferAcknowledgement | undefined;
       if (b.dateStockTransfer !== undefined) {
         const { dateStockTransfer, rentalCashTiming: _cashTiming, ...targetPayload } = b;
@@ -528,7 +608,8 @@ export const upsertSiteBookingsBatch = internalMutation({
       const newPollHash = computePollHash(JSON.stringify({ ...fields, ...cases, sourceMoneySnapshot }));
       let reservationId = mine?._id;
       if (mine) {
-        if (!dateStockTransferAcknowledgement && (b.revision ?? 0) < (mine.site_revision ?? 0)) {
+        if (!dateStockTransferAcknowledgement && ((b.revision ?? 0) < (mine.site_revision ?? 0) ||
+            mine.site_review_financial_revision !== undefined && (b.revision ?? 0) <= mine.site_review_financial_revision)) {
           receipts.push({ bookingId: b.id, receivedRevision: b.revision ?? 0, appliedRevision: mine.site_revision ?? 0, outcome: "stale" });
           skipped++; continue;
         }
@@ -612,6 +693,7 @@ export const upsertSiteBookingsBatch = internalMutation({
       // prove unchanged revenue and only the ordinary mirror updates its facts.
       if (!dateStockTransferAcknowledgement &&
           await syncWebsiteCashTiming(ctx, reservationId!, b.revision ?? 0, cashTiming)) revenueProjectionChanged = true;
+      if (!dateStockTransferAcknowledgement && activeReview && (b.revision ?? 0) > activeReview.revision) await ctx.db.delete(activeReview._id);
       const before = mine ? getEarningsContribution(mine) : null;
       const after = getEarningsContribution({ ...mine, ...fields });
       if (before?.date !== after?.date || before?.revenue !== after?.revenue) {
