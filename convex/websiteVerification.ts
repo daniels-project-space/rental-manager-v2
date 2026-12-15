@@ -3,6 +3,12 @@ import { internal } from "./_generated/api";
 import { v } from "convex/values";
 
 const args = { reservationId: v.id("reservations") };
+/** Small owner-only queue, including paid rentals that could not safely create a stock mirror. */
+export const stockReviews = query({ args: {}, handler: async ctx => {
+  await requireOwner(ctx, true);
+  const rows = await ctx.db.query("website_stock_review_alerts").withIndex("by_updated").order("desc").take(21);
+  return { rows: rows.slice(0, 20).map(row => ({ bookingId: row.bookingId, updatedAt: row.updatedAt })), hasMore: rows.length > 20 };
+} });
 export const context = query({ args, handler: async (ctx, { reservationId }) => {
   await requireOwner(ctx, true);
   const row = await ctx.db.get(reservationId);
@@ -11,7 +17,7 @@ export const context = query({ args, handler: async (ctx, { reservationId }) => 
   const handoverLabel = row.pickup_method === "delivery" || row.return_method === "delivery"
     ? "Open delivery handover"
     : row.pickup_method === "collection" ? "Open collection handover" : "Open handover plan";
-  return { bookingId: row.hygglo_order_id, bookingStatus: row.booking_status ?? null, verification: row.site_verification ?? null,
+  return { bookingId: row.hygglo_order_id, bookingStatus: row.booking_status ?? null, verification: row.site_verification ?? null, stockReview: row.site_stock_review === true,
     sourceRevision: row.site_revision ?? 0, syncedAt: row.last_polled_at ?? null,
     websiteUrl: `${rentalUrl}#messages`, handoverUrl: `${rentalUrl}&action=handover`, handoverLabel };
 } });

@@ -43,6 +43,7 @@ export function revenueFactMatches(actual: Doc<"reservation_revenue_facts"> | nu
 const revenueFields = new Set([
   "status", "start_date", "end_date", "pickup_date", "revenue_date", "booking_status", "account_slug", "renter_id", "renter_name",
   "hygglo_order_id", "v1_rental_id", "is_obsolete", "order_step", "net_to_owner_gbp", "site_rental_revenue",
+  "site_stock_review", "site_financial_only",
   "hygglo_cancellation_revenue", "cancellation_revenue_date",
 ]);
 // Some real callers expose isolated Lab bookings through a reservation-shaped

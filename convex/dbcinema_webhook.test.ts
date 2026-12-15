@@ -6,7 +6,7 @@ vi.mock('./notifications',()=>({queueNotificationEvents:vi.fn(async()=>1)}));
 import pipeline from './fixtures/dbcinema_paid_stock.json';
 import {loadStockSources,stockForItem} from './lib/renter_stock';
 import http from './http';
-import { upsertSiteBookingsBatch } from './sync_dbcinema_web';
+import { upsertSiteBookingsBatch, upsertStockReviewFinancialBatch } from './sync_dbcinema_web';
 const route=http.lookup('/dbcinema/booking-sync','POST')![0] as any;
 function fixture(){
  const rows=new Map<string,any>();let serial=0;
@@ -17,7 +17,9 @@ function fixture(){
     lte:(k:string,v:any)=>{filters.push(r=>r[k]<=v);return selector},
   };select?.(selector);return q},collect:async()=>[...rows.values()].filter(r=>r.table===table&&filters.every(filter=>filter(r))),take:async(n:number)=>(await q.collect()).slice(0,n),first:async()=>(await q.collect())[0]??null,unique:async()=>{const selected=await q.collect();if(selected.length>1)throw Error('Duplicate unique key');return selected[0]??null}};return q;
  }};
- const ctx:any={db,scheduler:{runAfter:vi.fn()}};ctx.runMutation=vi.fn(async(_ref,args)=>{expect(args.reconcile).toBe(false);return(upsertSiteBookingsBatch as any)._handler(ctx,args)});return{ctx,rows};
+ const ctx:any={db,scheduler:{runAfter:vi.fn()}};ctx.runMutation=vi.fn(async(ref,args)=>{
+  if(getFunctionName(ref).endsWith('upsertStockReviewFinancialBatch')) return(upsertStockReviewFinancialBatch as any)._handler(ctx,args);
+  expect(args.reconcile).toBe(false);return(upsertSiteBookingsBatch as any)._handler(ctx,args)});return{ctx,rows};
 }
 const booking=(extra:any={})=>({id:'web-receipt',revision:4,status:'confirmed',start:Date.UTC(2035,0,1),end:Date.UTC(2035,0,2),subtotal:100,total:100,currency:'GBP',lineItems:[],...extra});
 const request=(b:any,token='receipt-fixture')=>new Request('https://manager.example.invalid/dbcinema/booking-sync',{method:'POST',headers:{'content-type':'application/json','x-dbcinema-sync-token':token},body:JSON.stringify({booking:b})});
@@ -67,6 +69,18 @@ describe('actual booking-sync HTTP receipts',()=>{
   expect(await response.json()).toEqual({ ok: true, version: 1, bookingId: source.id, receivedRevision: 4, appliedRevision: null, outcome: 'ignored', reason: 'stock_reconciliation_needs_review' });
   expect([...rows.values()].some(row => row.table === 'reservations')).toBe(false);
   expect((await invoke(ctx, request({ ...source, paidPendingTimestampInvalid: true }))).status).toBe(500);
+ });
+ it('accepts an authenticated money-only stock review without changing the saved allocation',async()=>{
+  vi.stubEnv('DBCINEMA_WEBHOOK_SECRET','receipt-fixture');const {ctx,rows}=fixture();const source=booking();
+  await invoke(ctx,request(source));const row=()=>[...rows.values()].find(record=>record.table==='reservations');const before=structuredClone(row());
+  const financialReview={id:source.id,revision:5,status:'pending_verification',rentalRevenue:{version:1,complete:true,currency:'GBP',cashPence:7500,creditPence:0},
+   rentalCashTiming:{version:1,currency:'GBP',dated:[{date:'2026-11-05',receivedPence:7500,refundedPence:0,count:1}],undated:{receivedPence:0,refundedPence:0,count:0}}};
+  const make=(token='receipt-fixture',body:any={financialReview})=>new Request('https://manager.example.invalid/dbcinema/booking-sync',{method:'POST',headers:{'content-type':'application/json','x-dbcinema-sync-token':token},body:JSON.stringify(body)});
+  expect((await invoke(ctx,make('wrong'))).status).toBe(401);
+  const response=await invoke(ctx,make());expect(await response.json()).toEqual({ok:true,version:1,kind:'stock_review_financial',bookingId:source.id,revision:5});
+  expect(row()).toMatchObject({status:before.status,booking_status:'pending_verification',site_stock_review:true,net_to_owner_gbp:75});
+  expect(row().site_item_windows).toEqual(before.site_item_windows);
+  expect((await invoke(ctx,make('receipt-fixture',{financialReview,booking:source}))).status).toBe(400);
  });
  it('mirrors one-way delivery without a courier return or a stored address', async () => {
   vi.stubEnv('DBCINEMA_WEBHOOK_SECRET', 'receipt-fixture');
