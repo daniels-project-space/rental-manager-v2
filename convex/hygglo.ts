@@ -1,5 +1,6 @@
 import { quickReplyProof } from "./lib/quick_reply_proof";
 import { resolveHyggloRentalEarnings } from "./lib/finance/hygglo_earnings";
+import { refreshInvoiceIfPayoutChanged } from "./lib/invoice_refresh";
 import { monthRevenueChanged } from "./lib/reservations/monthRevenue";
 
 import { insertRevenueReservation, patchRevenueReservation } from "./lib/reservation_revenue";
@@ -939,11 +940,15 @@ async function upsertOrderImpl(
   if (existing?.provider_state_observed_at !== undefined && args.provider_observed_at !== undefined &&
       args.provider_observed_at < existing.provider_state_observed_at) return { action: "skipped", bankItems: [] };
 
+  const now = Date.now();
   const reported = args.net_to_owner_gbp;
   const gross = args.gross_paid_gbp;
   const providerReturned = args.provider_return_completed === true || providerReturnCompleted(args.order);
-  const needsInvoice = reported !== undefined && gross !== undefined &&
-    Number.isFinite(reported) && Number.isFinite(gross) && reported > gross;
+  const needsInvoice = reported !== undefined && Number.isFinite(reported) && (
+    (gross !== undefined && Number.isFinite(gross) && reported > gross) ||
+    (providerReturned && existing?.net_to_owner_gbp !== undefined &&
+      Math.round(reported * 100) !== Math.round(existing.net_to_owner_gbp * 100))
+  );
   const invoice = needsInvoice ? await ctx.db.query("invoice_archive")
     .withIndex("by_source", q => q.eq("account_slug", args.account_slug).eq("source_id", args.hygglo_order_id))
     .unique() : null;
@@ -952,9 +957,9 @@ async function upsertOrderImpl(
     review: existing?.hygglo_income_review,
     reported: existing?.hygglo_reported_income_gbp,
   }, invoice, args.provider_rental_price_gbp, providerReturned);
+  if (invoice && earnings.review && providerReturned && reported !== undefined && Number.isFinite(reported))
+    await refreshInvoiceIfPayoutChanged(ctx, invoice, Math.round(reported * 100), now);
   args = { ...args, net_to_owner_gbp: earnings.net };
-
-  const now = Date.now();
 
   const order = args.order;
   const pickup_time = args.pickup_time ?? order?.booking?.pickup_time ?? undefined;

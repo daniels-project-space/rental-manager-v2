@@ -365,7 +365,9 @@ export const reconcileInvoiceClaimSplit = internalMutation({
     const reservationId = linked[0]._id;
     if ((compensation.reservation_id && compensation.reservation_id !== reservationId) ||
         (duplicate.reservation_id && duplicate.reservation_id !== reservationId)) throw Error("Claim linked to another rental");
-    await patchStockInput(ctx, compensation._id, { payout_amount_gbp: compensationPence / 100, reservation_id: reservationId });
+    const invoiceClaims = await ctx.db.query("insurance_claims").withIndex("by_invoice_compensation", q => q.eq("invoice_compensation_id", invoice._id)).take(2);
+    if (invoiceClaims.some(c => c._id !== compensation._id) || invoiceClaims.length > 1) throw Error("Invoice already has a linked compensation claim");
+    await patchStockInput(ctx, compensation._id, { payout_amount_gbp: compensationPence / 100, reservation_id: reservationId, invoice_compensation_id: invoice._id });
     await patchStockInput(ctx, duplicate._id, {
       status: "closed", stage: "closed", credited_to_month: undefined, reservation_id: reservationId,
       duplicate_rental_invoice_id: invoice._id,
@@ -377,6 +379,47 @@ export const reconcileInvoiceClaimSplit = internalMutation({
     await refreshClaimRevenue(ctx, compensation.account_slug);
     if (duplicate.account_slug && duplicate.account_slug !== compensation.account_slug) await refreshClaimRevenue(ctx, duplicate.account_slug);
     return { applied: true };
+  },
+});
+
+/** Record an explicitly reconciled invoice compensation once, linked to its rental. */
+export const creditInvoiceCompensation = internalMutation({
+  args: { invoiceId: v.id("invoice_archive"), payoutDate: v.string(), expectedPence: v.number() },
+  handler: async (ctx, args) => {
+    const invoice = await ctx.db.get(args.invoiceId);
+    if (!invoice || invoice.date !== args.payoutDate || !/^\d{4}-\d{2}-\d{2}$/.test(args.payoutDate)) throw Error("Invoice date changed");
+    const rentalPence = invoiceRentalNetPence(invoice);
+    if (rentalPence === undefined || !Number.isSafeInteger(args.expectedPence) || args.expectedPence <= 0 ||
+        invoice.amounts?.compensation !== args.expectedPence) throw Error("Invoice compensation does not reconcile");
+    const existing = await ctx.db.query("insurance_claims").withIndex("by_invoice_compensation", q => q.eq("invoice_compensation_id", invoice._id)).take(2);
+    if (existing.length === 1) {
+      if (existing[0].credited_to_month !== args.payoutDate.slice(0, 7) ||
+          Math.round((existing[0].payout_amount_gbp ?? 0) * 100) !== args.expectedPence)
+        throw Error("Existing invoice compensation claim needs review");
+      return { applied: false, id: existing[0]._id };
+    }
+    if (existing.length) throw Error("Invoice already has multiple linked claims");
+    const linked = (await ctx.db.query("reservations").withIndex("by_hygglo_order_id", q => q.eq("hygglo_order_id", invoice.source_id)).collect())
+      .filter(r => r.account_slug === invoice.account_slug);
+    if (linked.length !== 1 || Math.round((linked[0].net_to_owner_gbp ?? 0) * 100) !== rentalPence ||
+        linked[0].hygglo_income_review || Math.round((linked[0].hygglo_reported_income_gbp ?? 0) * 100) !== invoice.amounts?.payout)
+      throw Error("Reconcile provider and invoice evidence first");
+    const related = await ctx.db.query("insurance_claims").withIndex("by_reservation", q => q.eq("reservation_id", linked[0]._id)).take(51);
+    if (related.length >= 51 || related.some(c => c.credited_to_month && Math.abs(Math.round((c.payout_amount_gbp ?? 0) * 100) - args.expectedPence) <= 50))
+      throw Error("A related credited claim needs review before adding compensation");
+    const now = Date.now();
+    const id = await insertStockInput(ctx, "insurance_claims", {
+      account_slug: invoice.account_slug, reservation_id: linked[0]._id, invoice_compensation_id: invoice._id,
+      item_name_canonical: invoice.title, amount_gbp: args.expectedPence / 100, payout_amount_gbp: args.expectedPence / 100,
+      claim_date: args.payoutDate, credited_to_month: args.payoutDate.slice(0, 7), credited_at: now,
+      status: "settled", stage: "added_to_revenue", created_at: now,
+      description: `Hygglo invoice ${invoice.source_id} compensation; date is Hygglo's reported payout date.`,
+    });
+    await ctx.db.insert("audit_log", { table_name: "insurance_claims", actor: "owner", op: "insert", count: 1,
+      source_file: "insurance_claims.creditInvoiceCompensation", ts: now,
+      note: `Recorded invoice ${invoice.source_id} compensation £${(args.expectedPence / 100).toFixed(2)} in ${args.payoutDate.slice(0, 7)}; linked claim ${id}.` });
+    await refreshClaimRevenue(ctx, invoice.account_slug);
+    return { applied: true, id };
   },
 });
 

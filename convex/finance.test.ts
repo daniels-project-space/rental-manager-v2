@@ -7,9 +7,10 @@ vi.mock("../src/hygglo-core/auth", () => ({
   getHyggloAccessToken: vi.fn(async () => "test-token"), hyggloAuthHeaders: vi.fn(() => ({})), HYGGLO_API_BASE: "https://example.invalid",
 }));
 import { freeze, overview, saveEntry } from "./finance";
-import { list, retry, ingest, claim, finish, fail, stats, archivedInvoiceSource, reconcileArchivedInvoice } from "./invoices";
+import { list, retry, ingest, claim, finish, fail, stats, archivedInvoiceSource, queueChangedProviderInvoice, reconcileArchivedInvoice } from "./invoices";
 import { reparseArchivedInvoice } from "./invoice_sync";
-import { creditToRevenue, reconcileInvoiceClaimSplit } from "./insurance_claims";
+import { creditInvoiceCompensation, creditToRevenue, reconcileInvoiceClaimSplit } from "./insurance_claims";
+import { refreshInvoiceIfPayoutChanged } from "./lib/invoice_refresh";
 import { isRealisedMonthRow } from "./lib/reservations/monthRevenue";
 import { netOf, revenueDate } from "./lib/reservations/predicates";
 import { backfill, verify, deactivate } from "./invoice_stats";
@@ -136,12 +137,65 @@ describe("real finance registrations", () => {
     expect(stale.tables.insurance_claims).toEqual(seed.insurance_claims);
     const { ctx, tables } = database(seed);
     expect(await invoke(reconcileInvoiceClaimSplit, ctx, args)).toEqual({ applied: true });
-    expect(tables.insurance_claims[0]).toMatchObject({ payout_amount_gbp: 975.33, reservation_id: "reservation" });
+    expect(tables.insurance_claims[0]).toMatchObject({ payout_amount_gbp: 975.33, reservation_id: "reservation", invoice_compensation_id: "invoice" });
     expect(tables.insurance_claims[1]).toMatchObject({ status: "closed", payout_amount_gbp: 317, duplicate_rental_invoice_id: "invoice", reservation_id: "reservation" });
     expect(tables.insurance_claims[1].credited_to_month).toBeUndefined();
     expect(tables.audit_log).toHaveLength(1);
     await expect(invoke(reconcileInvoiceClaimSplit, ctx, args)).rejects.toThrow();
     await expect(invoke(creditToRevenue, ctx, { id: "dup", credited_to_month: "2026-11", payout_amount_gbp: 317 })).rejects.toThrow(/duplicates rental proceeds/);
+  });
+  it("credits verified invoice compensation once and rejects a conflicting linked claim", async () => {
+    const seed = {
+      invoice_archive: [{ _id: "invoice", account_slug: "leo", source_id: "4260480", status: "ready", date: "2026-11-05", title: "Drone",
+        amounts: { currency: "GBP", revenue: 14700, lender_fee: 2940, compensation: 61677, payout: 73437 } }],
+      reservations: [rental("reservation", 117.6, { account_slug: "leo", hygglo_order_id: "4260480", status: "completed", hygglo_reported_income_gbp: 734.37 })],
+      insurance_claims: [],
+    };
+    const args = { invoiceId: "invoice", payoutDate: "2026-11-05", expectedPence: 61677 };
+    const { ctx, tables } = database(seed);
+    const first = await invoke(creditInvoiceCompensation, ctx, args);
+    expect(first.applied).toBe(true);
+    expect(tables.insurance_claims[0]).toMatchObject({ invoice_compensation_id: "invoice", reservation_id: "reservation", credited_to_month: "2026-11", payout_amount_gbp: 616.77 });
+    expect(await invoke(creditInvoiceCompensation, ctx, args)).toEqual({ applied: false, id: first.id });
+    expect(tables.insurance_claims).toHaveLength(1);
+    tables.insurance_claims[0].payout_amount_gbp = 600;
+    await expect(invoke(creditInvoiceCompensation, ctx, args)).rejects.toThrow(/needs review/);
+    const conflicting = database({ ...seed, insurance_claims: [{ _id: "existing", reservation_id: "reservation", credited_to_month: "2026-11", payout_amount_gbp: 617 }] });
+    await expect(invoke(creditInvoiceCompensation, conflicting.ctx, args)).rejects.toThrow(/related credited claim/);
+    expect(conflicting.tables.insurance_claims).toHaveLength(1);
+  });
+  it("refreshes a changed provider payout at most once per day", async () => {
+    const { ctx, tables } = database({ invoice_archive: [{ _id: "invoice", account_slug: "leo", status: "ready", attempts: 1, next_retry: 0,
+      amounts: { currency: "GBP", revenue: 14700, lender_fee: 2940, payout: 11760 } }] });
+    const row = tables.invoice_archive[0];
+    expect(await refreshInvoiceIfPayoutChanged(ctx, row, 73437, 100000)).toBe(true);
+    expect(row).toMatchObject({ status: "queued", provider_refresh_after: 86500000 });
+    expect(await refreshInvoiceIfPayoutChanged(ctx, row, 73437, 100001)).toBe(false);
+    row.status = "ready";
+    expect(await refreshInvoiceIfPayoutChanged(ctx, row, 73437, 100002)).toBe(false);
+    expect(await refreshInvoiceIfPayoutChanged(ctx, row, 11760, 86500001)).toBe(false);
+    expect(await refreshInvoiceIfPayoutChanged(ctx, row, 73437, 86500001)).toBe(true);
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(2);
+  });
+  it("only queues a targeted stale invoice when the saved provider amount and archive identity agree", async () => {
+    const { ctx, tables } = database({
+      invoice_archive: [{ _id: "invoice", account_slug: "leo", source_id: "4260480", status: "ready", sha256: "old-sha", attempts: 1, next_retry: 0,
+        amounts: { currency: "GBP", revenue: 14700, lender_fee: 2940, payout: 11760 } }],
+      reservations: [rental("reservation", 734.37, { account_slug: "leo", status: "completed", hygglo_order_id: "4260480" })],
+    });
+    expect(await invoke(queueChangedProviderInvoice, ctx, { id: "invoice", expectedSha: "wrong", reportedPence: 73437 })).toEqual({ queued: false });
+    expect(await invoke(queueChangedProviderInvoice, ctx, { id: "invoice", expectedSha: "old-sha", reportedPence: 1 })).toEqual({ queued: false });
+    expect(await invoke(queueChangedProviderInvoice, ctx, { id: "invoice", expectedSha: "old-sha", reportedPence: 73437 })).toEqual({ queued: true });
+    expect(tables.invoice_archive[0].status).toBe("queued");
+  });
+  it("retains the old archived invoice when Hygglo changes its contents", async () => {
+    const { ctx, tables } = database({ invoice_archive: [{ _id: "invoice", account_slug: "leo", source_id: "4260480", status: "downloading", date: "2026-11-05", lease_until: 123,
+      attempts: 1, pdf_id: "old-pdf", text_id: "old-text", sha256: "old-sha", amounts: { currency: "GBP", revenue: 14700, lender_fee: 2940, payout: 11760 } }] });
+    await invoke(finish, ctx, { id: "invoice", lease: 123, pdf: "new-pdf", text: "new-text", sha: "new-sha", verified: true,
+      amounts: { currency: "GBP", revenue: 14700, lender_fee: 2940, compensation: 61677, payout: 73437 } });
+    expect(tables.invoice_archive_revisions).toMatchObject([{ invoice_id: "invoice", pdf_id: "old-pdf", text_id: "old-text", sha256: "old-sha", amounts: { payout: 11760 } }]);
+    expect(ctx.storage.delete).not.toHaveBeenCalled();
+    expect(tables.invoice_archive[0]).toMatchObject({ sha256: "new-sha", amounts: { compensation: 61677, payout: 73437 } });
   });
   it("blocks anonymous access before database access", async () => {
     vi.stubEnv("OWNER_AUTH_REQUIRED", "true");

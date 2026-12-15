@@ -10,6 +10,7 @@ import {
 import { internal } from "./_generated/api";
 import { patchInvoice, readInvoiceGroups, recordInvoiceStats } from "./lib/invoice_stats";
 import { invoiceRentalNetPence } from "./lib/finance/invoices";
+import { refreshInvoiceIfPayoutChanged } from "./lib/invoice_refresh";
 import { patchRevenueReservation } from "./lib/reservation_revenue";
 import { applyReservationEarningsChanges, getEarningsContribution } from "./mv/earnings_by_period";
 import { providerReturnCompleted } from "../src/lib/provider-return-evidence";
@@ -293,8 +294,13 @@ export const finish = internalMutation({
       await ctx.storage.delete(args.text);
       return;
     }
-    if (row.pdf_id) await ctx.storage.delete(row.pdf_id);
-    if (row.text_id) await ctx.storage.delete(row.text_id);
+    if ((row.pdf_id || row.text_id) && row.sha256 !== args.sha) {
+      await ctx.db.insert("invoice_archive_revisions", { invoice_id: row._id, pdf_id: row.pdf_id, text_id: row.text_id,
+        sha256: row.sha256, amounts: row.amounts, status: "superseded", saved_at: Date.now() });
+    } else {
+      if (row.pdf_id) await ctx.storage.delete(row.pdf_id);
+      if (row.text_id) await ctx.storage.delete(row.text_id);
+    }
     await patchInvoice(ctx, args.id, {
       status: args.verified ? "ready" : "review",
       pdf_id: args.pdf,
@@ -327,6 +333,20 @@ export const archivedInvoiceSource = internalQuery({
       reservations: reservations.filter(r => r.account_slug === row.account_slug).map(r => ({
         id: r._id, status: r.status, step: r.order_step, obsolete: r.is_obsolete, lastPolledAt: r.last_polled_at, stateObservedAt: r.provider_state_observed_at,
       })) };
+  },
+});
+
+/** Recover a known stale invoice without bypassing the normal bounded download queue. */
+export const queueChangedProviderInvoice = internalMutation({
+  args: { id: v.id("invoice_archive"), expectedSha: v.string(), reportedPence: v.number() },
+  handler: async (ctx, args) => {
+    const invoice = await ctx.db.get(args.id);
+    if (!invoice || invoice.sha256 !== args.expectedSha) return { queued: false };
+    const rows = await ctx.db.query("reservations").withIndex("by_hygglo_order_id", q => q.eq("hygglo_order_id", invoice.source_id)).collect();
+    const linked = rows.filter(r => r.account_slug === invoice.account_slug && r.status === "completed");
+    if (linked.length !== 1 || Math.round((linked[0].hygglo_reported_income_gbp ?? linked[0].net_to_owner_gbp ?? 0) * 100) !== args.reportedPence)
+      return { queued: false };
+    return { queued: await refreshInvoiceIfPayoutChanged(ctx, invoice, args.reportedPence, Date.now()) };
   },
 });
 

@@ -606,6 +606,7 @@
       "convex/lib/inventory_categories.ts",
       "convex/lib/inventory_read.ts",
       "convex/lib/inventory_spec_grounding.ts",
+      "convex/lib/invoice_refresh.ts",
       "convex/lib/invoice_stats.ts",
       "convex/lib/invoice_stats_fields.ts",
       "convex/lib/item_display_name.ts",

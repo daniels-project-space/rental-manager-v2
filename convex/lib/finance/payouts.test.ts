@@ -98,6 +98,11 @@ describe("invoice amounts", () => {
     expect(resolveHyggloRentalEarnings(40, 62.5, previous)).toEqual({ net: 40, review: undefined, reported: undefined });
     expect(resolveHyggloRentalEarnings(undefined, 62.5, expected)).toEqual(expected);
   });
+  it("notices a changed payout even when it stays below the booking total", () => {
+    const invoice = { status: "ready", amounts: { currency: "GBP", revenue: 8000, lender_fee: 1600, payout: 6400 } };
+    expect(resolveHyggloRentalEarnings(90, 100, { net: 64 }, invoice, 80, true))
+      .toEqual({ net: 64, review: true, reported: 90, invoiceBacked: true });
+  });
   it("separates a matching rental invoice while flagging unexplained provider earnings", () => {
     const invoice = { status: "ready", amounts: { currency: "GBP", revenue: 14700, lender_fee: 2940, payout: 11760 } };
     expect(resolveHyggloRentalEarnings(734.37, 183.75, { net: 734.37 }, invoice, 147, true))

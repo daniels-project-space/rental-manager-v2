@@ -52,6 +52,7 @@ const operationalSchema = defineSchema({
   invoice_archive: defineTable({
     account_slug: v.string(), source_id: v.string(), title: v.string(), date: v.string(), price_label: v.string(),
     status: v.string(), attempts: v.number(), lease_until: v.number(), next_retry: v.number(),
+    provider_refresh_after: v.optional(v.number()),
     pdf_id: v.optional(v.id("_storage")), text_id: v.optional(v.id("_storage")), sha256: v.optional(v.string()),
     text: v.optional(v.string()), amounts: v.optional(v.object({
       revenue: v.optional(v.number()), lender_fee: v.optional(v.number()), renter_fee: v.optional(v.number()),
@@ -59,6 +60,10 @@ const operationalSchema = defineSchema({
     })), error: v.optional(v.string()), created_at: v.number(), updated_at: v.number(),
   }).index("by_source", ["account_slug", "source_id"]).index("by_status_retry", ["status", "next_retry"])
     .index("by_date", ["date"]),
+  invoice_archive_revisions: defineTable({
+    invoice_id: v.id("invoice_archive"), pdf_id: v.optional(v.id("_storage")), text_id: v.optional(v.id("_storage")),
+    sha256: v.optional(v.string()), amounts: v.optional(v.any()), status: v.string(), saved_at: v.number(),
+  }).index("by_invoice", ["invoice_id"]),
   invoice_stats_groups: defineTable({ account_slug: v.string(), totals: invoiceStatsValidator })
     .index("by_account", ["account_slug"]),
   invoice_stats_ledger: defineTable({ invoice_id: v.id("invoice_archive"), account_slug: v.string(), contribution: invoiceStatsValidator })
@@ -1339,6 +1344,7 @@ const operationalSchema = defineSchema({
     stage: v.optional(v.string()),             // case_opened|in_for_repair|quote_received|payout_confirmation|added_to_revenue|denied
     reservation_id: v.optional(v.id("reservations")),
     duplicate_rental_invoice_id: v.optional(v.id("invoice_archive")), // retained record, excluded from claim revenue
+    invoice_compensation_id: v.optional(v.id("invoice_archive")),
     renter_id: v.optional(v.id("renters")),
     renter_name: v.optional(v.string()),
     opened_from: v.optional(v.string()),       // "return_hub" | "manual"
@@ -1353,7 +1359,9 @@ const operationalSchema = defineSchema({
     // Items physically OUT ON REPAIR for this case — reduce effective stock
     // until the case is closed (terminal stage).
     repair_item_ids: v.optional(v.array(v.id("items"))),
-  }).index("by_account", ["account_slug"])
+  }).index("by_invoice_compensation", ["invoice_compensation_id"])
+    .index("by_reservation", ["reservation_id"])
+    .index("by_account", ["account_slug"])
     .index("by_claim_date", ["claim_date"])
     .index("by_site_case", ["site_case_id"]),
 
