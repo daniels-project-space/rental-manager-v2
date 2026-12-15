@@ -183,13 +183,14 @@ async function bookingWasReleased(ctx: MutationCtx, bookingId: string): Promise<
 
 type TransferState = "prepared" | "committed" | "aborted";
 export type DateStockTransferAcknowledgement = {
-  version: 1;
+  version: 1 | 2;
   state: TransferState;
   operationId: string;
   sourceRevision: number;
   bookingRevision: number;
   oldFingerprint: string;
   newFingerprint: string;
+  paidClaimFingerprint?: string;
 };
 type DateTransferSource = Pick<Doc<"reservations">, "site_item_windows" | "pickup_time" | "return_time">;
 
@@ -213,8 +214,8 @@ function transferFingerprint(windows: StockOccupancyWindow[]): string {
   return JSON.stringify(windows.map(row => [row.itemId, row.start, row.end, row.quantity]));
 }
 
-function dateTransferSourceWindows(source: DateTransferSource): StockOccupancyWindow[] {
-  return canonicalTransferWindows((source.site_item_windows ?? []).map(window => {
+function rawDateTransferSourceWindows(source: DateTransferSource): StockOccupancyWindow[] {
+  return (source.site_item_windows ?? []).map(window => {
     if (window.endExclusive === true && window.stockWindowVersion === 2) {
       return {
         itemId: String(window.item_id), start: window.start,
@@ -231,7 +232,7 @@ function dateTransferSourceWindows(source: DateTransferSource): StockOccupancyWi
       itemId: String(window.item_id), start: londonStockInstant(`${pickup}T${pickupTime ?? "00:00"}`, "start"),
       end: bufferedStockEnd(end).endInstant, quantity: window.qty,
     };
-  }));
+  });
 }
 
 function transferQuantities(windows: StockOccupancyWindow[]): string {
@@ -256,14 +257,17 @@ export async function processDateStockTransfer(ctx: MutationCtx, args: {
   proposed: DateTransferSource;
   targetPayload: unknown;
   sameRental: boolean;
+  paidPending: boolean;
 }): Promise<{ reason: string } | { acknowledgement: DateStockTransferAcknowledgement; apply: boolean }> {
   if (!args.transfer || typeof args.transfer !== "object" || Array.isArray(args.transfer)) return { reason: "date_transfer_conflict" };
   if (process.env.DBCINEMA_SHARED_STOCK_ENABLED !== "true" || process.env.SHARED_STOCK_AUTHORITY_EXPERIMENTAL !== "true")
     return { reason: "date_transfer_unavailable" };
   const request = args.transfer as Record<string, unknown>;
   const { phase, operationId, sourceRevision } = request;
+  const paidPending = request.version === 2;
   if (Object.keys(request).sort().join(",") !== "newWindows,oldWindows,operationId,phase,sourceRevision,version" ||
-      request.version !== 1 || phase !== "prepare" && phase !== "commit" && phase !== "abort" ||
+      ![1, 2].includes(request.version as number) || paidPending !== args.paidPending ||
+      phase !== "prepare" && phase !== "commit" && phase !== "abort" ||
       !validIdentity(args.bookingId) || !validIdentity(operationId) ||
       typeof sourceRevision !== "number" || !Number.isSafeInteger(sourceRevision) || sourceRevision < 1 ||
       !Number.isSafeInteger(args.bookingRevision) || args.bookingRevision <= sourceRevision) return { reason: "date_transfer_conflict" };
@@ -276,19 +280,38 @@ export async function processDateStockTransfer(ctx: MutationCtx, args: {
     newFingerprint = transferFingerprint(newWindows);
     if (oldFingerprint === newFingerprint || !validFingerprint(oldFingerprint) || !validFingerprint(newFingerprint) ||
         transferQuantities(oldWindows) !== transferQuantities(newWindows) ||
-        transferFingerprint(dateTransferSourceWindows(args.proposed)) !== newFingerprint) return { reason: "date_transfer_conflict" };
+        transferFingerprint(canonicalTransferWindows(rawDateTransferSourceWindows(args.proposed))) !== newFingerprint) return { reason: "date_transfer_conflict" };
   } catch {
     return { reason: "date_transfer_conflict" };
   }
   const requestId = JSON.stringify(["date_transfer", args.bookingId, operationId]);
+  const paidRequest = (windows: StockOccupancyWindow[], bookingRevision: number) => ({
+    operation: "acquirePaidBooking",
+    args: {
+      requestId: `booking_${args.bookingId}`, bookingId: args.bookingId, bookingRevision,
+      verificationState: "pending",
+      paymentEvidence: (args.targetPayload as { paymentEvidence?: unknown })?.paymentEvidence,
+      items: windows.map(row => ({ itemId: row.itemId, start: row.start, returnAt: row.end - TURNAROUND_BUFFER_MS, quantity: row.quantity })),
+    },
+  });
+  const targetPaidRequest = paidPending ? paidRequest(rawDateTransferSourceWindows(args.proposed), args.bookingRevision) : undefined;
+  let paidClaimFingerprint: string | undefined;
+  if (targetPaidRequest) {
+    try {
+      validateItems(targetPaidRequest.args.items);
+      paidClaimFingerprint = inputFingerprint(targetPaidRequest.args.items);
+    } catch { return { reason: "date_transfer_conflict" }; }
+  }
   const payloadDigest = await cacheByteDigest(new TextEncoder().encode(canonicalJson(args.targetPayload)).buffer);
   const canonicalRequest = canonicalJson({ operationId, sourceRevision, bookingRevision: args.bookingRevision, oldFingerprint, newFingerprint, payloadDigest });
   const reply = (state: TransferState, apply = false) => ({
-    acknowledgement: { version: 1 as const, state, operationId, sourceRevision, bookingRevision: args.bookingRevision, oldFingerprint, newFingerprint },
+    acknowledgement: { version: paidPending ? 2 as const : 1 as const, state, operationId, sourceRevision, bookingRevision: args.bookingRevision, oldFingerprint, newFingerprint,
+      ...(paidClaimFingerprint ? { paidClaimFingerprint } : {}) },
     apply,
   });
   const previous = await findClaim(ctx, requestId);
-  if (!previous && phase === "prepare" && process.env.DBCINEMA_DATE_STOCK_TRANSFER_ENABLED !== "true")
+  if (!previous && phase === "prepare" && (process.env.DBCINEMA_DATE_STOCK_TRANSFER_ENABLED !== "true" ||
+      paidPending && process.env.DBCINEMA_PAID_PENDING_DATE_TRANSFER_ENABLED !== "true"))
     return { reason: "date_transfer_unavailable" };
   await serializeWriters(ctx);
   if (await bookingWasReleased(ctx, args.bookingId) || args.original?.status === "cancelled" ||
@@ -311,10 +334,10 @@ export async function processDateStockTransfer(ctx: MutationCtx, args: {
     return reply("aborted");
   }
   const original = args.original;
-  if (!original || original.status !== "confirmed" || original.is_obsolete || original.site_revision !== sourceRevision || !args.sameRental)
+  if (!original || original.status !== (paidPending ? "pending_review" : "confirmed") || original.is_obsolete || original.site_revision !== sourceRevision || !args.sameRental)
     return { reason: "date_transfer_conflict" };
   try {
-    if (transferFingerprint(dateTransferSourceWindows(original)) !== oldFingerprint) return { reason: "date_transfer_conflict" };
+    if (transferFingerprint(canonicalTransferWindows(rawDateTransferSourceWindows(original))) !== oldFingerprint) return { reason: "date_transfer_conflict" };
   } catch {
     return { reason: "date_transfer_conflict" };
   }
@@ -328,7 +351,6 @@ export async function processDateStockTransfer(ctx: MutationCtx, args: {
     });
     return reply("aborted");
   }
-  if (previous && phase === "prepare") return reply("prepared");
   if (!previous && await preparedWebsiteDateTransfer(ctx, args.bookingId)) return { reason: "date_transfer_conflict" };
 
   const linked = await ctx.db.query("dbcinema_shared_stock_claims")
@@ -341,6 +363,20 @@ export async function processDateStockTransfer(ctx: MutationCtx, args: {
       transferFingerprint(canonicalTransferWindows(claim.items.map(row => ({
         itemId: String(row.item_id), start: row.start, end: row.end, quantity: row.qty,
       })))) !== oldFingerprint)) return { reason: "date_transfer_conflict" };
+  const sourcePaidClaim = paidPending ? duplicates[0] : undefined;
+  if (paidPending) {
+    try {
+      const sourceRequest = JSON.parse(sourcePaidClaim?.canonical_request ?? "");
+      const expected = paidRequest(rawDateTransferSourceWindows(original), sourceRevision);
+      validateItems(expected.args.items);
+      if (!sourcePaidClaim || sourcePaidClaim.booking_revision !== sourceRevision ||
+          sourcePaidClaim.fingerprint !== inputFingerprint(expected.args.items) ||
+          inputFingerprint(sourceRequest.args.items) !== sourcePaidClaim.fingerprint ||
+          canonicalJson({ ...sourceRequest, args: { ...sourceRequest.args, items: [] } }) !==
+            canonicalJson({ ...expected, args: { ...expected.args, items: [] } })) return { reason: "date_transfer_conflict" };
+    } catch { return { reason: "date_transfer_conflict" }; }
+  }
+  if (previous && phase === "prepare") return reply("prepared");
   const toClaim = (windows: StockOccupancyWindow[]): ClaimItem[] => windows.map(row => {
     const item_id = ctx.db.normalizeId("items", row.itemId);
     if (!item_id) throw Error("Invalid date transfer item");
@@ -363,7 +399,13 @@ export async function processDateStockTransfer(ctx: MutationCtx, args: {
     });
     return reply("prepared");
   }
-  for (const claim of [...duplicates, previous]) {
+  if (sourcePaidClaim && targetPaidRequest && paidClaimFingerprint) {
+    await ctx.db.patch(sourcePaidClaim._id, {
+      booking_revision: args.bookingRevision, fingerprint: paidClaimFingerprint, canonical_request: canonicalJson(targetPaidRequest),
+      items: proposed, updated_at: now,
+    });
+  }
+  for (const claim of [...duplicates.filter(claim => claim._id !== sourcePaidClaim?._id), previous]) {
     await ctx.db.patch(claim._id, { status: "converted", holds_stock: false, conversion_evidence: requestId, updated_at: now });
   }
   // The caller must write the destination mirror in this same Convex transaction.

@@ -474,9 +474,9 @@ export const upsertSiteBookingsBatch = internalMutation({
         const transfer = await processDateStockTransfer(ctx, {
           bookingId: b.id, bookingRevision: b.revision ?? 0, transfer: dateStockTransfer, original: mine,
           proposed: { site_item_windows, pickup_time: b.pickupTime || undefined, return_time: b.returnTime || undefined },
-          targetPayload,
+          targetPayload, paidPending: b.status === "pending_verification",
           sameRental: !!mine && existing.filter(row => row.account_slug === WEB_SLUG).length === 1 &&
-            b.status === "confirmed" && mine.booking_status === b.status && mine.status === status &&
+            (b.status === "confirmed" || b.status === "pending_verification") && mine.booking_status === b.status && mine.status === status &&
             b.stockReconciliation !== "needs_review" && b.stockApplicationReceipt === undefined &&
             mine.renter_name === fields.renter_name && mine.currency === fields.currency && mine.delivery_fee_gbp === fields.delivery_fee_gbp &&
             mine.pickup_method === pickupMethod && mine.return_method === returnMethod &&

@@ -59,7 +59,7 @@ const booking=(extra:any={})=>({id:'web-rental-1',revision:1,status:'confirmed',
 describe("website rental date stock transfer", () => {
   afterEach(() => vi.unstubAllEnvs());
 
-  async function transferFixture(status: "confirmed" | "active" = "confirmed", cash?: { receipt: unknown; timing: unknown }) {
+  async function transferFixture(status: "confirmed" | "active" | "pending_verification" = "confirmed", cash?: { receipt: unknown; timing: unknown }) {
     vi.stubEnv("DBCINEMA_DATE_STOCK_TRANSFER_ENABLED", "true");
     vi.stubEnv("DBCINEMA_SHARED_STOCK_ENABLED", "true");
     vi.stubEnv("SHARED_STOCK_AUTHORITY_EXPERIMENTAL", "true");
@@ -74,13 +74,23 @@ describe("website rental date stock transfer", () => {
       rmv2ItemId: itemId, start: w.start, end: w.end, qty: w.quantity,
       endExclusive: true, stockWindowVersion: 2, turnaroundBufferMinutes: 60,
     }];
-    const financial = cash ? { checkoutPaidAt: Date.UTC(2026, 9, 1), rentalRevenue: cash.receipt } : {};
+    const paidAt = Date.UTC(2026, 9, 1);
+    const paymentEvidence = { status: "succeeded", paymentIntentId: "pi_paid_date_transfer", paidAt };
+    const financial = status === "pending_verification" ? { checkoutPaidAt: paidAt, paymentEvidence } :
+      cash ? { checkoutPaidAt: paidAt, rentalRevenue: cash.receipt } : {};
     const original = booking({ ...financial, rentalCashTiming: cash?.timing, status, physicalReservations: physical(old), end: Date.UTC(2035, 0, 3) });
     const target = booking({ ...financial, status, revision: 2, start: Date.UTC(2035, 0, 2), end: Date.UTC(2035, 0, 4), physicalReservations: physical(next) });
+    const acquirePaid = (w: typeof old, revision: number) => invoke(sharedStockDispatch, ctx, { request: {
+      operation: "acquirePaidBooking", args: { requestId: `booking_${original.id}`, bookingId: original.id,
+        bookingRevision: revision, verificationState: "pending", paymentEvidence,
+        items: [{ itemId, start: w.start, returnAt: w.end - 3600000, quantity: w.quantity }],
+      },
+    } });
+    if (status === "pending_verification") expect(await acquirePaid(old, 1)).toMatchObject({ status: "confirmed", result: { holdsStock: true } });
     await invoke(upsertSiteBookingsBatch, ctx, { bookings: [original], reconcile: false });
     const send = async (target: any, reconcile = false) => (await invoke(upsertSiteBookingsBatch, ctx, { bookings: [target], reconcile })).receipts[0];
     const patch = (phase: string, extra: Record<string, unknown> = {}) => ({ ...target, dateStockTransfer: {
-      version: 1, phase, operationId: "whole-rental-2035-move", sourceRevision: 1, oldWindows: [old], newWindows: [next], ...extra,
+      version: status === "pending_verification" ? 2 : 1, phase, operationId: "whole-rental-2035-move", sourceRevision: 1, oldWindows: [old], newWindows: [next], ...extra,
     } });
     const claimRow = () => [...rows.values()].find(row => row.table === "dbcinema_shared_stock_claims" && row.operation === "dateStockTransfer");
     const siteRow = () => [...rows.values()].find(row => row.table === "reservations" && row.hygglo_order_id === original.id)!;
@@ -90,7 +100,7 @@ describe("website rental date stock transfer", () => {
     const release = (revision: number) => invoke(sharedStockDispatch, ctx, { request: { operation: "releaseBooking", args: {
       bookingId: original.id, bookingRevision: revision, eventId: `terminal-${revision}`, reason: "booking_returned",
     } } });
-    return { ctx, rows, itemId, old, next, original, target, send, patch, claimRow, siteRow, claim, release };
+    return { ctx, rows, itemId, old, next, original, target, send, patch, claimRow, siteRow, claim, release, acquirePaid };
   }
 
   it("holds the old allocation and only the positive destination delta until an exact commit", async () => {
@@ -195,6 +205,45 @@ describe("website rental date stock transfer", () => {
     expect(await f.send(f.patch("commit"))).toMatchObject({ outcome: "applied" });
     expect(await f.ctx.db.get(duplicateId)).toMatchObject({ holds_stock: false, status: "converted" });
     expect(await f.claim("old-paid-claim-consumed", Date.UTC(2035, 0, 1, 11), Date.UTC(2035, 0, 1, 13))).toMatchObject({ status: "confirmed" });
+  });
+
+  it("moves a paid pending claim atomically and preserves occupancy on commit replay", async () => {
+    const f = await transferFixture("pending_verification");
+    const paidClaim = () => [...f.rows.values()].find(row => row.operation === "acquirePaidBooking");
+    expect(await f.send(f.patch("prepare"))).toMatchObject({ outcome: "ignored", reason: "date_transfer_unavailable" });
+    vi.stubEnv("DBCINEMA_PAID_PENDING_DATE_TRANSFER_ENABLED", "true");
+    expect(await f.send({ ...f.patch("prepare"), paymentEvidence: { ...f.target.paymentEvidence, paymentIntentId: "pi_other" } }))
+      .toMatchObject({ outcome: "ignored", reason: "date_transfer_conflict" });
+    const prepared = await f.send(f.patch("prepare"));
+    expect(prepared).toMatchObject({ outcome: "date_transfer_prepared", dateStockTransferAcknowledgement: { version: 2 } });
+    expect(f.siteRow()).toMatchObject({ status: "pending_review", site_revision: 1 });
+    expect(paidClaim()).toMatchObject({ booking_revision: 1, holds_stock: true, status: "execution_started" });
+    expect(await f.claim("old-paid-pending", Date.UTC(2035, 0, 1, 11), Date.UTC(2035, 0, 1, 13))).toMatchObject({ status: "capacity_conflict" });
+    expect(await f.claim("new-paid-pending", Date.UTC(2035, 0, 4, 10), Date.UTC(2035, 0, 4, 12))).toMatchObject({ status: "capacity_conflict" });
+    const committed = await f.send(f.patch("commit"));
+    expect(committed).toMatchObject({ outcome: "applied", dateStockTransferAcknowledgement: { ...prepared.dateStockTransferAcknowledgement, state: "committed" } });
+    expect(f.siteRow()).toMatchObject({ status: "pending_review", site_revision: 2 });
+    expect(paidClaim()).toMatchObject({ booking_revision: 2, holds_stock: true, status: "execution_started",
+      fingerprint: committed.dateStockTransferAcknowledgement.paidClaimFingerprint,
+      items: [{ item_id: f.itemId, start: f.next.start, end: f.next.end, qty: 1 }],
+    });
+    expect(f.claimRow()).toMatchObject({ holds_stock: false, status: "converted" });
+    expect(await f.send(f.patch("commit"))).toMatchObject({ outcome: "unchanged", dateStockTransferAcknowledgement: committed.dateStockTransferAcknowledgement });
+    expect(await f.acquirePaid(f.old, 1)).toMatchObject({ status: "request_conflict" });
+    expect(await f.acquirePaid(f.next, 2)).toMatchObject({ status: "confirmed", result: { holdsStock: true, replayed: true } });
+    expect(await f.claim("old-window-released", Date.UTC(2035, 0, 1, 11), Date.UTC(2035, 0, 1, 13))).toMatchObject({ status: "confirmed" });
+    expect(await f.claim("new-window-held", Date.UTC(2035, 0, 4, 10), Date.UTC(2035, 0, 4, 12))).toMatchObject({ status: "capacity_conflict" });
+  });
+
+  it("aborts a paid pending move without changing the existing claim", async () => {
+    const f = await transferFixture("pending_verification");
+    vi.stubEnv("DBCINEMA_PAID_PENDING_DATE_TRANSFER_ENABLED", "true");
+    expect(await f.send(f.patch("prepare"))).toMatchObject({ outcome: "date_transfer_prepared" });
+    expect(await f.send(f.patch("abort"))).toMatchObject({ outcome: "date_transfer_aborted", appliedRevision: 1 });
+    expect(f.siteRow()).toMatchObject({ status: "pending_review", site_revision: 1 });
+    expect(await f.acquirePaid(f.old, 1)).toMatchObject({ status: "confirmed", result: { holdsStock: true } });
+    expect(await f.claim("source-still-held-after-abort", Date.UTC(2035, 0, 1, 11), Date.UTC(2035, 0, 1, 13))).toMatchObject({ status: "capacity_conflict" });
+    expect(await f.claim("target-released-after-abort", Date.UTC(2035, 0, 4, 10), Date.UTC(2035, 0, 4, 12))).toMatchObject({ status: "confirmed" });
   });
 
   it("preserves custody for active equipment when asked to move the entire booking", async () => {
