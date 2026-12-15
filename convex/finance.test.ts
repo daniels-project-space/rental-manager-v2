@@ -121,6 +121,19 @@ function rental(id: string, net: number, extra: any = {}) {
   };
 }
 describe("real finance registrations", () => {
+  it("includes website payment dates and verified cancellation proceeds in the correct finance month once", async () => {
+    const seed = { reservations: [
+      rental("website", 65, { account_slug: "dbcinema_web", status: "pending_review", booking_status: "pending_verification",
+        start_date: "2026-12-03", end_date: "2026-12-04", revenue_date: "2026-11-16", site_rental_revenue: { complete: true } }),
+      rental("review", 20, { account_slug: "dbcinema_web", status: "pending_review", booking_status: "pending_verification",
+        start_date: undefined, end_date: undefined, revenue_date: "2026-11-20", site_stock_review: true, site_rental_revenue: { complete: true } }),
+      rental("cancelled", 999, { status: "cancelled", is_obsolete: true, start_date: "2026-10-01", end_date: "2026-10-02",
+        cancellation_revenue_date: "2026-11-03", hygglo_cancellation_revenue: { invoiceId: "invoice", date: "2026-11-03", amountPence: 1880 } }),
+      rental("ordinary", 10, { start_date: "2026-11-01", end_date: "2026-11-02", pickup_date: "2026-11-01" }),
+    ] };
+    const { ctx } = database(seed);
+    expect((await invoke(overview, ctx, { month: "2026-11" })).source).toBe(11380);
+  });
   it("retains an owner-excluded invoice claim without allowing replay or recredit", async () => {
     const seed = { invoice_archive: [{ _id: "invoice", status: "ready", date: "2026-12-01", amounts: { currency: "GBP", revenue: 10000, lender_fee: 2000, compensation: 330000, payout: 338000 } }],
       insurance_claims: [{ _id: "claim", invoice_compensation_id: "invoice", account_slug: "leo", status: "settled",

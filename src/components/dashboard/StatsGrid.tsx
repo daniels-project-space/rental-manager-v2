@@ -22,7 +22,7 @@ import {
 import { api } from "../../../convex/_generated/api";
 import type { Id } from "../../../convex/_generated/dataModel";
 import { useConvexAuth, useQuery } from "convex/react";
-import StockReviewNotice from "./StockReviewNotice";
+import StockReviewNotice, { StockReviewCountNotice } from "./StockReviewNotice";
 import { makeFunctionReference } from "convex/server";
 import { useAccount } from "@/lib/account-context";
 import { useEditMode } from "@/lib/dashboard/edit-mode-context";
@@ -1028,6 +1028,7 @@ function StatsGridDetails() {
   return (
     <>
       {stockReviews && <StockReviewNotice rows={stockReviews.rows} hasMore={stockReviews.hasMore} />}
+      {!stockReviews && rentalHeadlines?.website_stock_review && <StockReviewCountNotice {...rentalHeadlines.website_stock_review} />}
       <CriticalAlerts
         conflicts={(rawData as any)?.conflicts ?? []}
         blacklist_alerts={(rawData as any)?.blacklist_alerts ?? []}

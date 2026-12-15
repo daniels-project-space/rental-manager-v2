@@ -710,6 +710,18 @@ it('keeps an orphan stock review visible and rejects older mirrors without inven
  expect([...rows.values()].filter(r=>r.table==='website_stock_review_alerts')).toHaveLength(0);
 });
 
+it('treats a stored cash receipt with reordered object keys as an unchanged replay',async()=>{
+ const {ctx,rows}=database();
+ const timing={version:1,currency:'GBP',dated:[{date:'2026-11-16',receivedPence:6500,refundedPence:0,count:1}],undated:{receivedPence:0,refundedPence:0,count:0}};
+ const fact={id:'review-replay',revision:5,status:'pending_verification',rentalRevenue:moneyReceipt(6500),rentalCashTiming:timing};
+ await invoke(upsertStockReviewFinancialBatch,ctx,{facts:[fact]});
+ const receipt=[...rows.values()].find(r=>r.table==='website_cash_receipts');
+ await ctx.db.patch(receipt._id,{timing:{dated:[{count:1,date:'2026-11-16',receivedPence:6500,refundedPence:0}],undated:{count:0,receivedPence:0,refundedPence:0}}});
+ ctx.scheduler.runAfter.mockClear();
+ expect(await invoke(upsertStockReviewFinancialBatch,ctx,{facts:[fact]})).toEqual({updated:0});
+ expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+});
+
 it('counts proven paid cash for a stale cancelled mirror without reactivating unconfirmed stock',async()=>{
  const {ctx,rows}=database();const source=booking({rentalRevenue:moneyReceipt(6500)});
  await invoke(upsertSiteBookingsBatch,ctx,{bookings:[source],reconcile:false});
