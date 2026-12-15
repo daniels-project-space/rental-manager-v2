@@ -596,6 +596,28 @@ describe("actual headline handler reuses confirmed pickup rows", () => {
     }
   });
 
+  it("excludes unpaid marketplace bookings consistently from both confirmed widgets", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-25T12:00:00Z"));
+    try {
+      const rental = (id: string, order_step: string, amount: number) => ({
+        _id: id, _creationTime: 1, hygglo_order_id: id, account_slug: "leo", status: "confirmed",
+        start_date: "2026-11-12", end_date: "2026-11-13", order_step, net_to_owner_gbp: amount, items: [],
+      });
+      const { ctx } = makeEmptyContext([
+        rental("paid", "BOOKED_AFTER_VERIFIED", 100), rental("approved", "APPROVED", 300),
+        rental("reserved", "FUNDS_RESERVED", 500),
+      ]);
+      const headline = await (getRentalHeadlineStats as any)._handler(ctx, { accountSlug: null });
+      const drawer = await (getStatsDrawerData as any)._handler(ctx, { accountSlug: null, _bypassMv: true });
+      expect(headline.monthly.confirmed_revenue).toBe(100);
+      expect(drawer.monthly.confirmed_revenue).toBe(100);
+      expect(drawer.confirmed.month_revenue).toBe(100);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("counts a credited insurance payout once in month confirmed revenue", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-25T12:00:00Z"));

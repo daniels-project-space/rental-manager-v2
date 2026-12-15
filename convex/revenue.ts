@@ -42,6 +42,23 @@ import {
   MISSED_UNMATCHED_COLOR,
 } from "./mv/missed_denied_compute";
 
+/** Bounded list of provider earnings that require invoice reconciliation. */
+export const earningsNeedingReview = query({
+  args: { accountSlug: v.union(v.string(), v.null()) },
+  handler: async (ctx, { accountSlug }) => {
+    const records = accountSlug
+      ? await ctx.db.query("reservations").withIndex("by_hygglo_income_review", q =>
+          q.eq("hygglo_income_review", true).eq("account_slug", accountSlug)).take(51)
+      : await ctx.db.query("reservations").withIndex("by_hygglo_income_review", q =>
+          q.eq("hygglo_income_review", true)).take(51);
+    return { truncated: records.length > 50, records: records.slice(0, 50).map(r => ({
+      id: r._id, order: r.hygglo_order_id, account: r.account_slug,
+      month: revenueDate(r)?.slice(0, 7), reported: r.hygglo_reported_income_gbp,
+      currentlyCounted: r.net_to_owner_gbp,
+    })) };
+  },
+});
+
 // `isOwnerDeniedLike` moved to ./mv/missed_denied_compute (imported above) so the
 // single-pass compute and revenue.ts drill-downs share ONE definition.
 
@@ -250,6 +267,7 @@ export const getLifetimeByMonth = query({
         .withIndex("by_account", (q) => q.eq("account", accountKey))
         .first();
       if (cached?.payload?.accountBreakdownVersion === 4 &&
+          cached.payload.realisedHistoryVersion === 1 &&
           ((accountSlug && accountSlug !== "dbcinema_web") || cached.payload.websiteCashVersion === 1)) return cached.payload;
     }
     // AI Boost parameters from settings (no hardcoded fallback — settings row is seeded)
@@ -339,6 +357,7 @@ export const getLifetimeByMonth = query({
     if (!firstMonth) {
       return {
         accountBreakdownVersion: 4,
+        realisedHistoryVersion: 1,
         websiteCashVersion: 1,
         websiteCash,
         months: [],
@@ -412,6 +431,28 @@ export const getLifetimeByMonth = query({
     // Shared with dashboard.getStatsDrawerData via dedupByLogicalRental.
     const dedupedFiltered = dedupByLogicalRental(filtered as any) as typeof filtered;
 
+    // Historical bars use the same eligibility and deduplication contract as
+    // Month Confirmed. Group first so each month is evaluated independently.
+    const historicalRows = new Map<string, typeof filtered>();
+    for (const res of filtered) {
+      const month = revenueDate(res)?.slice(0, 7);
+      if (!month || month >= currentMonth) continue;
+      const rows = historicalRows.get(month) ?? [];
+      rows.push(res);
+      historicalRows.set(month, rows);
+    }
+    const historicalRentals = new Map<string, typeof filtered>();
+    for (const [month, rows] of historicalRows) {
+      const rentals = realisedMonthRevenue(rows, month).rentals;
+      historicalRentals.set(month, rentals);
+      for (const res of rentals) {
+        const slug = res.account_slug ?? "dbcinema";
+        const amounts = slug === "leo" ? leoGross : slug === "dbcinema_web" ? webGross :
+          slug === "diogo" ? diogoGross : dbGross;
+        amounts.set(month, r2((amounts.get(month) ?? 0) + (res.net_to_owner_gbp ?? 0)));
+      }
+    }
+
     for (const res of dedupedFiltered) {
       const dateStr = revenueDate(res as any);
       if (!dateStr) continue;
@@ -424,7 +465,6 @@ export const getLifetimeByMonth = query({
       // revenue. Standardised on canonical isPendingVerification (R2, 2026-05-22).
       const isPending = isPendingVerification(res as any) && !paidWebsiteRevenue;
       const amount = res.net_to_owner_gbp ?? 0;
-      const slug = res.account_slug ?? "dbcinema";
       const isFutureRes = dateStr.slice(0, 7) > currentMonth;
 
       // Pending bucket = ALL currently-pending verifications (regardless of
@@ -458,24 +498,7 @@ export const getLifetimeByMonth = query({
         continue;
       }
 
-      const key = dateStr.slice(0, 7);
-      // CURRENT-MONTH bar is computed below from `realisedMonthRevenue`
-      // (single source of truth — same helper backs the Month Confirmed
-      // tile). Skip the live month here so this loop only fills
-      // HISTORICAL bars (key < currentMonth), where we deliberately keep
-      // the legacy loose predicate because v1-migrated rows lack
-      // confirmed-status semantics and a strict filter would zero them
-      // out incorrectly.
-      if (key === currentMonth) continue;
-      if (slug === "leo") {
-        leoGross.set(key, r2((leoGross.get(key) ?? 0) + amount));
-      } else if (slug === "dbcinema_web") {
-        webGross.set(key, r2((webGross.get(key) ?? 0) + amount));
-      } else if (slug === "diogo") {
-        diogoGross.set(key, r2((diogoGross.get(key) ?? 0) + amount));
-      } else {
-        dbGross.set(key, r2((dbGross.get(key) ?? 0) + amount));
-      }
+      // Past and current months are calculated by realisedMonthRevenue.
     }
 
     // ── CURRENT-MONTH per-slug buckets — single source of truth ──────
@@ -724,15 +747,11 @@ export const getLifetimeByMonth = query({
       const monthTotal = dbOrganic + webOrganic + leoOrganic + diogoOrganic + danielOrganic + vertusOrganic + damageClaims + bookedNextVal;
       if (!isFuture) cumulative = r2(cumulative + monthTotal);
 
-      const count = !isFuture
-        ? dedupedFiltered.filter((r) => {
-            const d = revenueDate(r as any);
-            if (!d || d.slice(0, 7) !== mo) return false;
-            const paidWebsiteRevenue = isPaidWebsiteRevenue(r as any) && !!r.revenue_date;
-            if (!paidWebsiteRevenue && (r.is_obsolete || r.status === "cancelled" || r.status === "declined" || isPendingVerification(r as any))) return false;
-            return (r.gross_paid_gbp ?? 0) > 0 || (r.net_to_owner_gbp ?? 0) > 0;
-          }).length
-        : 0;
+      const countedRentals = mo === currentMonth
+        ? realisedMonthRevenue(filtered, mo).rentals
+        : historicalRentals.get(mo) ?? [];
+      const count = isFuture ? 0 : countedRentals.filter(r =>
+        (r.gross_paid_gbp ?? 0) > 0 || (r.net_to_owner_gbp ?? 0) > 0).length;
 
       rows.push({
         month: mo,
@@ -815,10 +834,35 @@ export const getLifetimeByMonth = query({
     });
     const currentMonthTarget = currentProjection.target;
 
+    // Keep a compact explanation of recent published figures so the next
+    // refresh can identify which rentals or claims changed. Only publish a
+    // source snapshot when it reconciles to the displayed total, since old
+    // imported aggregates can override individual reservation rows.
+    const sourceSnapshots = [currentMonth, ...previousMonthKeys(currentMonth)].flatMap(month => {
+      const monthRow = rows.find(row => row.month === month);
+      if (!monthRow) return [];
+      const rentals = realisedMonthRevenue(filtered, month).rentals.map(r => ({
+        id: String(r._id), kind: "rental" as const, account: r.account_slug,
+        reference: r.hygglo_order_id ?? String(r._id),
+        date: revenueDate(r), amountPence: Math.round((r.net_to_owner_gbp ?? 0) * 100),
+      }));
+      const claims = allClaims.filter(c => c.credited_to_month === month && c.payout_amount_gbp &&
+        (!accountSlug || c.account_slug === accountSlug)).map(c => ({
+          id: String(c._id), kind: "claim" as const, account: c.account_slug,
+          reference: String(c._id),
+          date: c.credited_to_month, amountPence: Math.round(c.payout_amount_gbp! * 100),
+        }));
+      const sources = [...rentals, ...claims];
+      return sources.reduce((sum, source) => sum + source.amountPence, 0) === Math.round(monthRow.revenue * 100)
+        ? [{ month, sources }] : [];
+    });
+
     return {
       accountBreakdownVersion: 4,
+      realisedHistoryVersion: 1,
       websiteCashVersion: 1,
       websiteCash,
+      sourceSnapshots,
       months: rows,
       totalRevenue,
       avgMonthly,

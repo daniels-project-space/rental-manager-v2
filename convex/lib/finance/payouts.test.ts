@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { allocate, balances, pence } from "./payouts";
-import { invoiceAmounts } from "./invoices";
+import { invoiceAmounts, invoiceRentalNetPence } from "./invoices";
+import { resolveHyggloRentalEarnings } from "./hygglo_earnings";
 describe("partner allocations", () => {
   it("does not create debt from unequal withdrawals within allowances", () => {
     const b = balances(allocate(200000, 5000), [
@@ -76,5 +77,25 @@ describe("invoice amounts", () => {
         "GBP\nOrder value incl. VAT 60.00\nOrder value incl. VAT 70.00",
       ).amounts.revenue,
     ).toBeUndefined();
+  });
+  it("separates compensation from the rental and checks the whole payout", () => {
+    const text = "Hygglo Ltd\nCompensation from Hygglo 3,300.00\nOrder value incl. VAT 50.00\nCommission incl. VAT -10.00\nCompensation from Hygglo 3,300.00\nNet payout 3,340.00";
+    const parsed = invoiceAmounts(text);
+    expect(parsed).toEqual({ amounts: { revenue: 5000, lender_fee: 1000, compensation: 330000, payout: 334000, currency: "GBP" }, verified: true });
+    const invoice = { status: "ready", amounts: parsed.amounts };
+    expect(invoiceRentalNetPence(invoice)).toBe(4000);
+    expect(resolveHyggloRentalEarnings(3340, 62.5, { net: 33.4 }, invoice)).toEqual({ net: 40, review: undefined, reported: 3340 });
+    expect(invoiceAmounts(text.replace("Net payout 3,340.00", "Net payout 3,341.00")).verified).toBe(false);
+    expect(invoiceAmounts(text.replace("Compensation from Hygglo 3,300.00\nNet", "Compensation from Hygglo 3,301.00\nNet")).verified).toBe(false);
+  });
+  it("does not guess pence when an invoice is missing, unverified, or describes another payout", () => {
+    const previous = { net: 33.4 };
+    const amounts = { revenue: 5000, lender_fee: 1000, compensation: 330000, payout: 334000, currency: "GBP" };
+    const expected = { net: 33.4, review: true, reported: 3340 };
+    expect(resolveHyggloRentalEarnings(3340, 62.5, previous)).toEqual(expected);
+    expect(resolveHyggloRentalEarnings(3340, 62.5, previous, { status: "review", amounts })).toEqual(expected);
+    expect(resolveHyggloRentalEarnings(3341, 62.5, previous, { status: "ready", amounts })).toEqual({ ...expected, reported: 3341 });
+    expect(resolveHyggloRentalEarnings(40, 62.5, previous)).toEqual({ net: 40, review: undefined, reported: undefined });
+    expect(resolveHyggloRentalEarnings(undefined, 62.5, expected)).toEqual(expected);
   });
 });

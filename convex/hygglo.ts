@@ -1,4 +1,6 @@
 import { quickReplyProof } from "./lib/quick_reply_proof";
+import { resolveHyggloRentalEarnings } from "./lib/finance/hygglo_earnings";
+import { monthRevenueChanged } from "./lib/reservations/monthRevenue";
 
 import { insertRevenueReservation, patchRevenueReservation } from "./lib/reservation_revenue";
 import { readLatestReservationActivity } from "./lib/reservation_activity_queries";
@@ -658,31 +660,6 @@ async function scheduleShortNameDerivation(
   }
 }
 
-/**
- * Hygglo normally sends lender earnings in GBP, but some order payloads encode
- * this amount in minor units while totalPrice remains in major units. Since an
- * owner's earnings cannot exceed the booking gross, normalize the clear
- * pence-shaped case and discard any remaining impossible value so revenue
- * falls back to the canonical owner share instead of being overstated.
- */
-function normalizeNetToOwnerGbp(
-  net: number | undefined,
-  gross: number | undefined,
-  orderId: string,
-): number | undefined {
-  if (net === undefined || !Number.isFinite(net)) return undefined;
-  if (gross === undefined || !Number.isFinite(gross) || gross <= 0 || net <= gross) return net;
-
-  const minorUnitValue = Math.round((net / 100) * 100) / 100;
-  if (Number.isInteger(net) && minorUnitValue > 0 && minorUnitValue <= gross) {
-    console.warn(`[hygglo] normalized lender earnings for ${orderId} from minor units: ${net} → £${minorUnitValue.toFixed(2)}`);
-    return minorUnitValue;
-  }
-
-  console.warn(`[hygglo] ignored lender earnings above gross for ${orderId}: net=${net}, gross=${gross}`);
-  return undefined;
-}
-
 // Shared arg shape for both the singleton and batch reservation upsert mutations.
 const upsertOrderArgsFields = {
   account_slug: v.string(),
@@ -952,18 +929,24 @@ async function upsertOrderImpl(
   args: UpsertOrderArgs,
 ): Promise<UpsertImplResult> {
   if (Array.isArray(args.order?.steps)) args = {...args,...quickReplyProof(args.order)};
-  args = {
-    ...args,
-    net_to_owner_gbp: normalizeNetToOwnerGbp(
-      args.net_to_owner_gbp,
-      args.gross_paid_gbp,
-      args.hygglo_order_id,
-    ),
-  };
   const existing = await ctx.db
     .query("reservations")
     .withIndex("by_hygglo_order_id", (q) => q.eq("hygglo_order_id", args.hygglo_order_id))
     .first();
+
+  const reported = args.net_to_owner_gbp;
+  const gross = args.gross_paid_gbp;
+  const needsInvoice = reported !== undefined && gross !== undefined &&
+    Number.isFinite(reported) && Number.isFinite(gross) && reported > gross;
+  const invoice = needsInvoice ? await ctx.db.query("invoice_archive")
+    .withIndex("by_source", q => q.eq("account_slug", args.account_slug).eq("source_id", args.hygglo_order_id))
+    .unique() : null;
+  const earnings = resolveHyggloRentalEarnings(reported, gross, {
+    net: existing?.net_to_owner_gbp,
+    review: existing?.hygglo_income_review,
+    reported: existing?.hygglo_reported_income_gbp,
+  }, invoice);
+  args = { ...args, net_to_owner_gbp: earnings.net };
 
   const now = Date.now();
 
@@ -1039,6 +1022,8 @@ async function upsertOrderImpl(
     end_date: args.end_date,
     gross_paid_gbp: args.gross_paid_gbp,
     net_to_owner_gbp: args.net_to_owner_gbp,
+    hygglo_income_review: earnings.review,
+    hygglo_reported_income_gbp: earnings.reported,
     currency: args.currency,
     // Project to the minimal shape `reservations.items[]` is meant to store.
     // Rich Hygglo metadata (image, type, product_id, slug) lives in
@@ -1090,24 +1075,35 @@ async function upsertOrderImpl(
       const diff = incomingNet - storedNet;
       const isMaterialIncrease =
         diff >= 10 || (storedNet > 0 && diff / storedNet >= 0.1);
-      if (!isMaterialIncrease) return { action: "skipped", bankItems: [] };
+      const verifiedInvoiceCorrection = needsInvoice && !earnings.review && earnings.net !== undefined && earnings.net !== storedNet;
+      const reviewChanged = existing.hygglo_income_review !== earnings.review ||
+        existing.hygglo_reported_income_gbp !== earnings.reported;
+      if (!isMaterialIncrease && !verifiedInvoiceCorrection && !reviewChanged) return { action: "skipped", bankItems: [] };
+      const afterV1 = { ...existing,
+        ...(isMaterialIncrease || verifiedInvoiceCorrection ? { net_to_owner_gbp: incomingNet } : {}),
+        ...(args.gross_paid_gbp !== undefined ? { gross_paid_gbp: args.gross_paid_gbp } : {}),
+      };
+      const revenueRealized = monthRevenueChanged(existing, afterV1);
       await patchRevenueReservation(ctx, existing._id, {
-        net_to_owner_gbp: incomingNet,
+        ...(isMaterialIncrease || verifiedInvoiceCorrection ? { net_to_owner_gbp: incomingNet } : {}),
+        hygglo_income_review: earnings.review,
+        hygglo_reported_income_gbp: earnings.reported,
         ...(args.gross_paid_gbp !== undefined && {
           gross_paid_gbp: args.gross_paid_gbp,
         }),
       });
-      console.info(
+      if (isMaterialIncrease || verifiedInvoiceCorrection) console.info(
         `[hygglo] v1_rental_id ${existing.v1_rental_id}: net corrected £${storedNet.toFixed(2)} → £${incomingNet.toFixed(2)}`,
       );
       return {
         action: "updated",
         bankItems: [],
+        ...(revenueRealized && { revenueRealized: true }),
         earningsChange: {
           before: getEarningsContribution(existing),
           after: getEarningsContribution({
             ...existing,
-            net_to_owner_gbp: incomingNet,
+            net_to_owner_gbp: isMaterialIncrease || verifiedInvoiceCorrection ? incomingNet : existing.net_to_owner_gbp,
             ...(args.gross_paid_gbp !== undefined && { gross_paid_gbp: args.gross_paid_gbp }),
           }),
         },
@@ -1155,7 +1151,9 @@ async function upsertOrderImpl(
         `[hygglo] Step regression skipped for order ${args.hygglo_order_id}: ` +
           `stored="${storedStep}" incoming="${incomingStep}"`
       );
-      await patchRevenueReservation(ctx, existing._id, { ...baseFields, ...(preserveLocalCompletion ? { status: "completed" as const } : {}), ...obsoleteFields, ...preservedTerminalFields });
+      const regressionPatch = { ...baseFields, ...(preserveLocalCompletion ? { status: "completed" as const } : {}), ...obsoleteFields, ...preservedTerminalFields };
+      const revenueRealized = monthRevenueChanged(existing, { ...existing, ...regressionPatch });
+      await patchRevenueReservation(ctx, existing._id, regressionPatch);
       const hintsRegression = buildImageHintsFromHyggloItems(args.items, photos_urls, now);
       const hyggloItemsRegression = buildHyggloItems(args.items);
       await patchRevenueReservation(ctx, existing._id, { image_hints: hintsRegression, hygglo_items: hyggloItemsRegression });
@@ -1164,6 +1162,7 @@ async function upsertOrderImpl(
       return {
         action: "updated",
         bankItems: hyggloItemsRegression,
+        ...(revenueRealized && { revenueRealized: true }),
         earningsChange: {
           before: getEarningsContribution(existing),
           after: getEarningsContribution({
@@ -1243,6 +1242,9 @@ async function upsertOrderImpl(
     const datesChanged =
       existing.start_date !== args.start_date || existing.end_date !== args.end_date;
 
+    const newRevenueRow = { ...existing, ...baseFields, status: finalStatus, ...stepPatch, ...obsoleteFields,
+      ...(clearObsolete && { is_obsolete: false }) };
+    const revenueRealized = monthRevenueChanged(existing, newRevenueRow);
     await patchRevenueReservation(ctx, existing._id, {
       ...baseFields,
       status: finalStatus,
@@ -1330,8 +1332,7 @@ async function upsertOrderImpl(
       // obsolete transitions (both directions) and pickup-step crossings.
       transitionedToObsolete: transitionedToObsolete || transitionedFromObsolete || pickupStateChanged,
       ...(notifyUpdate.length > 0 && { notify: notifyUpdate }),
-      // Realised revenue changed iff the picked-up state flipped (either way).
-      ...(pickupStateChanged && { revenueRealized: true }),
+      ...(revenueRealized && { revenueRealized: true }),
       earningsChange: {
         before: getEarningsContribution(existing),
         after: getEarningsContribution({

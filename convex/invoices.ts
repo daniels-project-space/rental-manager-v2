@@ -9,6 +9,48 @@ import {
 } from "./owner_functions";
 import { internal } from "./_generated/api";
 import { patchInvoice, readInvoiceGroups, recordInvoiceStats } from "./lib/invoice_stats";
+import { invoiceRentalNetPence } from "./lib/finance/invoices";
+import { patchRevenueReservation } from "./lib/reservation_revenue";
+import { applyReservationEarningsChanges, getEarningsContribution } from "./mv/earnings_by_period";
+import type { Doc } from "./_generated/dataModel";
+import type { MutationCtx } from "./_generated/server";
+
+const amountsValidator = v.object({
+  revenue: v.optional(v.number()), lender_fee: v.optional(v.number()),
+  renter_fee: v.optional(v.number()), payout: v.optional(v.number()),
+  compensation: v.optional(v.number()), currency: v.string(),
+});
+
+async function reconcileCompensatedRental(ctx: MutationCtx, row: Doc<"invoice_archive">, amounts: NonNullable<Doc<"invoice_archive">["amounts"]>) {
+  if ((amounts.compensation ?? 0) <= 0) return;
+  const rentalPence = invoiceRentalNetPence({ status: "ready", amounts });
+  if (rentalPence === undefined) throw Error("Compensation invoice did not reconcile");
+  const rows = await ctx.db.query("reservations")
+    .withIndex("by_hygglo_order_id", q => q.eq("hygglo_order_id", row.source_id)).collect();
+  const changes = [];
+  for (const reservation of rows) {
+    if (reservation.account_slug !== row.account_slug || reservation.is_obsolete ||
+        !["confirmed", "completed"].includes(reservation.status)) continue;
+    const net = rentalPence / 100;
+    if (reservation.net_to_owner_gbp === net && !reservation.hygglo_income_review) continue;
+    const patch = { net_to_owner_gbp: net, hygglo_income_review: undefined };
+    const previousNet = reservation.net_to_owner_gbp;
+    const before = getEarningsContribution(reservation);
+    const after = getEarningsContribution({ ...reservation, ...patch });
+    await patchRevenueReservation(ctx, reservation._id, patch);
+    await ctx.db.insert("audit_log", {
+      table_name: "reservations", actor: "invoice_reconciliation", op: "update", count: 1,
+      source_file: "invoices.reconcileCompensatedRental",
+      note: `Order ${row.source_id} rental earnings ${previousNet ?? "unknown"} → ${net} GBP from invoice ${row._id}`,
+      ts: Date.now(),
+    });
+    changes.push({ before, after });
+  }
+  if (changes.length) {
+    await applyReservationEarningsChanges(ctx, changes);
+    await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.refresh, {});
+  }
+}
 export const list = query({
   args: { paginationOpts: paginationOptsValidator },
   handler: async (ctx, args) => {
@@ -219,13 +261,7 @@ export const finish = internalMutation({
     sha: v.string(),
     verified: v.boolean(),
     error: v.optional(v.string()),
-    amounts: v.object({
-      revenue: v.optional(v.number()),
-      lender_fee: v.optional(v.number()),
-      renter_fee: v.optional(v.number()),
-      payout: v.optional(v.number()),
-      currency: v.string(),
-    }),
+    amounts: amountsValidator,
   },
   handler: async (ctx, args) => {
     const row = await ctx.db.get(args.id);
@@ -250,6 +286,36 @@ export const finish = internalMutation({
       lease_until: 0,
       updated_at: Date.now(),
     });
+    if (args.verified) await reconcileCompensatedRental(ctx, row, args.amounts);
+  },
+});
+
+/** Read the immutable archived text pointer for an explicitly targeted reparse. */
+export const archivedCompensationSource = internalQuery({
+  args: { id: v.id("invoice_archive") },
+  handler: async (ctx, { id }) => {
+    const row = await ctx.db.get(id);
+    if (!row?.text_id || !row.sha256 || row.status === "downloading") return null;
+    return { textId: row.text_id, sha: row.sha256 };
+  },
+});
+
+/** Compare the archive identity again so a delayed reparse cannot overwrite a newer invoice. */
+export const reconcileArchivedCompensation = internalMutation({
+  args: { id: v.id("invoice_archive"), textId: v.id("_storage"), sha: v.string(), amounts: amountsValidator },
+  handler: async (ctx, args) => {
+    const row = await ctx.db.get(args.id);
+    if (!row || row.status === "downloading" || row.text_id !== args.textId || row.sha256 !== args.sha) {
+      return { applied: false };
+    }
+    if ((args.amounts.compensation ?? 0) <= 0 || invoiceRentalNetPence({ status: "ready", amounts: args.amounts }) === undefined) {
+      throw Error("Archived compensation invoice did not reconcile");
+    }
+    if (row.status !== "ready" || JSON.stringify(row.amounts) !== JSON.stringify(args.amounts)) {
+      await patchInvoice(ctx, row._id, { status: "ready", amounts: args.amounts, error: undefined, updated_at: Date.now() });
+    }
+    await reconcileCompensatedRental(ctx, row, args.amounts);
+    return { applied: true };
   },
 });
 export const fail = internalMutation({

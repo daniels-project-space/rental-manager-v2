@@ -25,7 +25,7 @@
  * If you find yourself wanting to "tweak the predicate for X", add the
  * tweak HERE so all consumers stay aligned. Do NOT branch the predicate.
  *
- * Filter chain (mirrors the Month Confirmed tile, which is the source of
+ * Filter chain for the Month Confirmed tile and lifetime history (source of
  * truth per Daniel):
  *   1. !is_obsolete
  *   2. account_slug === slug      (when slug is provided)
@@ -35,13 +35,11 @@
  *        (which rejects "completed"). A finished rental still counts toward
  *        "Month Confirmed" revenue (v1 parity). Returned-and-completed rows
  *        in the live month account for ~£800 that strict-confirmed dropped.
- *   5. dedupByLogicalRental — collapse duplicate poll rows (Hygglo order id
+ *   5. paid order step, or confirmed/completed when the legacy step is absent
+ *   6. dedupByLogicalRental — collapse duplicate poll rows (Hygglo order id
  *      collisions, v1+Hygglo overlap). Keeps highest net_to_owner_gbp.
  *
- * Historical-month buckets in `getLifetimeByMonth` keep their legacy loose
- * predicate (status-blacklist) — v1-migrated rows lack confirmed-status
- * semantics and a strict filter would zero them out incorrectly. This helper
- * is for the LIVE month only.
+ * Paid website receipts follow the separate website cash contract below.
  */
 
 import { previousMonthKeys, trailingBaseline } from "../month_projection";
@@ -50,6 +48,7 @@ import {
   type ReservationRow,
   dedupByLogicalRental,
   effectiveDate,
+  isPaidWithV1Legacy,
   isPaidWebsiteRevenue,
   netOf,
   revenueDate,
@@ -66,7 +65,15 @@ export function isRealisedMonthRow(r: ReservationRow): boolean {
   if (isPaidWebsiteRevenue(r) && r.revenue_date) return !!r.start_date && !!r.end_date;
   if (r.status !== "confirmed" && r.status !== "completed") return false;
   if (!r.start_date || !r.end_date) return false;
-  return true;
+  return isPaidWithV1Legacy(r);
+}
+
+/** Whether a booking update can change the monthly or booked revenue chart. */
+export function monthRevenueChanged(before: ReservationRow, after: ReservationRow): boolean {
+  const contribution = (r: ReservationRow) => isRealisedMonthRow(r) ? {
+    account: r.account_slug, date: revenueDate(r), net: netOf(r),
+  } : null;
+  return JSON.stringify(contribution(before)) !== JSON.stringify(contribution(after));
 }
 
 export interface RealisedMonthRevenue<T extends ReservationRow> {

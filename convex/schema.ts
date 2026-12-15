@@ -55,7 +55,7 @@ const operationalSchema = defineSchema({
     pdf_id: v.optional(v.id("_storage")), text_id: v.optional(v.id("_storage")), sha256: v.optional(v.string()),
     text: v.optional(v.string()), amounts: v.optional(v.object({
       revenue: v.optional(v.number()), lender_fee: v.optional(v.number()), renter_fee: v.optional(v.number()),
-      payout: v.optional(v.number()), currency: v.string(),
+      payout: v.optional(v.number()), compensation: v.optional(v.number()), currency: v.string(),
     })), error: v.optional(v.string()), created_at: v.number(), updated_at: v.number(),
   }).index("by_source", ["account_slug", "source_id"]).index("by_status_retry", ["status", "next_retry"])
     .index("by_date", ["date"]),
@@ -581,6 +581,8 @@ const operationalSchema = defineSchema({
     duration_days: v.optional(v.number()),
     gross_paid_gbp: v.optional(v.number()),
     net_to_owner_gbp: v.optional(v.number()),
+    hygglo_income_review: v.optional(v.boolean()),
+    hygglo_reported_income_gbp: v.optional(v.number()),
     site_rental_revenue: v.optional(v.union(
       v.object({ version: v.literal(1), currency: v.literal("GBP"), complete: v.literal(false) }),
       v.object({ version: v.literal(1), currency: v.literal("GBP"), complete: v.literal(true), cashPence: v.number(), creditPence: v.number() }),
@@ -865,6 +867,7 @@ const operationalSchema = defineSchema({
     .index("by_pickup_date", ["pickup_date"])
     .index("by_v1_rental_id", ["v1_rental_id"])
     .index("by_hygglo_order_id", ["hygglo_order_id"])
+    .index("by_hygglo_income_review", ["hygglo_income_review", "account_slug"])
     // Reply Inbox (2026-06-22): cheap lookup of pending REQUESTs awaiting the
     // owner's approve/decline, so the queue can always surface them.
     .index("by_order_step", ["order_step"])
@@ -1723,6 +1726,20 @@ const operationalSchema = defineSchema({
     generatedAt: v.number(),
     payload: v.any(),                     // full getLifetimeByMonth response
   }).index("by_account", ["account"]),
+
+  lifetime_revenue_revisions: defineTable({
+    account: v.string(),
+    month: v.string(),
+    generatedAt: v.number(),
+    before: v.object({ revenuePence: v.number(), claimsPence: v.number(), byAccountPence: v.any(), count: v.number() }),
+    after: v.object({ revenuePence: v.number(), claimsPence: v.number(), byAccountPence: v.any(), count: v.number() }),
+    calculationChanged: v.boolean(),
+    sourceChanges: v.optional(v.array(v.object({
+      kind: v.union(v.literal("rental"), v.literal("claim")), reference: v.string(), account: v.optional(v.string()),
+      beforePence: v.union(v.number(), v.null()), afterPence: v.union(v.number(), v.null()),
+      beforeDate: v.optional(v.string()), afterDate: v.optional(v.string()),
+    }))),
+  }).index("by_account_time", ["account", "generatedAt"]),
 
   mv_investment_scorecard: defineTable({
     account: v.string(),

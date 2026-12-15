@@ -228,6 +228,7 @@ function InvoiceArchiveContent() {
                   {r.amounts.renter_fee === undefined
                     ? "unknown"
                     : money(r.amounts.renter_fee)}{" "}
+                  {r.amounts.compensation !== undefined && <>· compensation {money(r.amounts.compensation)} </>}
                   · payout{" "}
                   {r.amounts.payout === undefined
                     ? "unknown"

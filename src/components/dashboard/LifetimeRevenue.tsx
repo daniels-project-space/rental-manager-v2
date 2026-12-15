@@ -11,6 +11,7 @@ import {
 import { applyCurrentAccountRevenue, reportForMonth } from "@/lib/revenue/account-breakdown";
 import { accountAccent, accountLabel } from "@/lib/account-theme";
 import { useMemo, useState } from "react";
+import { usePaginatedQuery } from "convex/react";
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -53,6 +54,45 @@ type WebsiteCashBreakdown = {
 
 const cashFormat = new Intl.NumberFormat("en-GB", { style: "currency", currency: "GBP" });
 const cashPounds = (pence: number) => cashFormat.format(pence / 100);
+
+type RevenueRevision = {
+  _id: string;
+  month: string;
+  generatedAt: number;
+  before: { revenuePence: number; claimsPence: number };
+  after: { revenuePence: number; claimsPence: number };
+  calculationChanged: boolean;
+  sourceChanges?: Array<{ kind: "rental" | "claim"; reference: string; account?: string; beforePence: number | null; afterPence: number | null }>;
+};
+
+function RevenueRevisionDetails({ revisions, canLoadMore, loadMore }: { revisions: RevenueRevision[]; canLoadMore: boolean; loadMore: () => void }) {
+  if (!revisions.length) return null;
+  return <details className="relative my-3 rounded-xl border border-white/10 bg-white/[.04] text-xs text-[#b8bdcb]">
+    <summary className="cursor-pointer rounded-xl px-3 py-2.5 font-medium text-[#e4e6eb]">
+      Recent revenue changes
+    </summary>
+    <div className="max-h-64 overflow-auto border-t border-white/10 px-3 py-2.5">
+      <p className="mb-2">Totals reflect current booking and claim records. Changes are recorded when the chart refreshes.</p>
+      {revisions.map(revision => <div key={revision._id} className="border-t border-white/5 py-2">
+        <div className="font-medium text-[#e4e6eb]">
+          {fmtMonth(revision.month)} · {cashPounds(revision.before.revenuePence)} → {cashPounds(revision.after.revenuePence)}
+        </div>
+        <div>
+          {new Date(revision.generatedAt).toLocaleString("en-GB", { timeZone: "UTC" })} UTC
+          {revision.calculationChanged ? " · Calculation version changed" : " · Source totals changed"}
+          {revision.before.claimsPence !== revision.after.claimsPence &&
+            ` · Claims ${cashPounds(revision.before.claimsPence)} → ${cashPounds(revision.after.claimsPence)}`}
+        </div>
+        {revision.sourceChanges?.slice(0, 10).map((change, index) => <div key={`${change.kind}-${change.reference}-${index}`} className="mt-1 text-[#b8bdcb]">
+          {change.kind === "claim" ? "Claim" : "Rental"} {change.reference}{change.account ? ` · ${change.account}` : ""}
+          {` · ${change.beforePence === null ? "not counted" : cashPounds(change.beforePence)} → ${change.afterPence === null ? "not counted" : cashPounds(change.afterPence)}`}
+        </div>)}
+        {(revision.sourceChanges?.length ?? 0) > 10 && <div>More records changed in this refresh.</div>}
+      </div>)}
+      {canLoadMore && <button className="mt-2 underline" onClick={loadMore}>Show older changes</button>}
+    </div>
+  </details>;
+}
 
 function WebsiteCashDetails({ data }: { data: WebsiteCashBreakdown }) {
   if (!data.months.length && !data.undated.count && !data.legacyUndatedCashPence) return null;
@@ -133,6 +173,8 @@ export function LifetimeRevenue() {
   const raw = useStableQuery(api.revenue.getLifetimeByMonth, { accountSlug: activeAccountSlug }) as
     | { months: RawRow[]; forecast: RawRow[]; currentMonth?: string; currentMonthTarget?: number; websiteCash?: WebsiteCashBreakdown | null; [k: string]: unknown }
     | undefined;
+  const revisions = usePaginatedQuery(api.mv.lifetime_revenue.getRevisions, { account: activeAccountSlug ?? "all" }, { initialNumItems: 25 });
+  const earningsReview = useStableQuery(api.revenue.earningsNeedingReview, { accountSlug: activeAccountSlug });
   // The hourly stats and daily chart can be refreshed on different sides of
   // midnight. Only overlay figures for the chart's own reporting month.
   const stats = useStableQuery(api.dashboard.getStatsDrawerData, { accountSlug: activeAccountSlug });
@@ -322,7 +364,17 @@ export function LifetimeRevenue() {
         />
 
         <CardHeader title="Lifetime Revenue" />
+        {earningsReview && earningsReview.records.length > 0 && <details className="relative my-3 rounded-xl border border-amber-400/30 bg-amber-400/5 px-3 py-2.5 text-xs text-amber-100">
+          <summary className="cursor-pointer font-medium">Some Hygglo earnings need review</summary>
+          <p className="mt-2">Hygglo reported more than the booking total. An invoice is needed to separate rental income from any compensation.</p>
+          {earningsReview.records.map(r => <div key={r.id} className="mt-2">
+            {r.month ?? "Undated"} · {r.account ?? "Account unknown"} · order {r.order ?? "unknown"}
+            {typeof r.currentlyCounted === "number" ? ` · £${r.currentlyCounted.toFixed(2)} currently counted` : " · no amount currently counted"}
+          </div>)}
+          {earningsReview.truncated && <p className="mt-2">More orders need review.</p>}
+        </details>}
         {raw?.websiteCash && <WebsiteCashDetails data={raw.websiteCash} />}
+        <RevenueRevisionDetails revisions={revisions.results} canLoadMore={revisions.status === "CanLoadMore"} loadMore={() => revisions.loadMore(25)} />
 
         {/* Stats bar */}
         {raw !== undefined && (

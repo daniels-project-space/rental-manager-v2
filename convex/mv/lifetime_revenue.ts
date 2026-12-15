@@ -5,14 +5,16 @@
  * reservation history + AI decision/audit + insurance + historical
  * revenue. Per Convex billing: ~100GB/month of bandwidth.
  *
- * Refresher: daily via master.refreshSlow. Past months are immutable;
- * current month + AI attribution drift slowly, so 24h staleness is fine.
+ * Refresher: daily via master.refreshSlow. Booking corrections can change
+ * monthly totals, so revisions are recorded when published totals change.
  */
 import { v } from "convex/values";
+import { paginationOptsValidator } from "convex/server";
 import { internalAction, internalMutation, query } from "../owner_functions";
 import { internal } from "../_generated/api";
 import { anyApi } from "convex/server";
 import { ACCOUNTS, ACCOUNT_ALL } from "./constants";
+import { lifetimeRevisions } from "../lib/lifetime_revisions";
 
 export const refresh = internalAction({
   args: {},
@@ -53,10 +55,23 @@ export const write = internalMutation({
       .query("mv_lifetime_revenue")
       .withIndex("by_account", (q) => q.eq("account", account))
       .first();
-    if (existing) await ctx.db.patch(existing._id, { payload, generatedAt });
-    else await ctx.db.insert("mv_lifetime_revenue", { account, payload, generatedAt });
+    // A delayed refresh must not overwrite a newer snapshot or duplicate its revisions.
+    if (existing && existing.generatedAt >= generatedAt) return { ok: true, skipped: true };
+    if (existing) {
+      for (const revision of lifetimeRevisions(existing.payload, payload)) {
+        await ctx.db.insert("lifetime_revenue_revisions", { account, generatedAt, ...revision });
+      }
+      await ctx.db.patch(existing._id, { payload, generatedAt });
+    } else await ctx.db.insert("mv_lifetime_revenue", { account, payload, generatedAt });
     return { ok: true };
   },
+});
+
+export const getRevisions = query({
+  args: { account: v.string(), paginationOpts: paginationOptsValidator },
+  handler: async (ctx, { account, paginationOpts }) => ctx.db.query("lifetime_revenue_revisions")
+    .withIndex("by_account_time", (q) => q.eq("account", account))
+    .order("desc").paginate({ ...paginationOpts, numItems: Math.min(50, paginationOpts.numItems) }),
 });
 
 export const get = query({

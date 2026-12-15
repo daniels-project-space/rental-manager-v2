@@ -1,5 +1,6 @@
 "use node";
 import { action, internalAction, requireOwner } from "./owner_functions";
+import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import {
   getAccountCredentials,
@@ -80,6 +81,22 @@ export const syncNow = action({
     await requireOwner(ctx, true);
     await ctx.scheduler.runAfter(0, internal.invoice_sync.discover, {});
     return { queued: true };
+  },
+});
+
+/** Reparse an already archived invoice without redownloading or changing provider data. */
+export const reparseArchivedCompensation = internalAction({
+  args: { id: v.id("invoice_archive") },
+  handler: async (ctx, { id }): Promise<{ applied: boolean }> => {
+    const source = await ctx.runQuery(internal.invoices.archivedCompensationSource, { id });
+    if (!source) return { applied: false };
+    const blob = await ctx.storage.get(source.textId);
+    if (!blob) return { applied: false };
+    const parsed = invoiceAmounts(await blob.text());
+    if (!parsed.verified || !(parsed.amounts.compensation && parsed.amounts.compensation > 0)) return { applied: false };
+    return await ctx.runMutation(internal.invoices.reconcileArchivedCompensation, {
+      id, textId: source.textId, sha: source.sha, amounts: parsed.amounts,
+    });
   },
 });
 export const drain = internalAction({
