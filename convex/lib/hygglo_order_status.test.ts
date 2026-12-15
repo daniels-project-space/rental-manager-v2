@@ -23,6 +23,13 @@ describe("Hygglo import status", () => {
     expect(obsoleteReasonForOrder("APPROVED", "current")).toBeNull();
   });
 
+  it("recognises an explicitly returned order even when Hygglo lists it as obsolete", () => {
+    expect(deriveStatusFromStep("REVIEWED", "obsolete", true)).toBe("completed");
+    expect(obsoleteReasonForOrder("REVIEWED", "obsolete", true)).toBeNull();
+    expect(deriveStatusFromStep("CANCELED", "obsolete", true)).toBe("cancelled");
+    expect(obsoleteReasonForOrder("CANCELED", "obsolete", true)).toBe("renter_cancelled");
+  });
+
   it("does not reopen a terminal order when a later poll regresses its step", () => {
     expect(shouldRetainTerminalOrderStep("VERIFICATION_FAILED", "APPROVED")).toBe(true);
     expect(shouldRetainTerminalOrderStep("CANCELED", "REQUEST")).toBe(true);

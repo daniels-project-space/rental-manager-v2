@@ -2,9 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("./auth", () => ({
   authComponent: { safeGetAuthUser: vi.fn(async () => ({ _id: "owner" })) },
 }));
+vi.mock("../src/hygglo-core/auth", () => ({
+  getAccountCredentials: vi.fn(async () => ({ email: "test", password: "test", clientSecret: "test" })),
+  getHyggloAccessToken: vi.fn(async () => "test-token"), hyggloAuthHeaders: vi.fn(() => ({})), HYGGLO_API_BASE: "https://example.invalid",
+}));
 import { freeze, overview, saveEntry } from "./finance";
-import { list, retry, ingest, claim, finish, fail, stats, archivedCompensationSource, reconcileArchivedCompensation } from "./invoices";
-import { reparseArchivedCompensation } from "./invoice_sync";
+import { list, retry, ingest, claim, finish, fail, stats, archivedInvoiceSource, reconcileArchivedInvoice } from "./invoices";
+import { reparseArchivedInvoice } from "./invoice_sync";
+import { creditToRevenue, reconcileInvoiceClaimSplit } from "./insurance_claims";
+import { isRealisedMonthRow } from "./lib/reservations/monthRevenue";
+import { netOf, revenueDate } from "./lib/reservations/predicates";
 import { backfill, verify, deactivate } from "./invoice_stats";
 function database(seed: Record<string, any[]> = {}) {
   const tables: Record<string, any[]> = structuredClone({
@@ -98,6 +105,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 function rental(id: string, net: number, extra: any = {}) {
@@ -112,6 +120,29 @@ function rental(id: string, net: number, extra: any = {}) {
   };
 }
 describe("real finance registrations", () => {
+  it("corrects an owner-confirmed duplicate claim once and prevents it being recredited", async () => {
+    const seed = {
+      invoice_archive: [{ _id: "invoice", account_slug: "diogo", source_id: "4302532", status: "ready",
+        amounts: { currency: "GBP", revenue: 39600, lender_fee: 7920, compensation: 97533, payout: 129213 } }],
+      reservations: [rental("reservation", 316.8, { account_slug: "diogo", hygglo_order_id: "4302532", status: "completed" })],
+      insurance_claims: [
+        { _id: "comp", status: "settled", stage: "added_to_revenue", item_name_canonical: "Sony lens", credited_to_month: "2026-11", payout_amount_gbp: 975 },
+        { _id: "dup", status: "settled", stage: "added_to_revenue", item_name_canonical: "Sony lens", credited_to_month: "2026-11", payout_amount_gbp: 317 },
+      ],
+    };
+    const args = { invoiceId: "invoice", compensationClaimId: "comp", duplicateClaimId: "dup", month: "2026-11", expectedCompensationPence: 97500, expectedDuplicatePence: 31700 };
+    const stale = database(seed);
+    await expect(invoke(reconcileInvoiceClaimSplit, stale.ctx, { ...args, expectedDuplicatePence: 31800 })).rejects.toThrow();
+    expect(stale.tables.insurance_claims).toEqual(seed.insurance_claims);
+    const { ctx, tables } = database(seed);
+    expect(await invoke(reconcileInvoiceClaimSplit, ctx, args)).toEqual({ applied: true });
+    expect(tables.insurance_claims[0]).toMatchObject({ payout_amount_gbp: 975.33, reservation_id: "reservation" });
+    expect(tables.insurance_claims[1]).toMatchObject({ status: "closed", payout_amount_gbp: 317, duplicate_rental_invoice_id: "invoice", reservation_id: "reservation" });
+    expect(tables.insurance_claims[1].credited_to_month).toBeUndefined();
+    expect(tables.audit_log).toHaveLength(1);
+    await expect(invoke(reconcileInvoiceClaimSplit, ctx, args)).rejects.toThrow();
+    await expect(invoke(creditToRevenue, ctx, { id: "dup", credited_to_month: "2026-11", payout_amount_gbp: 317 })).rejects.toThrow(/duplicates rental proceeds/);
+  });
   it("blocks anonymous access before database access", async () => {
     vi.stubEnv("OWNER_AUTH_REQUIRED", "true");
     vi.stubEnv("CONVEX_SITE_URL", "https://owner.convex.site");
@@ -231,25 +262,127 @@ describe("real finance registrations", () => {
   });
 });
 describe("invoice durability", () => {
+  it("flags a provider and invoice mismatch without guessing the missing amount or retrying", async () => {
+    const { ctx, tables } = database({
+      invoice_archive: [{ _id: "invoice", account_slug: "leo", source_id: "12345", status: "ready", date: "2026-10-06", lease_until: 0,
+        attempts: 1, text_id: "saved-text", sha256: "sha-original", pdf_id: "saved-pdf" }],
+      reservations: [rental("reservation", 50, { _creationTime: 1, account_slug: "leo", status: "completed", hygglo_order_id: "12345", order_step: "REVIEWED" })],
+    });
+    ctx.storage.get = async () => new Blob(["Hygglo Ltd\nOrder value incl. VAT 23.50\nCommission incl. VAT -4.70\nNet payout 18.80"]);
+    ctx.runQuery = async (_ref: unknown, args: unknown) => invoke(archivedInvoiceSource, ctx, args);
+    ctx.runMutation = async (_ref: unknown, args: unknown) => invoke(reconcileArchivedInvoice, ctx, args);
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(url.includes("paid-out")
+      ? [{ id: 12345, estimatedPayoutDate: "2026-10-06" }]
+      : { id: 12345, price: { currency: "GBP", ownerEarnings: 60, breakdown: { orderPrice: { amount: 75 } } }, steps: [{ key: "RETURNED", completed: true }] }))));
+    expect(await invoke(reparseArchivedInvoice, ctx, { id: "invoice" })).toEqual({ applied: false });
+    expect(tables.reservations[0]).toMatchObject({ net_to_owner_gbp: 50, hygglo_income_review: true, hygglo_reported_income_gbp: 60 });
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  });
+  it("retries a transient provider failure within a limit and does not retry an access denial", async () => {
+    const { ctx } = database({ invoice_archive: [{ _id: "invoice", account_slug: "leo", source_id: "12345", status: "ready", date: "2026-10-06",
+      lease_until: 0, text_id: "saved-text", sha256: "sha-original" }] });
+    ctx.storage.get = async () => new Blob(["Hygglo Ltd\nOrder value incl. VAT 23.50\nCommission incl. VAT -4.70\nNet payout 18.80"]);
+    ctx.runQuery = async (_ref: unknown, args: unknown) => invoke(archivedInvoiceSource, ctx, args);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 503 })));
+    expect(await invoke(reparseArchivedInvoice, ctx, { id: "invoice", attempt: 0 })).toEqual({ applied: false });
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+    await invoke(reparseArchivedInvoice, ctx, { id: "invoice", attempt: 2 });
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 403 })));
+    await invoke(reparseArchivedInvoice, ctx, { id: "invoice", attempt: 0 });
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+  });
+  it("keeps unexplained provider earnings separate when the full rental price matches its invoice", async () => {
+    const { ctx, tables } = database({
+      invoice_archive: [{ _id: "invoice", account_slug: "leo", source_id: "4260480", status: "ready", date: "2026-11-05", lease_until: 0,
+        attempts: 1, text_id: "saved-text", sha256: "sha-original", pdf_id: "saved-pdf" }],
+      reservations: [rental("reservation", 734.37, { _creationTime: 1, account_slug: "leo", status: "completed", hygglo_order_id: "4260480", order_step: "REVIEWED" })],
+    });
+    ctx.storage.get = async () => new Blob(["Hygglo Ltd\nOrder value incl. VAT 147.00\nCommission incl. VAT -29.40\nNet payout 117.60"]);
+    ctx.runQuery = async (_ref: unknown, args: unknown) => invoke(archivedInvoiceSource, ctx, args);
+    ctx.runMutation = async (_ref: unknown, args: unknown) => invoke(reconcileArchivedInvoice, ctx, args);
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(url.includes("paid-out")
+      ? [{ id: 4260480, estimatedPayoutDate: "2026-11-05" }]
+      : { id: 4260480, price: { currency: "GBP", ownerEarnings: 734.37, breakdown: { orderPrice: { amount: 147 } } }, steps: [{ key: "RETURNED", completed: true }] }))));
+    expect(await invoke(reparseArchivedInvoice, ctx, { id: "invoice" })).toEqual({ applied: true });
+    expect(tables.reservations[0]).toMatchObject({ net_to_owner_gbp: 117.6, hygglo_income_review: true, hygglo_reported_income_gbp: 734.37 });
+    expect(tables.insurance_claims).toBeUndefined();
+    await invoke(reparseArchivedInvoice, ctx, { id: "invoice" });
+    expect(tables.audit_log).toHaveLength(1);
+  });
+  it("separates an actual cancellation payout from a returned rental mislabelled as cancelled", async () => {
+    for (const returned of [false, true]) {
+      const { ctx, tables } = database({
+        invoice_archive: [{ _id: "invoice", account_slug: "leo", source_id: "12345", status: "ready", date: "2026-10-06", lease_until: 0,
+          attempts: 1, text_id: "saved-text", sha256: "sha-original", pdf_id: "saved-pdf" }],
+        reservations: [rental("reservation", 18.8, { _creationTime: 1, account_slug: "leo", status: "cancelled", is_obsolete: true,
+          hygglo_order_id: "12345", order_step: "CANCELED", start_date: "2026-10-04", end_date: "2026-10-04" })],
+      });
+      ctx.storage.get = async () => new Blob(["Hygglo Ltd\nOrder value incl. VAT 23.50\nCommission incl. VAT -4.70\nNet payout 18.80"]);
+      ctx.runQuery = async (_ref: unknown, args: unknown) => invoke(archivedInvoiceSource, ctx, args);
+      ctx.runMutation = async (_ref: unknown, args: unknown) => invoke(reconcileArchivedInvoice, ctx, args);
+      const steps = returned ? [{ key: "RETURNED", completed: true }] : [{ key: "CANCELED", active: true }];
+      vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(url.includes("paid-out")
+        ? [{ id: 12345, estimatedPayoutDate: "2026-10-06" }] : { id: 12345, price: { currency: "GBP", ownerEarnings: 18.8 }, steps }))));
+      expect(await invoke(reparseArchivedInvoice, ctx, { id: "invoice" })).toEqual({ applied: true });
+      const reservation = tables.reservations[0];
+      expect(isRealisedMonthRow(reservation)).toBe(true);
+      expect(netOf(reservation)).toBe(18.8);
+      expect(revenueDate(reservation)).toBe(returned ? "2026-10-04" : "2026-10-06");
+      expect(reservation.status).toBe(returned ? "completed" : "cancelled");
+      expect(reservation.hygglo_cancellation_revenue?.amountPence).toBe(returned ? undefined : 1880);
+      expect(tables.audit_log).toHaveLength(1);
+      await invoke(reparseArchivedInvoice, ctx, { id: "invoice" });
+      expect(tables.audit_log).toHaveLength(1);
+      if (!returned) {
+        tables.invoice_archive[0].status = "downloading";
+        tables.invoice_archive[0].lease_until = 456;
+        await invoke(finish, ctx, { id: "invoice", lease: 456, pdf: "new-pdf", text: "new-text", sha: "new-sha",
+          verified: false, amounts: { currency: "GBP" } });
+        expect(reservation.hygglo_cancellation_revenue).toBeUndefined();
+        expect(isRealisedMonthRow(reservation)).toBe(false);
+      }
+    }
+  });
   it("reparses the archived invoice and repairs the source only once, rejecting stale evidence", async () => {
     const { ctx, tables } = database({
-      invoice_archive: [{ _id: "invoice", account_slug: "diogo", source_id: "4398222", status: "review", lease_until: 0,
+      invoice_archive: [{ _id: "invoice", account_slug: "diogo", source_id: "4398222", status: "review", date: "2026-12-02", lease_until: 0,
         attempts: 1, text_id: "saved-text", sha256: "sha-original", pdf_id: "saved-pdf" }],
       reservations: [rental("reservation", 33.4, { _creationTime: 1, account_slug: "diogo", status: "completed", hygglo_order_id: "4398222", order_step: "REVIEWED" })],
     });
     ctx.storage.get = async () => new Blob(["Hygglo Ltd\nOrder value incl. VAT 50.00\nCommission incl. VAT -10.00\nCompensation from Hygglo 3,300.00\nNet payout 3,340.00"]);
-    ctx.runQuery = async (_ref: unknown, args: unknown) => invoke(archivedCompensationSource, ctx, args);
-    ctx.runMutation = async (_ref: unknown, args: unknown) => invoke(reconcileArchivedCompensation, ctx, args);
-    expect(await invoke(reparseArchivedCompensation, ctx, { id: "invoice" })).toEqual({ applied: true });
+    ctx.runQuery = async (_ref: unknown, args: unknown) => invoke(archivedInvoiceSource, ctx, args);
+    ctx.runMutation = async (_ref: unknown, args: unknown) => invoke(reconcileArchivedInvoice, ctx, args);
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(url.includes("paid-out")
+      ? [{ id: 4398222, estimatedPayoutDate: "2026-12-02" }] : { id: 4398222, price: { currency: "GBP", ownerEarnings: 3340 }, steps: [{ key: "RETURNED", completed: true }] }))));
+    expect(await invoke(reparseArchivedInvoice, ctx, { id: "invoice" })).toEqual({ applied: true });
     expect(tables.reservations[0].net_to_owner_gbp).toBe(40);
     expect(tables.invoice_archive[0]).toMatchObject({ status: "ready", amounts: { compensation: 330000, payout: 334000 } });
     expect(tables.audit_log).toHaveLength(1);
-    expect(await invoke(reparseArchivedCompensation, ctx, { id: "invoice" })).toEqual({ applied: true });
+    expect(await invoke(reparseArchivedInvoice, ctx, { id: "invoice" })).toEqual({ applied: true });
     expect(tables.audit_log).toHaveLength(1);
-    expect(await invoke(reconcileArchivedCompensation, ctx, { id: "invoice", textId: "saved-text", sha: "stale", amounts: tables.invoice_archive[0].amounts })).toEqual({ applied: false });
+    expect(await invoke(reconcileArchivedInvoice, ctx, { id: "invoice", textId: "saved-text", sha: "stale", amounts: tables.invoice_archive[0].amounts,
+      providerSteps: [], reservations: [], observedAt: Date.now(), expectedDate: "2026-12-02", payoutDate: "2026-12-02" })).toEqual({ applied: false });
     expect(tables.reservations[0].net_to_owner_gbp).toBe(40);
   });
-  it("repairs only the matching rental from a reconciled compensation invoice", async () => {
+  it("separates an October rental from its later compensation without creating claims", async () => {
+    const { ctx, tables } = database({
+      invoice_archive: [{ _id: "invoice", account_slug: "diogo", source_id: "4302532", status: "review", date: "2026-11-27", lease_until: 0,
+        attempts: 1, text_id: "saved-text", sha256: "sha-original", pdf_id: "saved-pdf" }],
+      reservations: [rental("reservation", 1292.13, { _creationTime: 1, account_slug: "diogo", status: "completed", hygglo_order_id: "4302532", order_step: "REVIEWED" })],
+      insurance_claims: [{ _id: "existing-claim", payout_amount_gbp: 975, credited_to_month: "2026-11" }],
+    });
+    ctx.storage.get = async () => new Blob(["Hygglo Ltd\nCompensation from Hygglo 975.33\n-- 1 of 2 --\nOrder value incl. VAT 396.00\nCommission incl. VAT -79.20\nCompensation from Hygglo 975.33\nNet payout 1,292.13"]);
+    ctx.runQuery = async (_ref: unknown, args: unknown) => invoke(archivedInvoiceSource, ctx, args);
+    ctx.runMutation = async (_ref: unknown, args: unknown) => invoke(reconcileArchivedInvoice, ctx, args);
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(url.includes("paid-out")
+      ? [{ id: 4302532, estimatedPayoutDate: "2026-11-27" }] : { id: 4302532, price: { currency: "GBP", ownerEarnings: 1292.13 }, steps: [{ key: "RETURNED", completed: true }] }))));
+    expect(await invoke(reparseArchivedInvoice, ctx, { id: "invoice" })).toEqual({ applied: true });
+    expect(tables.reservations[0].net_to_owner_gbp).toBe(316.8);
+    expect(tables.invoice_archive[0]).toMatchObject({ status: "ready", amounts: { compensation: 97533, payout: 129213 } });
+    expect(tables.insurance_claims).toEqual([{ _id: "existing-claim", payout_amount_gbp: 975, credited_to_month: "2026-11" }]);
+  });
+  it("queues provider verification before changing a rental from a compensation invoice", async () => {
     const { ctx, tables } = database({
       invoice_archive: [{ _id: "invoice", account_slug: "diogo", source_id: "4398222", status: "downloading", lease_until: 123, attempts: 1 }],
       reservations: [
@@ -261,13 +394,13 @@ describe("invoice durability", () => {
       amounts: { currency: "GBP", revenue: 5000, lender_fee: 1000, compensation: 330000, payout: 334000 } };
     await invoke(finish, ctx, args);
     expect(tables.invoice_archive[0]).toMatchObject({ status: "ready", amounts: args.amounts });
-    expect(tables.reservations[0]).toMatchObject({ net_to_owner_gbp: 40 });
-    expect(tables.reservations[0].hygglo_income_review).toBeUndefined();
+    expect(tables.reservations[0]).toMatchObject({ net_to_owner_gbp: 33.4, hygglo_income_review: true });
     expect(tables.reservations[1].net_to_owner_gbp).toBe(90);
-    expect(tables.reservation_revenue_facts?.[0]).toMatchObject({ net_to_owner_gbp: 40 });
+    expect(tables.reservation_revenue_facts).toBeUndefined();
+    expect(ctx.scheduler.runAfter).toHaveBeenCalled();
     expect(tables.insurance_claims).toBeUndefined();
     await invoke(finish, ctx, { ...args, pdf: "stale-pdf", text: "stale-text" });
-    expect(tables.reservations[0].net_to_owner_gbp).toBe(40);
+    expect(tables.reservations[0].net_to_owner_gbp).toBe(33.4);
   });
   it("is idempotent per account", async () => {
     const { ctx, tables } = database();
@@ -361,7 +494,7 @@ describe("incremental invoice totals", () => {
     expect(await invoke(backfill, ctx, {})).toMatchObject({ complete: false, processed: 100 });
     const leases = await invoke(claim, ctx, {});
     await invoke(finish, ctx, { id: leases[0]._id, lease: leases[0].lease_until, pdf: "pdf", text: "text", sha: "hash",
-      verified: true, amounts: { currency: "GBP", revenue: 48.01, lender_fee: 10.01, payout: 38 } });
+      verified: true, amounts: { currency: "GBP", revenue: 4801, lender_fee: 1001, payout: 3800 } });
     await invoke(fail, ctx, { id: leases[1]._id, lease: leases[1].lease_until, message: "Transient" });
     // Insert after the first page, while the backfill is still incomplete.
     await invoke(ingest, ctx, { account: "dbcinema", rows: [{ id: "new", title: "New", date: "2026-10-07", price: "£5" }] });

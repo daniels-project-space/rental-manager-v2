@@ -93,6 +93,7 @@ export interface HyggloOrderDetail {
     total?: number;
     ownerEarnings?: number;
     breakdown?: {
+      orderPrice?: HyggloAmount;
       totalPrice?: HyggloAmount;
       lenderEarnings?: HyggloAmount;
     };
@@ -294,6 +295,9 @@ export interface ReservationUpsertArgs {
    *  money field. */
   detail_payload?: HyggloOrderDetail;
   order_step_extracted?: HyggloOrderStepKey;
+  provider_return_completed?: boolean;
+  provider_observed_at?: number;
+  provider_rental_price_gbp?: number;
   /** Reply Inbox: Hygglo `actions` map offers accept/deny (awaiting my approval). */
   awaiting_owner_action?: boolean;
   /** Granular owner actions still on the order (2026-06-26). Lets Quick Reply

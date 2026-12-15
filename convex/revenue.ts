@@ -3,7 +3,7 @@ import { loadPricingRows } from "./lib/pricing_input_cache";
 import { query, internalQueryOf } from "./owner_functions";
 import { v } from "convex/values";
 import { SLOW_WIDGET_MAX_AGE_MS } from "./lib/widget_mv";
-import { dedupByLogicalRental, effectiveDate, isConfirmedWithDates, isLive, isPaidWebsiteRevenue, isPendingVerification, netOf, revenueDate } from "./lib/reservations/predicates";
+import { dedupByLogicalRental, effectiveDate, isConfirmedWithDates, isLive, isPaidWebsiteRevenue, isPaidHyggloCancellation, isPendingVerification, netOf, revenueDate } from "./lib/reservations/predicates";
 import { realisedMonthRevenue, rentalMonthProjectionInputs, isRealisedMonthRow } from "./lib/reservations/monthRevenue";
 import { websiteCashBreakdown } from "./lib/websiteCashTiming";
 import { computeEarningsByPeriod, readCachedEarnings, readEarningsSource } from "./mv/earnings_by_period";
@@ -343,6 +343,7 @@ export const getLifetimeByMonth = query({
       ...allReservations
         .filter((r) => isPaidWebsiteRevenue(r as any) && !!r.revenue_date)
         .map((r) => r.revenue_date as string),
+      ...allReservations.filter(isPaidHyggloCancellation).map(r => r.cancellation_revenue_date!),
     ].sort();
     const firstReservationDate = reservationDates[0];
     const firstResMonth = firstReservationDate
@@ -449,7 +450,7 @@ export const getLifetimeByMonth = query({
         const slug = res.account_slug ?? "dbcinema";
         const amounts = slug === "leo" ? leoGross : slug === "dbcinema_web" ? webGross :
           slug === "diogo" ? diogoGross : dbGross;
-        amounts.set(month, r2((amounts.get(month) ?? 0) + (res.net_to_owner_gbp ?? 0)));
+        amounts.set(month, r2((amounts.get(month) ?? 0) + netOf(res)));
       }
     }
 
@@ -751,7 +752,7 @@ export const getLifetimeByMonth = query({
         ? realisedMonthRevenue(filtered, mo).rentals
         : historicalRentals.get(mo) ?? [];
       const count = isFuture ? 0 : countedRentals.filter(r =>
-        (r.gross_paid_gbp ?? 0) > 0 || (r.net_to_owner_gbp ?? 0) > 0).length;
+        (r.gross_paid_gbp ?? 0) > 0 || netOf(r) > 0).length;
 
       rows.push({
         month: mo,
@@ -844,7 +845,7 @@ export const getLifetimeByMonth = query({
       const rentals = realisedMonthRevenue(filtered, month).rentals.map(r => ({
         id: String(r._id), kind: "rental" as const, account: r.account_slug,
         reference: r.hygglo_order_id ?? String(r._id),
-        date: revenueDate(r), amountPence: Math.round((r.net_to_owner_gbp ?? 0) * 100),
+        date: revenueDate(r), amountPence: Math.round(netOf(r) * 100),
       }));
       const claims = allClaims.filter(c => c.credited_to_month === month && c.payout_amount_gbp &&
         (!accountSlug || c.account_slug === accountSlug)).map(c => ({

@@ -618,6 +618,23 @@ describe("actual headline handler reuses confirmed pickup rows", () => {
     }
   });
 
+  it("includes a verified Hygglo cancellation payout in its invoice month across both widgets", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-25T12:00:00Z"));
+    try {
+      const { ctx } = makeEmptyContext([{
+        _id: "cancelled", _creationTime: 1, hygglo_order_id: "order", account_slug: "leo", status: "cancelled", is_obsolete: true,
+        start_date: "2026-12-01", end_date: "2026-12-02", net_to_owner_gbp: 999, items: [],
+        cancellation_revenue_date: "2026-11-20", hygglo_cancellation_revenue: { invoiceId: "invoice", date: "2026-11-20", amountPence: 1880 },
+      }]);
+      const headline = await (getRentalHeadlineStats as any)._handler(ctx, { accountSlug: null });
+      const drawer = await (getStatsDrawerData as any)._handler(ctx, { accountSlug: null, _bypassMv: true });
+      expect(headline.monthly.confirmed_revenue).toBe(18.8);
+      expect(drawer.monthly.confirmed_revenue).toBe(18.8);
+      expect(drawer.confirmed.month_revenue).toBe(18.8);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("counts a credited insurance payout once in month confirmed revenue", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-25T12:00:00Z"));

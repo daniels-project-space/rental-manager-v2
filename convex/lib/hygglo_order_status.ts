@@ -15,8 +15,10 @@ export function shouldRetainTerminalOrderStep(
 export function deriveStatusFromStep(
   step: string | null | undefined,
   sourceFilter: string | null | undefined,
+  providerReturned = false,
 ): ReservationImportStatus {
   if (step === "CANCELED" || step === "VERIFICATION_FAILED") return "cancelled";
+  if (providerReturned) return "completed";
   if (sourceFilter === "obsolete") return "cancelled";
   if (step === "REVIEWED") return "completed";
   if (sourceFilter === "pending") return "pending_review";
@@ -44,9 +46,11 @@ export function deriveStatusFromStep(
 export function obsoleteReasonForOrder(
   step: string | null | undefined,
   sourceFilter: string | null | undefined,
+  providerReturned = false,
 ): HyggloObsoleteReason | null {
   if (step === "VERIFICATION_FAILED") return "verification_failed";
   if (step === "CANCELED") return "renter_cancelled";
+  if (providerReturned) return null;
   if (sourceFilter !== "obsolete") return null;
   if (step === "REQUEST") return "owner_denied";
   if (step === "VERIFIED" || step === "FUNDS_RESERVED") return "verification_failed";

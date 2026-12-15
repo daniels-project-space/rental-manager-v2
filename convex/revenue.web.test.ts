@@ -71,6 +71,18 @@ describe("website lifetime revenue", () => {
     expect(result.totalRevenue).toBe(3340);
     expect(result.sourceSnapshots.find((s: any) => s.month === "2026-12").sources).toMatchObject([{ kind: "claim", amountPence: 330000 }]);
   });
+  it("includes only invoice-backed cancellation proceeds in the payout month", async () => {
+    vi.setSystemTime(new Date("2026-12-15T12:00:00Z"));
+    const fixtures = [
+      row("paid-cancellation", "leo", "2026-11-03", 999, { status: "cancelled", is_obsolete: true,
+        cancellation_revenue_date: "2026-10-06", hygglo_cancellation_revenue: { invoiceId: "invoice", date: "2026-10-06", amountPence: 1880 } }),
+      row("unpaid-cancellation", "leo", "2026-10-05", 500, { status: "cancelled", is_obsolete: true }),
+    ];
+    const result = await compute(null, context(undefined, [], [], fixtures));
+    expect(result.months.find((r: any) => r.month === "2026-10")).toMatchObject({ revenue: 18.8, leoOrganic: 18.8, count: 1 });
+    expect(result.totalRevenue).toBe(18.8);
+    expect(result.sourceSnapshots.find((s: any) => s.month === "2026-10").sources).toMatchObject([{ kind: "rental", amountPence: 1880 }]);
+  });
   it("refreshes the chart for paid rental amount, date and eligibility changes without refreshing for an unpaid quote", () => {
     const paid = row("paid", "leo", "2026-09-10", 33.4);
     expect(monthRevenueChanged(paid, { ...paid, net_to_owner_gbp: 40 })).toBe(true);

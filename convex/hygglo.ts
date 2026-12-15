@@ -696,6 +696,9 @@ const upsertOrderArgsFields = {
   )),
   /** Filter label from the poll cycle (e.g. "obsolete", "active"). */
   sourceFilter: v.optional(v.string()),
+  provider_return_completed: v.optional(v.boolean()),
+  provider_observed_at: v.optional(v.number()),
+  provider_rental_price_gbp: v.optional(v.number()),
   renter_name: v.optional(v.string()),
   /** 2026-05-19 — Hygglo renter user id (detail.users.otherPart.id). Stored
    *  on the row + used to resolve `renter_id` via renters by_hygglo_user_id. */
@@ -933,9 +936,12 @@ async function upsertOrderImpl(
     .query("reservations")
     .withIndex("by_hygglo_order_id", (q) => q.eq("hygglo_order_id", args.hygglo_order_id))
     .first();
+  if (existing?.provider_state_observed_at !== undefined && args.provider_observed_at !== undefined &&
+      args.provider_observed_at < existing.provider_state_observed_at) return { action: "skipped", bankItems: [] };
 
   const reported = args.net_to_owner_gbp;
   const gross = args.gross_paid_gbp;
+  const providerReturned = args.provider_return_completed === true || providerReturnCompleted(args.order);
   const needsInvoice = reported !== undefined && gross !== undefined &&
     Number.isFinite(reported) && Number.isFinite(gross) && reported > gross;
   const invoice = needsInvoice ? await ctx.db.query("invoice_archive")
@@ -945,7 +951,7 @@ async function upsertOrderImpl(
     net: existing?.net_to_owner_gbp,
     review: existing?.hygglo_income_review,
     reported: existing?.hygglo_reported_income_gbp,
-  }, invoice);
+  }, invoice, args.provider_rental_price_gbp, providerReturned);
   args = { ...args, net_to_owner_gbp: earnings.net };
 
   const now = Date.now();
@@ -966,7 +972,7 @@ async function upsertOrderImpl(
   // back to extracting from args.order when caller didn't send it (legacy
   // path / one-off invocations).
   // null = no active step found (treat as undefined); undefined = unrecognised key
-  const incomingStep: "REQUEST" | "APPROVED" | "FUNDS_RESERVED" | "VERIFIED" | "BOOKED_AFTER_VERIFIED"
+  let incomingStep: "REQUEST" | "APPROVED" | "FUNDS_RESERVED" | "VERIFIED" | "BOOKED_AFTER_VERIFIED"
     | "DELIVERED" | "RETURNED" | "REVIEWED" | "CANCELED" | "VERIFICATION_FAILED" | undefined =
     args.order_step_extracted ?? (() => {
       const raw = extractActiveOrderStep(args.order);
@@ -977,13 +983,14 @@ async function upsertOrderImpl(
     })();
 
   const existingStep = (existing as { order_step?: string } | null)?.order_step;
+  if (providerReturned && incomingStep !== "CANCELED" && incomingStep !== "VERIFICATION_FAILED") incomingStep = "REVIEWED";
   const effectiveStep = incomingStep ?? existingStep;
   let obsoleteFields: {
     is_obsolete?: boolean;
     obsolete_reason?: "owner_denied" | "renter_cancelled" | "verification_failed" | "other";
     obsolete_at?: number;
   } = {};
-  const obsoleteReason = obsoleteReasonForOrder(effectiveStep, args.sourceFilter);
+  const obsoleteReason = obsoleteReasonForOrder(effectiveStep, args.sourceFilter, providerReturned);
   if (obsoleteReason) {
     obsoleteFields = {
       is_obsolete: true,
@@ -994,7 +1001,7 @@ async function upsertOrderImpl(
 
   // Retain the last known provider step when a poll omits it. In particular,
   // a stale `pending` bucket cannot reopen a booking already recorded as failed.
-  const incomingStatus = deriveStatusFromStep(effectiveStep, args.sourceFilter);
+  const incomingStatus = deriveStatusFromStep(effectiveStep, args.sourceFilter, providerReturned);
 
   // ── renter linkage (2026-05-19) ────────────────────────────
   // Resolve renter_id via hygglo_user_id (indexed). Falls back to undefined
@@ -1024,6 +1031,7 @@ async function upsertOrderImpl(
     net_to_owner_gbp: args.net_to_owner_gbp,
     hygglo_income_review: earnings.review,
     hygglo_reported_income_gbp: earnings.reported,
+    ...(args.provider_observed_at !== undefined && { provider_state_observed_at: args.provider_observed_at }),
     currency: args.currency,
     // Project to the minimal shape `reservations.items[]` is meant to store.
     // Rich Hygglo metadata (image, type, product_id, slug) lives in
@@ -1075,7 +1083,7 @@ async function upsertOrderImpl(
       const diff = incomingNet - storedNet;
       const isMaterialIncrease =
         diff >= 10 || (storedNet > 0 && diff / storedNet >= 0.1);
-      const verifiedInvoiceCorrection = needsInvoice && !earnings.review && earnings.net !== undefined && earnings.net !== storedNet;
+      const verifiedInvoiceCorrection = needsInvoice && earnings.invoiceBacked && earnings.net !== undefined && earnings.net !== storedNet;
       const reviewChanged = existing.hygglo_income_review !== earnings.review ||
         existing.hygglo_reported_income_gbp !== earnings.reported;
       if (!isMaterialIncrease && !verifiedInvoiceCorrection && !reviewChanged) return { action: "skipped", bankItems: [] };
@@ -1111,8 +1119,7 @@ async function upsertOrderImpl(
     }
 
     const storedStep = (existing as { order_step?: string }).order_step ?? null;
-    const isObsoleteUpsert = args.sourceFilter === "obsolete" ||
-      effectiveStep === "CANCELED" || effectiveStep === "VERIFICATION_FAILED";
+    const isObsoleteUpsert = incomingStatus === "cancelled";
     const regressesStoredTerminalStep = shouldRetainTerminalOrderStep(storedStep, incomingStep);
     const preservedTerminalFields = regressesStoredTerminalStep
       ? {
@@ -1151,7 +1158,11 @@ async function upsertOrderImpl(
         `[hygglo] Step regression skipped for order ${args.hygglo_order_id}: ` +
           `stored="${storedStep}" incoming="${incomingStep}"`
       );
-      const regressionPatch = { ...baseFields, ...(preserveLocalCompletion ? { status: "completed" as const } : {}), ...obsoleteFields, ...preservedTerminalFields };
+      const regressionStatus = regressesStoredTerminalStep
+        ? (storedStep === "REVIEWED" ? "completed" : "cancelled")
+        : (preserveLocalCompletion ? "completed" : incomingStatus);
+      const regressionPatch = { ...baseFields, ...(preserveLocalCompletion ? { status: "completed" as const } : {}), ...obsoleteFields, ...preservedTerminalFields,
+        ...(regressionStatus !== "cancelled" && { hygglo_cancellation_revenue: undefined, cancellation_revenue_date: undefined }) };
       const revenueRealized = monthRevenueChanged(existing, { ...existing, ...regressionPatch });
       await patchRevenueReservation(ctx, existing._id, regressionPatch);
       const hintsRegression = buildImageHintsFromHyggloItems(args.items, photos_urls, now);
@@ -1219,6 +1230,7 @@ async function upsertOrderImpl(
     const pollHashInput = JSON.stringify({
       ...baseFields,
       last_polled_at: undefined, // exclude the per-cycle timestamp from the hash
+      provider_state_observed_at: undefined, // unchanged polls must not rewrite every reservation
       status: finalStatus,
       ...stepPatch,
       ...obsoleteFields,
@@ -1227,7 +1239,8 @@ async function upsertOrderImpl(
       hygglo_items: hyggloItemsUpdate,
     });
     const newPollHash = computePollHash(pollHashInput);
-    if ((existing as { poll_hash?: string }).poll_hash === newPollHash) {
+    if ((existing as { poll_hash?: string }).poll_hash === newPollHash &&
+        !(existing.hygglo_cancellation_revenue && finalStatus !== "cancelled")) {
       return { action: "skipped", bankItems: [] };
     }
 
@@ -1243,7 +1256,8 @@ async function upsertOrderImpl(
       existing.start_date !== args.start_date || existing.end_date !== args.end_date;
 
     const newRevenueRow = { ...existing, ...baseFields, status: finalStatus, ...stepPatch, ...obsoleteFields,
-      ...(clearObsolete && { is_obsolete: false }) };
+      ...(clearObsolete && { is_obsolete: false }),
+      ...(finalStatus !== "cancelled" && { hygglo_cancellation_revenue: undefined, cancellation_revenue_date: undefined }) };
     const revenueRealized = monthRevenueChanged(existing, newRevenueRow);
     await patchRevenueReservation(ctx, existing._id, {
       ...baseFields,
@@ -1251,6 +1265,7 @@ async function upsertOrderImpl(
       ...stepPatch,
       ...obsoleteFields,
       ...(clearObsolete && { is_obsolete: false }),
+      ...(finalStatus !== "cancelled" && { hygglo_cancellation_revenue: undefined, cancellation_revenue_date: undefined }),
       ...(becameObsoleteAt !== undefined && { obsolete_at: becameObsoleteAt }),
       poll_hash: newPollHash,
     });

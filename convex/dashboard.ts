@@ -27,7 +27,7 @@ import {
   type ReservationRow,
 } from "./lib/reservations/predicates";
 import { realisedMonthRevenue, rentalMonthProjectionInputs } from "./lib/reservations/monthRevenue";
-import { loadCompletedMonthlyRows, loadWebsiteMonthlyRows } from "./lib/monthly_revenue_rows";
+import { loadCompletedMonthlyRows, loadWebsiteMonthlyRows, loadHyggloCancellationMonthlyRows } from "./lib/monthly_revenue_rows";
 import { confirmedHeadlineOrder, confirmedPickupWindow } from "./lib/confirmed_headline_order";
 import { mergeConfirmedHeadlineWindows, takeRentalHeadlineWindow } from "./lib/confirmed_headline_reads";
 import {
@@ -678,6 +678,7 @@ export const getStatsDrawerData = query({
       activeByEndDate,
       activeByReturnDate,
       websiteRevenueWindow,
+      hyggloCancellationWindow,
       websiteUnreturned,
     ] = await Promise.all([
       reservationsByStatusAndEffectiveDate("confirmed", projectionStart),
@@ -692,6 +693,7 @@ export const getStatsDrawerData = query({
         q.eq("status", "confirmed").gte("return_date", activeToday),
       ).collect(),
       loadWebsiteMonthlyRows(ctx, projectionStart, monthEnd, accountSlug),
+      loadHyggloCancellationMonthlyRows(ctx, projectionStart, monthEnd, accountSlug),
       loadUnreturnedWebsiteRentals(ctx, accountSlug),
     ]);
     // `isOngoing` uses displayReturnDate (return_date ?? end_date), while
@@ -738,7 +740,7 @@ export const getStatsDrawerData = query({
     if (accountSlug) {
       allRes = allResRaw.filter((r) => r.account_slug === accountSlug);
     }
-    const monthRevenueRows = mergeConfirmedHeadlineWindows([allRes, websiteRevenueWindow]);
+    const monthRevenueRows = mergeConfirmedHeadlineWindows([allRes, websiteRevenueWindow, hyggloCancellationWindow]);
     // The account page still needs a cross-account set for conflict detection,
     // and only active/pending rows can conflict. Reuse the same narrow indexed
     // candidate set rather than rescanning the 365-day reservation history.
@@ -3393,7 +3395,7 @@ async function loadRentalHeadlineStats(
   // Reuse the bounded pickup-date window; fall back to the exact monthly index
   // range only when a fully tied key requires database ordering.
   const reusedPickupRows = confirmedPickupWindow(confirmedRows, projectionStart, monthEnd);
-  const [completedMonthRows, confirmedPickupRows, websiteRevenueMonthRows] = await Promise.all([
+  const [completedMonthRows, confirmedPickupRows, websiteRevenueMonthRows, hyggloCancellationRows] = await Promise.all([
     loadCompletedMonthlyRows(ctx, projectionStart, monthEnd, accountSlug),
     reusedPickupRows ?? takeRentalHeadlineWindow(accountSlug
       ? ctx.db.query("reservations").withIndex("by_account_status_pickup_date", (q) =>
@@ -3403,12 +3405,13 @@ async function loadRentalHeadlineStats(
           q.eq("status", "confirmed").gte("pickup_date", projectionStart).lte("pickup_date", monthEnd)),
       "confirmed monthly pickup_date"),
     loadWebsiteMonthlyRows(ctx, projectionStart, monthEnd, accountSlug),
+    loadHyggloCancellationMonthlyRows(ctx, projectionStart, monthEnd, accountSlug),
   ]);
   const pickupMonthRows: ReservationRow[] = [...confirmedPickupRows, ...completedMonthRows.pickupRows].sort((a, b) =>
     (a.pickup_date ?? "").localeCompare(b.pickup_date ?? "") || a._creationTime - b._creationTime,
   );
   const monthRowsById = new Map<string, ReservationRow>();
-  for (const row of [...confirmedMonthRows, ...completedMonthRows.startRows, ...pickupMonthRows, ...websiteRevenueMonthRows]) {
+  for (const row of [...confirmedMonthRows, ...completedMonthRows.startRows, ...pickupMonthRows, ...websiteRevenueMonthRows, ...hyggloCancellationRows]) {
     if (!accountSlug || row.account_slug === accountSlug) monthRowsById.set(row._id, row);
   }
   const projectionRows = Array.from(monthRowsById.values());

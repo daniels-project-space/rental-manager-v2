@@ -30,6 +30,9 @@
 
 // Structural type. We avoid importing Doc<"reservations"> here so the same
 // file can be mirrored to the frontend without dragging Convex generated types.
+import { netOf } from "../../../convex/lib/reservations/predicates";
+export { netOf, isPaidHyggloCancellation } from "../../../convex/lib/reservations/predicates";
+
 export type ReservationRow = {
   _id: string;
   _creationTime: number;
@@ -37,6 +40,8 @@ export type ReservationRow = {
   start_date?: string;
   end_date?: string;
   pickup_date?: string;
+  hygglo_cancellation_revenue?: { invoiceId: string; amountPence: number; date: string };
+  cancellation_revenue_date?: string;
   return_date?: string;
   hygglo_order_id?: string;
   v1_rental_id?: string;
@@ -86,11 +91,6 @@ export function displayPickupDate(r: { pickup_date?: string; start_date?: string
  */
 export function displayReturnDate(r: { return_date?: string; end_date?: string }): string {
   return (r.return_date ?? r.end_date) ?? "";
-}
-
-/** Net amount the owner keeps (after Hygglo's platform fee). */
-export function netOf(r: { net_to_owner_gbp?: number }): number {
-  return r.net_to_owner_gbp ?? 0;
 }
 
 /**

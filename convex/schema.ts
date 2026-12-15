@@ -583,6 +583,9 @@ const operationalSchema = defineSchema({
     net_to_owner_gbp: v.optional(v.number()),
     hygglo_income_review: v.optional(v.boolean()),
     hygglo_reported_income_gbp: v.optional(v.number()),
+    hygglo_cancellation_revenue: v.optional(v.object({ invoiceId: v.id("invoice_archive"), amountPence: v.number(), date: v.string() })),
+    cancellation_revenue_date: v.optional(v.string()),
+    provider_state_observed_at: v.optional(v.number()),
     site_rental_revenue: v.optional(v.union(
       v.object({ version: v.literal(1), currency: v.literal("GBP"), complete: v.literal(false) }),
       v.object({ version: v.literal(1), currency: v.literal("GBP"), complete: v.literal(true), cashPence: v.number(), creditPence: v.number() }),
@@ -944,6 +947,8 @@ const operationalSchema = defineSchema({
     // account + recent start_date in one indexed range.
     .index("by_account_start", ["account_slug", "start_date"])
     .index("by_account_revenue_date", ["account_slug", "revenue_date"])
+    .index("by_cancellation_revenue_date", ["cancellation_revenue_date"])
+    .index("by_account_cancellation_revenue_date", ["account_slug", "cancellation_revenue_date"])
     .index("by_account_end", ["account_slug", "end_date"])
     .index("by_account_order_step", ["account_slug", "order_step"])
     .index("by_account_obsolete_end", ["account_slug", "is_obsolete", "end_date"])
@@ -1333,6 +1338,7 @@ const operationalSchema = defineSchema({
     // ── Case pipeline (build-out) ──
     stage: v.optional(v.string()),             // case_opened|in_for_repair|quote_received|payout_confirmation|added_to_revenue|denied
     reservation_id: v.optional(v.id("reservations")),
+    duplicate_rental_invoice_id: v.optional(v.id("invoice_archive")), // retained record, excluded from claim revenue
     renter_id: v.optional(v.id("renters")),
     renter_name: v.optional(v.string()),
     opened_from: v.optional(v.string()),       // "return_hub" | "manual"

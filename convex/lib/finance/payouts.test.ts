@@ -84,7 +84,7 @@ describe("invoice amounts", () => {
     expect(parsed).toEqual({ amounts: { revenue: 5000, lender_fee: 1000, compensation: 330000, payout: 334000, currency: "GBP" }, verified: true });
     const invoice = { status: "ready", amounts: parsed.amounts };
     expect(invoiceRentalNetPence(invoice)).toBe(4000);
-    expect(resolveHyggloRentalEarnings(3340, 62.5, { net: 33.4 }, invoice)).toEqual({ net: 40, review: undefined, reported: 3340 });
+    expect(resolveHyggloRentalEarnings(3340, 62.5, { net: 33.4 }, invoice)).toEqual({ net: 40, review: undefined, reported: 3340, invoiceBacked: true });
     expect(invoiceAmounts(text.replace("Net payout 3,340.00", "Net payout 3,341.00")).verified).toBe(false);
     expect(invoiceAmounts(text.replace("Compensation from Hygglo 3,300.00\nNet", "Compensation from Hygglo 3,301.00\nNet")).verified).toBe(false);
   });
@@ -97,5 +97,12 @@ describe("invoice amounts", () => {
     expect(resolveHyggloRentalEarnings(3341, 62.5, previous, { status: "ready", amounts })).toEqual({ ...expected, reported: 3341 });
     expect(resolveHyggloRentalEarnings(40, 62.5, previous)).toEqual({ net: 40, review: undefined, reported: undefined });
     expect(resolveHyggloRentalEarnings(undefined, 62.5, expected)).toEqual(expected);
+  });
+  it("separates a matching rental invoice while flagging unexplained provider earnings", () => {
+    const invoice = { status: "ready", amounts: { currency: "GBP", revenue: 14700, lender_fee: 2940, payout: 11760 } };
+    expect(resolveHyggloRentalEarnings(734.37, 183.75, { net: 734.37 }, invoice, 147, true))
+      .toEqual({ net: 117.6, review: true, reported: 734.37, invoiceBacked: true });
+    expect(resolveHyggloRentalEarnings(734.37, 183.75, { net: 734.37 }, invoice, 140, true))
+      .toEqual({ net: 734.37, review: true, reported: 734.37 });
   });
 });

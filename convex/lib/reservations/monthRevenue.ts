@@ -50,6 +50,7 @@ import {
   effectiveDate,
   isPaidWithV1Legacy,
   isPaidWebsiteRevenue,
+  isPaidHyggloCancellation,
   netOf,
   revenueDate,
 } from "./predicates";
@@ -58,6 +59,7 @@ export type AccountScope = string | null | undefined;
 
 /** True if row counts toward the Month Confirmed revenue tile. */
 export function isRealisedMonthRow(r: ReservationRow): boolean {
+  if (isPaidHyggloCancellation(r)) return true;
   if (r.account_slug === "dbcinema_web" && r.site_rental_revenue) {
     return isPaidWebsiteRevenue(r) && !!r.start_date && !!r.end_date;
   }

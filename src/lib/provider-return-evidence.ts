@@ -7,6 +7,8 @@ export function providerReturnCompleted(order: unknown): boolean {
     _detail?: { steps?: unknown };
   };
   const steps = o.steps ?? o.detail?.steps ?? o._detail?.steps;
+  if (Array.isArray(steps) && steps.some(step => step && typeof step === "object" &&
+    step.active === true && ["CANCELED", "DENIED", "VERIFICATION_FAILED"].includes(step.key))) return false;
   return (
     Array.isArray(steps) &&
     steps.some(

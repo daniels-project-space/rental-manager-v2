@@ -11,6 +11,17 @@ export function loadWebsiteMonthlyRows(ctx: QueryCtx, start: string, end: string
   "website paid-revenue window");
 }
 
+/** Marketplace cancellation payouts use the invoice's estimated payout date. */
+export function loadHyggloCancellationMonthlyRows(ctx: QueryCtx, start: string, end: string, account: string | null) {
+  if (account === "dbcinema_web") return Promise.resolve([]);
+  return takeRentalHeadlineWindow(account
+    ? ctx.db.query("reservations").withIndex("by_account_cancellation_revenue_date", q =>
+        q.eq("account_slug", account).gte("cancellation_revenue_date", start).lte("cancellation_revenue_date", end))
+    : ctx.db.query("reservations").withIndex("by_cancellation_revenue_date", q =>
+        q.gte("cancellation_revenue_date", start).lte("cancellation_revenue_date", end)),
+  "Hygglo cancellation revenue window");
+}
+
 function sourceWindow(ctx: QueryCtx, field: "start_date" | "pickup_date", start: string, end: string, account: string | null) {
   if (account) {
     const query = field === "start_date"

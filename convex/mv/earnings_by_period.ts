@@ -16,7 +16,7 @@ import type { MutationCtx, QueryCtx } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
 import { internal } from "../_generated/api";
 import { ACCOUNTS, ACCOUNT_ALL } from "./constants";
-import { effectiveDate, isLive, netOf, revenueDate, type ReservationRow } from "../lib/reservations/predicates";
+import { effectiveDate, isLive, isPaidHyggloCancellation, netOf, revenueDate, type ReservationRow } from "../lib/reservations/predicates";
 import { isRealisedMonthRow } from "../lib/reservations/monthRevenue";
 import { OWNER_SHARE } from "../lib/missed_revenue";
 
@@ -25,11 +25,12 @@ export type Granularity = (typeof GRANULARITIES)[number];
 
 /** Months of history to keep in the MV. Caller slices the tail. */
 export const RETENTION_MONTHS = 24;
-export const EARNINGS_BASIS_VERSION = 2;
+export const EARNINGS_BASIS_VERSION = 3;
 
 type ReservationLike = Partial<Pick<ReservationRow,
   "status" | "is_obsolete" | "account_slug" | "start_date" | "end_date" |
-  "pickup_date" | "revenue_date" | "booking_status" | "site_rental_revenue" | "net_to_owner_gbp"
+  "pickup_date" | "revenue_date" | "booking_status" | "site_rental_revenue" | "net_to_owner_gbp" |
+  "hygglo_cancellation_revenue" | "cancellation_revenue_date"
 >> & {
   gross_paid_gbp?: number;
 };
@@ -100,7 +101,12 @@ export async function readEarningsSource(ctx: QueryCtx, account: string | null, 
     ? ctx.db.query("reservations").withIndex("by_account_revenue_date", q =>
         q.eq("account_slug", "dbcinema_web").gte("revenue_date", cutoff).lt("revenue_date", nextMonth)).collect()
     : Promise.resolve([]);
-  const batches = await Promise.all([start.collect(), pickup.collect(), payments]);
+  const cancellations = account
+    ? ctx.db.query("reservations").withIndex("by_account_cancellation_revenue_date", q =>
+        q.eq("account_slug", account).gte("cancellation_revenue_date", cutoff).lt("cancellation_revenue_date", nextMonth)).collect()
+    : ctx.db.query("reservations").withIndex("by_cancellation_revenue_date", q =>
+        q.gte("cancellation_revenue_date", cutoff).lt("cancellation_revenue_date", nextMonth)).collect();
+  const batches = await Promise.all([start.collect(), pickup.collect(), payments, cancellations]);
   return [...new Map(batches.flat().map(row => [row._id, row])).values()];
 }
 
@@ -117,6 +123,9 @@ export async function readCachedEarnings(ctx: QueryCtx, account: string, granula
 export function getEarningsContribution(
   reservation: ReservationLike,
 ): EarningsContribution | null {
+  if (reservation.status && isPaidHyggloCancellation({ ...reservation, status: reservation.status })) {
+    return { accountSlug: reservation.account_slug ?? null, date: reservation.hygglo_cancellation_revenue!.date, revenue: netOf(reservation) };
+  }
   if (reservation.account_slug === "dbcinema_web") {
     const row = reservation as ReservationRow;
     if (!isRealisedMonthRow(row)) return null;

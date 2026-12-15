@@ -2,6 +2,7 @@ import { disableReservationReadModel, syncReservationReadRecord } from "./reserv
 import type { WithoutSystemFields } from "convex/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
+import { internal } from "../_generated/api";
 import { effectiveDate, revenueDate } from "./reservations/predicates";
 import { beforeReservationStockPatch, beforeReservationStockDelete, invalidateStockWhen, stockReservationStatuses } from "./stock_input_cache";
 
@@ -42,6 +43,7 @@ export function revenueFactMatches(actual: Doc<"reservation_revenue_facts"> | nu
 const revenueFields = new Set([
   "status", "start_date", "end_date", "pickup_date", "revenue_date", "booking_status", "account_slug", "renter_id", "renter_name",
   "hygglo_order_id", "v1_rental_id", "is_obsolete", "order_step", "net_to_owner_gbp", "site_rental_revenue",
+  "hygglo_cancellation_revenue", "cancellation_revenue_date",
 ]);
 // Some real callers expose isolated Lab bookings through a reservation-shaped
 // type. Runtime ID validation keeps those out of production revenue facts.
@@ -100,18 +102,36 @@ async function remove(ctx: MutationCtx, id: ReservationId) {
   if (old) await ctx.db.delete(old._id);
 }
 
+/** A status change can follow an already archived payout. Recheck its provider state. */
+async function scheduleCancellationInvoiceReview(ctx: MutationCtx, row: Doc<"reservations">) {
+  if (!row.hygglo_order_id || !row.account_slug || row.account_slug === "dbcinema_web") return;
+  const invoice = await ctx.db.query("invoice_archive").withIndex("by_source", q =>
+    q.eq("account_slug", row.account_slug!).eq("source_id", row.hygglo_order_id!)).unique();
+  if (invoice?.status === "ready" && invoice.text_id && invoice.sha256) {
+    await ctx.scheduler.runAfter(0, internal.invoice_sync.reparseArchivedInvoice, { id: invoice._id });
+  }
+}
+
 export async function patchRevenueReservation(
   ctx: MutationCtx, id: ReservationId, patch: Partial<WithoutSystemFields<Doc<"reservations">>>,
+  options?: { skipCancellationRecheck?: boolean },
 ) {
   await beforeReservationStockPatch(ctx, id, patch);
   if (!isProductionReservation(ctx, id)) { await ctx.db.patch(id, patch); return; }
   return serialize(ctx, id, () => maintain(ctx, async () => {
-    await ctx.db.patch(id, patch);
-    if (Object.keys(patch).some(key => revenueFields.has(key))) {
-      if (patch.status !== undefined && patch.status !== "completed") await remove(ctx, id);
+    const previous = patch.status !== undefined ? await ctx.db.get(id) : null;
+    const safePatch = patch.status !== undefined && patch.status !== "cancelled" && previous?.hygglo_cancellation_revenue
+      ? { ...patch, hygglo_cancellation_revenue: undefined, cancellation_revenue_date: undefined } : patch;
+    await ctx.db.patch(id, safePatch);
+    if (Object.keys(safePatch).some(key => revenueFields.has(key))) {
+      if (safePatch.status !== undefined && safePatch.status !== "completed") await remove(ctx, id);
       else await refresh(ctx, id);
     }
     await syncReservationReadRecord(ctx, id);
+    if (!options?.skipCancellationRecheck && safePatch.status === "cancelled" && previous?.status !== "cancelled") {
+      const current = await ctx.db.get(id);
+      if (current) await scheduleCancellationInvoiceReview(ctx, current);
+    }
   }));
 }
 
@@ -123,6 +143,10 @@ export async function insertRevenueReservation(ctx: MutationCtx, row: WithoutSys
     if (affectsStock) await invalidateStockWhen(ctx, () => true);
     if (row.status === "completed") await refresh(ctx, id);
     await syncReservationReadRecord(ctx, id);
+    if (row.status === "cancelled") {
+      const current = await ctx.db.get(id);
+      if (current) await scheduleCancellationInvoiceReview(ctx, current);
+    }
   }));
   return id;
 }

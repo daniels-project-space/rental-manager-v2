@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
@@ -13,12 +13,12 @@ function source(id: string, fields: Record<string, any> = {}): Doc<"reservations
 }
 function fixture(initial: Record<string, any>[] = []) {
   const tables: Record<string, Record<string, any>[]> = { reservations:structuredClone(initial),
-    reservation_revenue_facts:[],reservation_revenue_ready:[],reservation_revenue_state:[],renter_bot_lab_bookings:[] };
+    reservation_revenue_facts:[],reservation_revenue_ready:[],reservation_revenue_state:[],renter_bot_lab_bookings:[],invoice_archive:[] };
   const reads: string[] = [], writes: string[] = [];
   const namespaces = new Map(Object.entries(tables).flatMap(([table,rows])=>rows.map(row=>[row._id,table] as const)));
   let next=0, failFactWrite=false;
   const clone=(value:any)=>structuredClone(value);
-  const ctx={db:{
+  const ctx={scheduler:{runAfter:vi.fn()},db:{
     normalizeId(table:string,id:string){return namespaces.get(id)===table||id.startsWith(table+":")?id:null;},
     async get(id:string){return clone(Object.values(tables).flat().find(row=>row._id===id)??null);},
     query(table:string){
@@ -46,6 +46,19 @@ function fixture(initial: Record<string, any>[] = []) {
 const ready=(f:ReturnType<typeof fixture>)=>f.tables.reservation_revenue_ready.push({_id:"reservation_revenue_ready:ready",_creationTime:1,key:"v1",ready:true,updated_at:1});
 
 describe("completed reservation revenue projection",()=>{
+  it("rechecks an existing paid-out invoice on every cancellation entry path and clears old payout evidence on reopening", async () => {
+    const f=fixture([source("one")]);
+    f.tables.invoice_archive.push({_id:"invoice_archive:one",account_slug:"leo",source_id:"one",status:"ready",text_id:"text",sha256:"hash"});
+    await patchRevenueReservation(f.ctx,source("one")._id,{status:"cancelled"});
+    expect(f.ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+    await patchRevenueReservation(f.ctx,source("one")._id,{hygglo_cancellation_revenue:{invoiceId:"invoice_archive:one" as any,amountPence:1880,date:"2026-10-06"},cancellation_revenue_date:"2026-10-06"});
+    await patchRevenueReservation(f.ctx,source("one")._id,{status:"completed"});
+    expect(f.tables.reservations[0].hygglo_cancellation_revenue).toBeUndefined();
+    expect(f.tables.reservations[0].cancellation_revenue_date).toBeUndefined();
+    const {_id,_creationTime,...row}=source("one",{status:"cancelled"});
+    await insertRevenueReservation(f.ctx,row);
+    expect(f.ctx.scheduler.runAfter).toHaveBeenCalledTimes(2);
+  });
   it("preserves canonical fields and excludes non-contributing records",()=>{
     expect(projectReservationRevenue(source("one",{pickup_date:"2026-09-30",image_hints:[{image_url:"private-image"}]}))).toMatchObject({effective_month:"2026-09",source_id:"reservations:one",source_creation_time:1,net_to_owner_gbp:100});
     expect(projectReservationRevenue(source("one"))).not.toHaveProperty("image_hints");

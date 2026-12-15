@@ -8,7 +8,9 @@ export function resolveHyggloRentalEarnings(
   gross: number | undefined,
   previous: { net?: number; review?: boolean; reported?: number },
   invoice?: Invoice | null,
-) {
+  providerRental?: number,
+  providerReturned = false,
+): { net?: number; review?: boolean; reported?: number; invoiceBacked?: boolean } {
   if (net === undefined || !Number.isFinite(net)) {
     return previous;
   }
@@ -16,8 +18,13 @@ export function resolveHyggloRentalEarnings(
     return { net, review: undefined, reported: undefined };
   }
   const rentalPence = invoice ? invoiceRentalNetPence(invoice) : undefined;
-  if (rentalPence !== undefined && invoice?.amounts?.payout === Math.round(net * 100)) {
-    return { net: rentalPence / 100, review: undefined, reported: net };
+  const providerNetPence = Math.round(net * 100);
+  const payoutMatches = invoice?.amounts?.payout === providerNetPence;
+  const rentalMatches = providerReturned && typeof providerRental === "number" && Number.isFinite(providerRental) &&
+    Math.round(providerRental * 100) === invoice?.amounts?.revenue &&
+    typeof invoice?.amounts?.payout === "number" && providerNetPence >= invoice.amounts.payout;
+  if (rentalPence !== undefined && (payoutMatches || rentalMatches)) {
+    return { net: rentalPence / 100, review: payoutMatches ? undefined : true as const, reported: net, invoiceBacked: true as const };
   }
   return { net: previous.net, review: true as const, reported: net };
 }

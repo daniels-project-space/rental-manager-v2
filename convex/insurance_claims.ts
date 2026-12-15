@@ -6,7 +6,9 @@ import { mutation, query } from "./owner_functions";
 import { v } from "convex/values";
 import type { Id } from "./_generated/dataModel";
 import type { MutationCtx } from "./_generated/server";
+import { internalMutation } from "./_generated/server";
 import { internal } from "./_generated/api";
+import { invoiceRentalNetPence } from "./lib/finance/invoices";
 import { renterMaps, renterForReservation } from "./lib/renters";
 import { ACCOUNT_SLUGS } from "./lib/reservations/accounts";
 
@@ -308,6 +310,7 @@ export const creditToRevenue = mutation({
   handler: async (ctx, { id, credited_to_month, payout_amount_gbp }) => {
     const row = await ctx.db.get(id);
     if (!row) throw Error("Claim not found");
+    if (row.duplicate_rental_invoice_id) throw Error("This entry duplicates rental proceeds already counted from its invoice");
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(credited_to_month)) throw Error("Credited month must be YYYY-MM");
     if (!Number.isFinite(payout_amount_gbp) || payout_amount_gbp <= 0) throw Error("Payout must be greater than zero");
     const now = Date.now();
@@ -328,6 +331,52 @@ export const creditToRevenue = mutation({
       ts: now,
     });
     await refreshClaimRevenue(ctx, row.account_slug);
+  },
+});
+
+/** Apply an owner-confirmed invoice split while retaining both original claim records. */
+export const reconcileInvoiceClaimSplit = internalMutation({
+  args: {
+    invoiceId: v.id("invoice_archive"), compensationClaimId: v.id("insurance_claims"),
+    duplicateClaimId: v.id("insurance_claims"), month: v.string(),
+    expectedCompensationPence: v.number(), expectedDuplicatePence: v.number(),
+  },
+  handler: async (ctx, args) => {
+    if (args.compensationClaimId === args.duplicateClaimId) throw Error("Claims must be distinct");
+    const [invoice, compensation, duplicate] = await Promise.all([
+      ctx.db.get(args.invoiceId), ctx.db.get(args.compensationClaimId), ctx.db.get(args.duplicateClaimId),
+    ]);
+    if (!invoice || !compensation || !duplicate) throw Error("Invoice or claim missing");
+    const rentalPence = invoiceRentalNetPence(invoice);
+    const compensationPence = invoice.amounts?.compensation;
+    if (rentalPence === undefined || !Number.isSafeInteger(compensationPence) || !compensationPence ||
+        Math.abs(args.expectedCompensationPence - compensationPence) > 50 ||
+        Math.abs(args.expectedDuplicatePence - rentalPence) > 50) throw Error("Invoice does not match the confirmed claim split");
+    if (compensation.credited_to_month !== args.month || duplicate.credited_to_month !== args.month ||
+        Math.round((compensation.payout_amount_gbp ?? 0) * 100) !== args.expectedCompensationPence ||
+        Math.round((duplicate.payout_amount_gbp ?? 0) * 100) !== args.expectedDuplicatePence ||
+        compensation.status !== "settled" || duplicate.status !== "settled" || duplicate.duplicate_rental_invoice_id ||
+        !compensation.item_name_canonical || compensation.item_name_canonical !== duplicate.item_name_canonical)
+      throw Error("Claim records changed since confirmation");
+    const linked = (await ctx.db.query("reservations").withIndex("by_hygglo_order_id", q =>
+      q.eq("hygglo_order_id", invoice.source_id)).collect()).filter(r => r.account_slug === invoice.account_slug);
+    if (linked.length !== 1 || Math.round((linked[0].net_to_owner_gbp ?? 0) * 100) !== rentalPence)
+      throw Error("Reconcile the invoice-backed rental first");
+    const reservationId = linked[0]._id;
+    if ((compensation.reservation_id && compensation.reservation_id !== reservationId) ||
+        (duplicate.reservation_id && duplicate.reservation_id !== reservationId)) throw Error("Claim linked to another rental");
+    await patchStockInput(ctx, compensation._id, { payout_amount_gbp: compensationPence / 100, reservation_id: reservationId });
+    await patchStockInput(ctx, duplicate._id, {
+      status: "closed", stage: "closed", credited_to_month: undefined, reservation_id: reservationId,
+      duplicate_rental_invoice_id: invoice._id,
+      description: [duplicate.description, `Duplicate of rental proceeds on Hygglo invoice ${invoice.source_id}; original claim and payout retained.`].filter(Boolean).join("\n"),
+    });
+    await ctx.db.insert("audit_log", { table_name: "insurance_claims", actor: "owner", op: "update", count: 2,
+      source_file: "insurance_claims.reconcileInvoiceClaimSplit", ts: Date.now(),
+      note: `Owner confirmed invoice ${invoice.source_id}: claim ${compensation._id} £${(args.expectedCompensationPence / 100).toFixed(2)} → £${(compensationPence / 100).toFixed(2)}; claim ${duplicate._id} £${(args.expectedDuplicatePence / 100).toFixed(2)} removed from ${args.month} revenue as duplicate rental proceeds. Records retained.` });
+    await refreshClaimRevenue(ctx, compensation.account_slug);
+    if (duplicate.account_slug && duplicate.account_slug !== compensation.account_slug) await refreshClaimRevenue(ctx, duplicate.account_slug);
+    return { applied: true };
   },
 });
 

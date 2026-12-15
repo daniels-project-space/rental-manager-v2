@@ -587,6 +587,9 @@ export async function corePoll(
       // rows for upload bandwidth); never sent to the upsert mutation.
       detail_payload: payload.order,
       ...(order_step_extracted && { order_step_extracted }),
+      provider_return_completed: providerReturnCompleted(payload.order),
+      provider_observed_at: fetchedAt,
+      provider_rental_price_gbp: payload.order?.price?.breakdown?.orderPrice?.amount,
       ...(awaitingOwnerAction !== undefined && {
         awaiting_owner_action: awaitingOwnerAction,
       }),

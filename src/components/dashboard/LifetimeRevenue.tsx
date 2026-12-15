@@ -366,10 +366,11 @@ export function LifetimeRevenue() {
         <CardHeader title="Lifetime Revenue" />
         {earningsReview && earningsReview.records.length > 0 && <details className="relative my-3 rounded-xl border border-amber-400/30 bg-amber-400/5 px-3 py-2.5 text-xs text-amber-100">
           <summary className="cursor-pointer font-medium">Some Hygglo earnings need review</summary>
-          <p className="mt-2">Hygglo reported more than the booking total. An invoice is needed to separate rental income from any compensation.</p>
+          <p className="mt-2">Hygglo reported an amount that needs checking against the invoice and any separate compensation.</p>
           {earningsReview.records.map(r => <div key={r.id} className="mt-2">
             {r.month ?? "Undated"} · {r.account ?? "Account unknown"} · order {r.order ?? "unknown"}
             {typeof r.currentlyCounted === "number" ? ` · £${r.currentlyCounted.toFixed(2)} currently counted` : " · no amount currently counted"}
+            {typeof r.reported === "number" && ` · £${r.reported.toFixed(2)} reported by Hygglo`}
           </div>)}
           {earningsReview.truncated && <p className="mt-2">More orders need review.</p>}
         </details>}

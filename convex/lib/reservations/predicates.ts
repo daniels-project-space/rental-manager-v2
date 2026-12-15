@@ -40,6 +40,8 @@ export type ReservationRow = {
   return_date?: string;
   revenue_date?: string;
   site_rental_revenue?: { complete: boolean };
+  hygglo_cancellation_revenue?: { invoiceId: string; amountPence: number; date: string };
+  cancellation_revenue_date?: string;
   hygglo_order_id?: string;
   v1_rental_id?: string;
   account_slug?: string;
@@ -73,11 +75,20 @@ export function effectiveDate(r: { pickup_date?: string; start_date?: string }):
 
 /** Direct-site revenue is attributed to payment month; rental dates remain operational dates. */
 export function revenueDate(r: ReservationRow): string | undefined {
+  if (isPaidHyggloCancellation(r)) return r.hygglo_cancellation_revenue!.date;
   if (r.account_slug === "dbcinema_web" && r.site_rental_revenue) {
     return isPaidWebsiteRevenue(r) ? r.revenue_date : undefined;
   }
   if (isPaidWebsiteRevenue(r) && r.revenue_date) return r.revenue_date;
   return effectiveDate(r);
+}
+
+/** An archived paid-out invoice is the evidence for retained cancellation income. */
+export function isPaidHyggloCancellation(r: Pick<ReservationRow, "account_slug" | "status" | "hygglo_cancellation_revenue" | "cancellation_revenue_date">): boolean {
+  const fact = r.hygglo_cancellation_revenue;
+  return r.account_slug !== "dbcinema_web" && r.status === "cancelled" && !!fact &&
+    fact.date === r.cancellation_revenue_date && /^\d{4}-\d{2}-\d{2}$/.test(fact.date) &&
+    Number.isSafeInteger(fact.amountPence) && fact.amountPence > 0;
 }
 
 /** Website bookings count as revenue once paid, even while document verification is pending. */
@@ -111,7 +122,8 @@ export function displayReturnDate(r: { return_date?: string; end_date?: string }
 }
 
 /** Net amount the owner keeps (after Hygglo's platform fee). */
-export function netOf(r: { net_to_owner_gbp?: number }): number {
+export function netOf(r: { net_to_owner_gbp?: number; account_slug?: string; status?: string; hygglo_cancellation_revenue?: ReservationRow["hygglo_cancellation_revenue"]; cancellation_revenue_date?: string }): number {
+  if (r.status && isPaidHyggloCancellation({ ...r, status: r.status })) return r.hygglo_cancellation_revenue!.amountPence / 100;
   return r.net_to_owner_gbp ?? 0;
 }
 

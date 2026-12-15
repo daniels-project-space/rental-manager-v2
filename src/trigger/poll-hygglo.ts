@@ -115,6 +115,7 @@ type OrderDetail = {
     total?: number;
     ownerEarnings?: number;
     breakdown?: {
+      orderPrice?: { amount?: number };
       totalPrice?: { amount?: number };
       lenderEarnings?: { amount?: number };
     };
@@ -184,6 +185,9 @@ type OrderReservationPayload = {
     | "REQUEST" | "APPROVED" | "FUNDS_RESERVED" | "VERIFIED"
     | "BOOKED_AFTER_VERIFIED" | "DELIVERED" | "RETURNED" | "REVIEWED"
     | "CANCELED" | "VERIFICATION_FAILED";
+  provider_return_completed?: boolean;
+  provider_observed_at?: number;
+  provider_rental_price_gbp?: number;
   /** 2026-06-23 — Hygglo actions map offers accept/deny (awaiting owner approval). */
   awaiting_owner_action?: boolean;
   /** 2026-06-26 — granular owner actions (accept vs deny) for state-aware UI. */
@@ -333,6 +337,9 @@ async function scrapeAccountViaCore(
     // common non-denial newly-inserted path). Falls back to `order` then {}.
     detail_payload: (r.detail_payload ?? r.order ?? {}) as OrderDetail,
     order_step_extracted: r.order_step_extracted,
+    provider_return_completed: r.provider_return_completed,
+    provider_observed_at: r.provider_observed_at,
+    provider_rental_price_gbp: r.provider_rental_price_gbp,
     awaiting_owner_action: r.awaiting_owner_action,
     can_accept: r.can_accept,
     can_deny: r.can_deny,
@@ -825,6 +832,9 @@ export const pollHyggloInbox = schedules.task({
                 duration_days: payload.duration_days,
                 ...(needsRawOrder && { order: payload.order }),
                 ...(orderStepExtracted && { order_step_extracted: orderStepExtracted }),
+                provider_return_completed: payload.provider_return_completed ?? providerReturnCompleted(payload.order),
+                provider_observed_at: payload.provider_observed_at ?? observedAt,
+                provider_rental_price_gbp: payload.provider_rental_price_gbp ?? payload.order?.price?.breakdown?.orderPrice?.amount,
                 ...(payload.awaiting_owner_action !== undefined && { awaiting_owner_action: payload.awaiting_owner_action }),
                 ...(payload.can_accept !== undefined && { can_accept: payload.can_accept }),
                 ...(payload.can_deny !== undefined && { can_deny: payload.can_deny }),

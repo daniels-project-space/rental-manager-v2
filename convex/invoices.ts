@@ -12,6 +12,7 @@ import { patchInvoice, readInvoiceGroups, recordInvoiceStats } from "./lib/invoi
 import { invoiceRentalNetPence } from "./lib/finance/invoices";
 import { patchRevenueReservation } from "./lib/reservation_revenue";
 import { applyReservationEarningsChanges, getEarningsContribution } from "./mv/earnings_by_period";
+import { providerReturnCompleted } from "../src/lib/provider-return-evidence";
 import type { Doc } from "./_generated/dataModel";
 import type { MutationCtx } from "./_generated/server";
 
@@ -21,27 +22,45 @@ const amountsValidator = v.object({
   compensation: v.optional(v.number()), currency: v.string(),
 });
 
-async function reconcileCompensatedRental(ctx: MutationCtx, row: Doc<"invoice_archive">, amounts: NonNullable<Doc<"invoice_archive">["amounts"]>) {
-  if ((amounts.compensation ?? 0) <= 0) return;
-  const rentalPence = invoiceRentalNetPence({ status: "ready", amounts });
-  if (rentalPence === undefined) throw Error("Compensation invoice did not reconcile");
+async function reconcileInvoiceRental(ctx: MutationCtx, row: Doc<"invoice_archive">, amounts: NonNullable<Doc<"invoice_archive">["amounts"]>, verified: boolean, providerCancelled = false, observedAt?: number, providerReturned = false, providerNetPence?: number) {
+  const rentalPence = verified ? invoiceRentalNetPence({ status: "ready", amounts }) : undefined;
+  if (verified && rentalPence === undefined) throw Error("Invoice did not reconcile");
   const rows = await ctx.db.query("reservations")
     .withIndex("by_hygglo_order_id", q => q.eq("hygglo_order_id", row.source_id)).collect();
   const changes = [];
   for (const reservation of rows) {
-    if (reservation.account_slug !== row.account_slug || reservation.is_obsolete ||
-        !["confirmed", "completed"].includes(reservation.status)) continue;
-    const net = rentalPence / 100;
-    if (reservation.net_to_owner_gbp === net && !reservation.hygglo_income_review) continue;
-    const patch = { net_to_owner_gbp: net, hygglo_income_review: undefined };
+    if (reservation.account_slug !== row.account_slug || reservation.account_slug === "dbcinema_web") continue;
+    let patch: Partial<Doc<"reservations">>;
+    if (reservation.status === "cancelled") {
+      const date = row.date.slice(0, 10);
+      const valid = rentalPence !== undefined && rentalPence > 0 && /^\d{4}-\d{2}-\d{2}$/.test(date);
+      const existing = reservation.hygglo_cancellation_revenue;
+      if (valid && providerCancelled) {
+        if (existing?.invoiceId === row._id && existing.amountPence === rentalPence && existing.date === date && reservation.cancellation_revenue_date === date) continue;
+        patch = { hygglo_cancellation_revenue: { invoiceId: row._id, amountPence: rentalPence!, date }, cancellation_revenue_date: date,
+          ...(observedAt !== undefined && { provider_state_observed_at: observedAt }) };
+      } else {
+        if (valid && existing?.invoiceId === row._id && existing.amountPence === rentalPence && existing.date === date) continue;
+        if (existing?.invoiceId !== row._id) continue;
+        patch = { hygglo_cancellation_revenue: undefined, cancellation_revenue_date: undefined };
+      }
+    } else {
+      const unexplained = providerNetPence !== undefined && providerNetPence !== amounts.payout;
+      if (!verified || !providerReturned || rentalPence === undefined || ((amounts.compensation ?? 0) <= 0 && !unexplained) || reservation.is_obsolete ||
+          !["confirmed", "completed"].includes(reservation.status)) continue;
+      const net = rentalPence / 100;
+      if (reservation.net_to_owner_gbp === net && !!reservation.hygglo_income_review === unexplained) continue;
+      patch = { net_to_owner_gbp: net, hygglo_income_review: unexplained ? true : undefined,
+        ...(providerNetPence !== undefined && { hygglo_reported_income_gbp: providerNetPence / 100 }) };
+    }
     const previousNet = reservation.net_to_owner_gbp;
     const before = getEarningsContribution(reservation);
     const after = getEarningsContribution({ ...reservation, ...patch });
     await patchRevenueReservation(ctx, reservation._id, patch);
     await ctx.db.insert("audit_log", {
       table_name: "reservations", actor: "invoice_reconciliation", op: "update", count: 1,
-      source_file: "invoices.reconcileCompensatedRental",
-      note: `Order ${row.source_id} rental earnings ${previousNet ?? "unknown"} → ${net} GBP from invoice ${row._id}`,
+      source_file: "invoices.reconcileInvoiceRental",
+      note: `Order ${row.source_id} invoice ${row._id} reconciled; previous rental earnings ${previousNet ?? "unknown"} GBP`,
       ts: Date.now(),
     });
     changes.push({ before, after });
@@ -286,35 +305,113 @@ export const finish = internalMutation({
       lease_until: 0,
       updated_at: Date.now(),
     });
-    if (args.verified) await reconcileCompensatedRental(ctx, row, args.amounts);
+    await reconcileInvoiceRental(ctx, row, args.amounts, args.verified);
+    if (args.verified) {
+      const reservations = await ctx.db.query("reservations").withIndex("by_hygglo_order_id", q => q.eq("hygglo_order_id", row.source_id)).collect();
+      if ((args.amounts.compensation ?? 0) > 0 || reservations.some(r => r.account_slug === row.account_slug && r.status === "cancelled")) {
+        await ctx.scheduler.runAfter(0, internal.invoice_sync.reparseArchivedInvoice, { id: row._id });
+      }
+    }
   },
 });
 
 /** Read the immutable archived text pointer for an explicitly targeted reparse. */
-export const archivedCompensationSource = internalQuery({
+export const archivedInvoiceSource = internalQuery({
   args: { id: v.id("invoice_archive") },
   handler: async (ctx, { id }) => {
     const row = await ctx.db.get(id);
-    if (!row?.text_id || !row.sha256 || row.status === "downloading") return null;
-    return { textId: row.text_id, sha: row.sha256 };
+    if (!row?.text_id || !row.sha256) return null;
+    if (row.status === "downloading") return { busy: true as const };
+    const reservations = await ctx.db.query("reservations").withIndex("by_hygglo_order_id", q => q.eq("hygglo_order_id", row.source_id)).collect();
+    return { busy: false as const, textId: row.text_id, sha: row.sha256, account: row.account_slug, order: row.source_id, date: row.date,
+      reservations: reservations.filter(r => r.account_slug === row.account_slug).map(r => ({
+        id: r._id, status: r.status, step: r.order_step, obsolete: r.is_obsolete, lastPolledAt: r.last_polled_at, stateObservedAt: r.provider_state_observed_at,
+      })) };
   },
 });
 
 /** Compare the archive identity again so a delayed reparse cannot overwrite a newer invoice. */
-export const reconcileArchivedCompensation = internalMutation({
-  args: { id: v.id("invoice_archive"), textId: v.id("_storage"), sha: v.string(), amounts: amountsValidator },
+export const reconcileArchivedInvoice = internalMutation({
+  args: { id: v.id("invoice_archive"), textId: v.id("_storage"), sha: v.string(), amounts: amountsValidator,
+    expectedDate: v.string(), payoutDate: v.string(),
+    providerSteps: v.array(v.object({ key: v.string(), active: v.boolean(), completed: v.boolean(), failure: v.boolean() })),
+    observedAt: v.number(), providerNetPence: v.number(), providerRentalPence: v.optional(v.number()),
+    reservations: v.array(v.object({ id: v.id("reservations"), status: v.string(), step: v.optional(v.string()), obsolete: v.optional(v.boolean()), lastPolledAt: v.optional(v.number()), stateObservedAt: v.optional(v.number()) })) },
   handler: async (ctx, args) => {
     const row = await ctx.db.get(args.id);
-    if (!row || row.status === "downloading" || row.text_id !== args.textId || row.sha256 !== args.sha) {
+    if (!row || row.status === "downloading" || row.text_id !== args.textId || row.sha256 !== args.sha || row.date !== args.expectedDate) {
       return { applied: false };
     }
-    if ((args.amounts.compensation ?? 0) <= 0 || invoiceRentalNetPence({ status: "ready", amounts: args.amounts }) === undefined) {
-      throw Error("Archived compensation invoice did not reconcile");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(args.payoutDate)) return { applied: false };
+    if (invoiceRentalNetPence({ status: "ready", amounts: args.amounts }) === undefined) {
+      throw Error("Archived invoice did not reconcile");
     }
-    if (row.status !== "ready" || JSON.stringify(row.amounts) !== JSON.stringify(args.amounts)) {
-      await patchInvoice(ctx, row._id, { status: "ready", amounts: args.amounts, error: undefined, updated_at: Date.now() });
+    if (!Number.isSafeInteger(args.providerNetPence)) return { applied: false };
+    const linked = (await ctx.db.query("reservations").withIndex("by_hygglo_order_id", q =>
+      q.eq("hygglo_order_id", row.source_id)).collect()).filter(r => r.account_slug === row.account_slug);
+    if (linked.length !== args.reservations.length || linked.some(r => !args.reservations.some(s => s.id === r._id))) return { applied: false };
+    for (const snapshot of args.reservations) {
+      const current = await ctx.db.get(snapshot.id);
+      if (!current || current.status !== snapshot.status || current.order_step !== snapshot.step ||
+          current.is_obsolete !== snapshot.obsolete || current.last_polled_at !== snapshot.lastPolledAt ||
+          current.provider_state_observed_at !== snapshot.stateObservedAt ||
+          (current.provider_state_observed_at !== undefined && current.provider_state_observed_at > args.observedAt) ||
+          current.account_slug !== row.account_slug || current.hygglo_order_id !== row.source_id) return { applied: false };
     }
-    await reconcileCompensatedRental(ctx, row, args.amounts);
+    const providerReturned = providerReturnCompleted({ steps: args.providerSteps });
+    const providerCancelled = args.providerSteps.some(s => s.active && ["CANCELED", "DENIED", "VERIFICATION_FAILED"].includes(s.key));
+    if (!providerReturned && !providerCancelled) return { applied: false };
+    const payoutMatches = args.providerNetPence === args.amounts.payout;
+    const rentalMatches = providerReturned && args.providerRentalPence === args.amounts.revenue &&
+      typeof args.amounts.payout === "number" && args.providerNetPence >= args.amounts.payout;
+    if (!payoutMatches && !rentalMatches) {
+      for (const snapshot of args.reservations) {
+        const reservation = await ctx.db.get(snapshot.id);
+        if (!reservation || (reservation.hygglo_income_review && reservation.hygglo_reported_income_gbp === args.providerNetPence / 100)) continue;
+        await patchRevenueReservation(ctx, reservation._id, { hygglo_income_review: true, hygglo_reported_income_gbp: args.providerNetPence / 100 });
+        await ctx.db.insert("audit_log", { table_name: "reservations", actor: "invoice_reconciliation", op: "update", count: 1,
+          source_file: "invoices.reconcileArchivedInvoice", note: `Order ${row.source_id} flagged because provider earnings do not reconcile to invoice ${row._id}`, ts: Date.now() });
+      }
+      return { applied: false, reason: "amount_mismatch" as const };
+    }
+    if (providerReturned) {
+      for (const snapshot of args.reservations) {
+        const reservation = await ctx.db.get(snapshot.id);
+        if (!reservation || (reservation.status !== "cancelled" && !reservation.is_obsolete)) continue;
+        const patch = { status: "completed", order_step: "REVIEWED" as const, is_obsolete: false,
+          obsolete_reason: undefined, obsolete_at: undefined, hygglo_cancellation_revenue: undefined, cancellation_revenue_date: undefined,
+          net_to_owner_gbp: invoiceRentalNetPence({ status: "ready", amounts: args.amounts })! / 100,
+          hygglo_income_review: payoutMatches ? undefined : true, hygglo_reported_income_gbp: args.providerNetPence / 100,
+          provider_state_observed_at: args.observedAt };
+        const before = getEarningsContribution(reservation), after = getEarningsContribution({ ...reservation, ...patch });
+        await patchRevenueReservation(ctx, reservation._id, patch, { skipCancellationRecheck: true });
+        await ctx.db.insert("audit_log", { table_name: "reservations", actor: "invoice_reconciliation", op: "update", count: 1,
+          source_file: "invoices.reconcileArchivedInvoice", note: `Order ${row.source_id} restored as returned using provider and invoice ${row._id}`, ts: Date.now() });
+        await applyReservationEarningsChanges(ctx, [{ before, after }]);
+        await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.refresh, {});
+      }
+    }
+    if (providerCancelled) {
+      const step = args.providerSteps.find(s => s.active && ["CANCELED", "DENIED", "VERIFICATION_FAILED"].includes(s.key))!.key;
+      for (const snapshot of args.reservations) {
+        const reservation = await ctx.db.get(snapshot.id);
+        if (!reservation || (reservation.status === "cancelled" && reservation.is_obsolete)) continue;
+        const patch = { status: "cancelled", is_obsolete: true,
+          ...(step !== "DENIED" && { order_step: step as "CANCELED" | "VERIFICATION_FAILED" }),
+          obsolete_reason: step === "DENIED" ? "owner_denied" as const : step === "VERIFICATION_FAILED" ? "verification_failed" as const : "renter_cancelled" as const,
+          provider_state_observed_at: args.observedAt };
+        const before = getEarningsContribution(reservation), after = getEarningsContribution({ ...reservation, ...patch });
+        await patchRevenueReservation(ctx, reservation._id, patch, { skipCancellationRecheck: true });
+        await ctx.db.insert("audit_log", { table_name: "reservations", actor: "invoice_reconciliation", op: "update", count: 1,
+          source_file: "invoices.reconcileArchivedInvoice", note: `Order ${row.source_id} marked cancelled using current provider status`, ts: Date.now() });
+        await applyReservationEarningsChanges(ctx, [{ before, after }]);
+        await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.refresh, {});
+      }
+    }
+    if (row.status !== "ready" || row.date !== args.payoutDate || JSON.stringify(row.amounts) !== JSON.stringify(args.amounts)) {
+      await patchInvoice(ctx, row._id, { status: "ready", date: args.payoutDate, amounts: args.amounts, error: undefined, updated_at: Date.now() });
+    }
+    await reconcileInvoiceRental(ctx, { ...row, date: args.payoutDate }, args.amounts, true, providerCancelled, args.observedAt, providerReturned, args.providerNetPence);
     return { applied: true };
   },
 });

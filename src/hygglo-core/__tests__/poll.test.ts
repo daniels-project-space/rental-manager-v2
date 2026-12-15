@@ -154,6 +154,7 @@ describe("bounded stale-custody reconciliation",()=>{
     const result=await corePoll("test-account",{core,getCustodyReconciliationIds:async()=>["901"]});
     expect(core.getOrder).toHaveBeenCalledWith(901);
     expect(result.reservations[0].order_step_extracted).toBe("REVIEWED");
+    expect(result.reservations[0].provider_return_completed).toBe(true);
     expect(result.presentOrderIds).toEqual([]);
     expect(result.meta.orders_listed).toBe(0);
   });
@@ -162,6 +163,7 @@ describe("bounded stale-custody reconciliation",()=>{
     const result=await corePoll("test-account",{core,getStoredActivity:async()=>({"902":{latest_activity:123,has_order_step:true}}),getCustodyReconciliationIds:async()=>["902"]});
     expect(core.getOrder).toHaveBeenCalledWith(902);
     expect(result.reservations[0].order_step_extracted).toBe("RETURNED");
+    expect(result.reservations[0].provider_return_completed).toBe(false);
   });
   it("keeps recovery out of frequent operational polling",async()=>{
     const getCustodyReconciliationIds=vi.fn(async()=>["901"]),core=makeMockCore({ordersByFilter:{},details:{}});

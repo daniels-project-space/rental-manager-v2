@@ -11,6 +11,7 @@ import {
 import { PDFParse } from "pdf-parse";
 import { createHash } from "node:crypto";
 import { invoiceAmounts } from "./lib/finance/invoices";
+import { providerReturnCompleted } from "../src/lib/provider-return-evidence";
 async function auth(account: string) {
   return getHyggloAccessToken({
     ...(await getAccountCredentials(account)),
@@ -84,19 +85,64 @@ export const syncNow = action({
   },
 });
 
-/** Reparse an already archived invoice without redownloading or changing provider data. */
-export const reparseArchivedCompensation = internalAction({
-  args: { id: v.id("invoice_archive") },
-  handler: async (ctx, { id }): Promise<{ applied: boolean }> => {
-    const source = await ctx.runQuery(internal.invoices.archivedCompensationSource, { id });
+/** Recheck a saved invoice and its current provider order without changing provider data. */
+export const reparseArchivedInvoice = internalAction({
+  args: { id: v.id("invoice_archive"), attempt: v.optional(v.number()) },
+  handler: async (ctx, { id, attempt = 0 }): Promise<{ applied: boolean }> => {
+    const retry = async () => {
+      if (Number.isInteger(attempt) && attempt >= 0 && attempt < 2) {
+        await ctx.scheduler.runAfter(30000 * 2 ** attempt, internal.invoice_sync.reparseArchivedInvoice, { id, attempt: attempt + 1 });
+      }
+      return { applied: false };
+    };
+    const source = await ctx.runQuery(internal.invoices.archivedInvoiceSource, { id });
     if (!source) return { applied: false };
+    if (source.busy) return await retry();
     const blob = await ctx.storage.get(source.textId);
     if (!blob) return { applied: false };
     const parsed = invoiceAmounts(await blob.text());
-    if (!parsed.verified || !(parsed.amounts.compensation && parsed.amounts.compensation > 0)) return { applied: false };
-    return await ctx.runMutation(internal.invoices.reconcileArchivedCompensation, {
-      id, textId: source.textId, sha: source.sha, amounts: parsed.amounts,
+    if (!parsed.verified) return { applied: false };
+    let response: Response, paidOutResponse: Response;
+    const observedAt = Date.now();
+    try {
+      const token = await auth(source.account);
+      [response, paidOutResponse] = await Promise.all([
+        fetch(`${HYGGLO_API_BASE}/v4/my/orders/${encodeURIComponent(source.order)}?timezone=Europe/London`, {
+          headers: hyggloAuthHeaders(token, "GB"), signal: AbortSignal.timeout(30000),
+        }),
+        fetch(`${HYGGLO_API_BASE}/v4/my/orders/paid-out`, {
+          headers: hyggloAuthHeaders(token, "GB"), signal: AbortSignal.timeout(30000),
+        }),
+      ]);
+    } catch (error) {
+      if (error instanceof Error && /\b(?:401|403)\b/.test(error.message)) return { applied: false };
+      return await retry();
+    }
+    if (!response.ok) return response.status === 429 || response.status >= 500 ? await retry() : { applied: false };
+    if (!paidOutResponse.ok) return paidOutResponse.status === 429 || paidOutResponse.status >= 500 ? await retry() : { applied: false };
+    const paidOut: unknown = await paidOutResponse.json();
+    if (!Array.isArray(paidOut)) return { applied: false };
+    const payout = paidOut.find((entry: { id?: number | string } | null) => entry && String(entry.id) === source.order) as { estimatedPayoutDate?: string } | undefined;
+    const payoutDate = typeof payout?.estimatedPayoutDate === "string" ? payout.estimatedPayoutDate.slice(0, 10) : undefined;
+    if (!payoutDate || !/^\d{4}-\d{2}-\d{2}$/.test(payoutDate)) return { applied: false };
+    const order: { id?: number | string; price?: { currency?: string; ownerEarnings?: number; breakdown?: { lenderEarnings?: { amount?: number }; orderPrice?: { amount?: number } } };
+      steps?: Array<{ key?: string; active?: boolean; completed?: boolean; failure?: boolean }> } = await response.json();
+    if (String(order.id) !== source.order || !Array.isArray(order.steps) || !order.steps.length) return { applied: false };
+    const providerNet = order.price?.breakdown?.lenderEarnings?.amount ?? order.price?.ownerEarnings;
+    const providerRental = order.price?.breakdown?.orderPrice?.amount;
+    if (order.price?.currency !== "GBP" || typeof providerNet !== "number" || !Number.isFinite(providerNet)) return { applied: false };
+    const providerNetPence = Math.round(providerNet * 100);
+    const providerRentalPence = typeof providerRental === "number" && Number.isFinite(providerRental) ? Math.round(providerRental * 100) : undefined;
+    const providerSteps = order.steps.filter(s => typeof s.key === "string").map(s => ({
+      key: s.key!, active: s.active === true, completed: s.completed === true, failure: s.failure === true,
+    }));
+    if (!providerReturnCompleted({ steps: providerSteps }) &&
+        !providerSteps.some(s => s.active && ["CANCELED", "DENIED", "VERIFICATION_FAILED"].includes(s.key))) return { applied: false };
+    const result = await ctx.runMutation(internal.invoices.reconcileArchivedInvoice, {
+      id, textId: source.textId, sha: source.sha, amounts: parsed.amounts, providerSteps, reservations: source.reservations, observedAt,
+      expectedDate: source.date, payoutDate, providerNetPence, ...(providerRentalPence !== undefined && { providerRentalPence }),
     });
+    return result.applied ? result : "reason" in result && result.reason === "amount_mismatch" ? { applied: false } : await retry();
   },
 });
 export const drain = internalAction({
