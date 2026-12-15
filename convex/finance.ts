@@ -7,7 +7,7 @@ import type { QueryCtx } from "./_generated/server";
 import type { Doc } from "./_generated/dataModel";
 async function monthSource(ctx: QueryCtx, month: string) {
   const end = month + "-32";
-  const [starting, pickedUp, claims] = await Promise.all([
+  const [starting, pickedUp, websitePaid, paidCancellations, claims] = await Promise.all([
     ctx.db
       .query("reservations")
       .withIndex("by_start_date", (q) =>
@@ -20,10 +20,22 @@ async function monthSource(ctx: QueryCtx, month: string) {
         q.gte("pickup_date", month + "-01").lt("pickup_date", end),
       )
       .collect(),
+    ctx.db
+      .query("reservations")
+      .withIndex("by_account_revenue_date", (q) =>
+        q.eq("account_slug", "dbcinema_web").gte("revenue_date", month + "-01").lt("revenue_date", end),
+      )
+      .collect(),
+    ctx.db
+      .query("reservations")
+      .withIndex("by_cancellation_revenue_date", (q) =>
+        q.gte("cancellation_revenue_date", month + "-01").lt("cancellation_revenue_date", end),
+      )
+      .collect(),
     ctx.db.query("insurance_claims").collect(),
   ]);
   const rentals = Array.from(
-    new Map([...starting, ...pickedUp].map((r) => [r._id, r])).values(),
+    new Map([...starting, ...pickedUp, ...websitePaid, ...paidCancellations].map((r) => [r._id, r])).values(),
   );
   return pence(
     realisedMonthRevenue(rentals, month).netGbp +

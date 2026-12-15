@@ -9,7 +9,7 @@ import { confirmedForDemandWindow } from "./lib/missed_revenue";
 
 type FilterSet = Record<string, Array<{ op: string; value: unknown }>>;
 
-function makeEmptyContext(reservationRows: any[] = [], insuranceClaimRows: any[] = []) {
+function makeEmptyContext(reservationRows: any[] = [], insuranceClaimRows: any[] = [], stockReviews: any[] = []) {
   const reservationReads: Array<{ index: string; filters: FilterSet }> = [];
   const collectedReads: Array<{ table: string; index: string; filters: FilterSet }> = [];
   const db = {
@@ -55,6 +55,7 @@ function makeEmptyContext(reservationRows: any[] = [], insuranceClaimRows: any[]
           collectedReads.push({ table, index, filters: structuredClone(filters) });
           if (table === "reservations") reservationReads.push({ index, filters: structuredClone(filters) });
           if (table === "insurance_claims") return insuranceClaimRows;
+          if (table === "website_stock_review_alerts") return stockReviews;
           if (table !== "reservations") return [];
           const matches = reservationRows.filter((row) => Object.entries(filters).every(([field, entries]) =>
             entries.every(({ op, value }) => op === "eq" ? row[field] === value
@@ -392,6 +393,15 @@ describe("missed-revenue capacity reservation reads", () => {
 
 
 describe("actual headline handler reuses confirmed pickup rows", () => {
+  it("shows a bounded stock-review count without exposing booking identifiers", async () => {
+    const reviews = Array.from({ length: 22 }, (_, i) => ({ bookingId: `private-${i}`, updatedAt: i }));
+    const { ctx } = makeEmptyContext([], [], reviews);
+    const result = await (getRentalHeadlineStats as any)._handler(ctx, { accountSlug: null });
+    expect(result.website_stock_review).toEqual({ count: 20, hasMore: true });
+    expect(JSON.stringify(result.website_stock_review)).not.toContain('private-');
+    const other = await (getRentalHeadlineStats as any)._handler(ctx, { accountSlug: 'leo' });
+    expect(other.website_stock_review).toEqual({ count: 0, hasMore: false });
+  });
   it("keeps exact website handover endpoints consistent across live and cached Active Rentals", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-25T12:00:00Z"));

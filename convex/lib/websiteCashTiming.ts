@@ -16,6 +16,11 @@ const add = (a: CashAmounts, b: CashAmounts): CashAmounts => ({
 const net = (amounts: CashAmounts) => amounts.receivedPence - amounts.refundedPence;
 const total = (timing: CashTiming) => timing.dated.reduce(add, timing.undated);
 const safeNonNegative = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+const sameAmounts = (a: CashAmounts, b: CashAmounts) => a.receivedPence === b.receivedPence &&
+  a.refundedPence === b.refundedPence && a.count === b.count;
+const sameTiming = (a: CashTiming, b: CashTiming) => sameAmounts(a.undated, b.undated) &&
+  a.dated.length === b.dated.length && a.dated.every((day, index) =>
+    day.date === b.dated[index].date && sameAmounts(day, b.dated[index]));
 
 function amounts(input: unknown): CashAmounts | null {
   if (!input || typeof input !== "object") return null;
@@ -68,7 +73,7 @@ export async function syncWebsiteCashTiming(
     q.eq("reservationId", reservationId)).unique();
   if (previous && revision < previous.revision) return false;
   if (previous && revision === previous.revision &&
-      (!cash || JSON.stringify(previous.timing) === JSON.stringify(cash) || !preservesDateProof(previous.timing, cash))) return false;
+      (!cash || sameTiming(previous.timing, cash) || !preservesDateProof(previous.timing, cash))) return false;
   if (!previous && !cash) return false;
 
   const oldMonths = previous ? await ctx.db.query("website_cash_months").withIndex("by_reservation", q =>

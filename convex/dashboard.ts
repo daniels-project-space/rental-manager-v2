@@ -3441,6 +3441,11 @@ async function loadRentalHeadlineStats(
       ? sum + payout
       : sum;
   }, 0);
+  // The direct dashboard can show a count without exposing booking IDs or
+  // customer details. Individual review links remain owner-only.
+  const websiteStockReviews = accountSlug === null || accountSlug === "dbcinema_web"
+    ? await ctx.db.query("website_stock_review_alerts").withIndex("by_updated").order("desc").take(21)
+    : [];
   // The confirmed income total includes payouts credited to the month once.
   const confirmedRevenue = Math.round((monthly.netGbp + claimsThisMonth) * 100) / 100;
   const earnedRevenue = Math.round((earnedThisMonth + claimsThisMonth) * 100) / 100;
@@ -3484,6 +3489,7 @@ async function loadRentalHeadlineStats(
     }).slice(0, 30);
 
   return {
+    website_stock_review: { count: Math.min(20, websiteStockReviews.length), hasMore: websiteStockReviews.length > 20 },
     active: {
       total: ongoingRows.length + upcomingRows.length,
       ongoing_count: ongoingRows.length,
