@@ -211,6 +211,7 @@
       "src/components/dashboard/SettingsDrawer.tsx",
       "src/components/dashboard/StatPackingGrid.tsx",
       "src/components/dashboard/StatsGrid.tsx",
+      "src/components/dashboard/StockReviewNotice.tsx",
       "src/components/dashboard/StorefrontSubstitutionReview.tsx",
       "src/components/dashboard/TaxSummary.tsx",
       "src/components/dashboard/TodoWidget.tsx",
