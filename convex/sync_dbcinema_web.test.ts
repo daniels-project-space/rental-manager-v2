@@ -251,7 +251,10 @@ function legacyRevenueFields(row: any, source: ReturnType<typeof booking>, versi
  // Version 7 deliberately omits original gross. Restore its exact v4–v6
  // write-set position when constructing a replay fixture.
  const fields = Object.fromEntries(Object.entries(projected).flatMap(([key, value]) => key === 'net_to_owner_gbp'
-  ? [['gross_paid_gbp', source.total - source.depositAmount], [key, value]] : [[key, value]]));
+  ? [['gross_paid_gbp', source.total - source.depositAmount], [key, value]]
+  : key === 'site_rental_revenue' && !('net_to_owner_gbp' in projected)
+    ? [['gross_paid_gbp', source.total - source.depositAmount], ['net_to_owner_gbp', source.subtotal - source.discount], [key, value]]
+    : [[key, value]]));
  delete fields.site_rental_revenue;
  delete fields.sourceMoneySnapshot;
  fields.gross_paid_gbp = source.total - source.depositAmount;
@@ -782,6 +785,22 @@ it('upgrades the documents-only approval projection without changing source revi
  await expect(invoke(upsertSiteBookingsBatch,ctx,{bookings:[{...current,total:999}],reconcile:false})).rejects.toThrow('Conflicting website rental revision');
  await invoke(upsertSiteBookingsBatch,ctx,{bookings:[current],reconcile:false});expect(row()).toMatchObject({status:'confirmed',site_projection_version:7,site_revision:1});
  await expect(invoke(upsertSiteBookingsBatch,ctx,{bookings:[{...current,verification:{...current.verification,documentsApproved:false}}],reconcile:false})).rejects.toThrow('Conflicting website rental revision');
+});
+
+it('removes only a proven legacy session redaction from a cancelled booking without accepting unrelated changes',async()=>{
+ const {ctx,rows}=database();
+ const old=verification({documentsApproved:false,archiveReady:false,approved:false,sessionId:'old-private-session'});
+ const b=booking({status:'cancelled',verification:old});
+ await invoke(upsertSiteBookingsBatch,ctx,{bookings:[b],reconcile:false});
+ const row=()=>[...rows.values()].find(r=>r.table==='reservations');
+ const prior=legacyRevenueFields(row(),b,6);
+ await ctx.db.patch(row()._id,{...prior,site_rental_revenue:undefined,poll_hash:computePollHash(JSON.stringify(prior))});
+ const redacted={...b,verification:{...old,sessionId:null}};
+ await expect(invoke(upsertSiteBookingsBatch,ctx,{bookings:[{...redacted,total:999}],reconcile:false})).rejects.toThrow('Conflicting website rental revision');
+ expect(row().site_verification.sessionId).toBe('old-private-session');
+ await invoke(upsertSiteBookingsBatch,ctx,{bookings:[redacted],reconcile:false});
+ expect(row()).toMatchObject({status:'cancelled',is_obsolete:true,site_revision:1,site_verification:{sessionId:null,approved:false}});
+ expect(realisedMonthRevenue([row()],'2035-01').netGbp).toBe(0);
 });
 
 it('stores a paid website booking month separately from its future hire month and refreshes Lifetime Revenue', async()=>{

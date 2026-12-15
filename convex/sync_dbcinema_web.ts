@@ -679,7 +679,18 @@ export const upsertSiteBookingsBatch = internalMutation({
           const legacyHash = computePollHash(JSON.stringify({
             ...legacyFields, ...cases, ...(legacyProjection ? {} : { sourceMoneySnapshot }),
           }));
-          if (mine.poll_hash !== legacyHash) {
+          // Older cancelled mirrors could retain a provider session ID which
+          // the website now redacts when no verified archive exists. Accept
+          // only that one-way redaction when the entire old write-set hashes
+          // exactly; the new write removes the stale session reference.
+          const savedSession = mine.site_verification?.sessionId;
+          const redactedLegacySession = priorVersion === 6 && b.status === "cancelled" &&
+            verification?.sessionId === null && verification.archiveReady === false &&
+            verification.approved === false && verification.documentsApproved === false &&
+            typeof savedSession === "string" && !!savedSession && legacyFields.site_verification &&
+            mine.poll_hash === computePollHash(JSON.stringify({ ...legacyFields,
+              site_verification: { ...legacyFields.site_verification, sessionId: savedSession }, ...cases }));
+          if (mine.poll_hash !== legacyHash && !redactedLegacySession) {
             if (!hydratingReceipt) throw Error("Conflicting website rental revision");
             const missingReceiptHash = computePollHash(JSON.stringify({
               ...legacyFields, gross_paid_gbp: undefined, net_to_owner_gbp: undefined,
