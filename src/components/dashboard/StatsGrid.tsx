@@ -87,6 +87,9 @@ function fmtGbp(n: number): string {
 function fmtGbpFull(n: number): string {
   return "£" + Math.round(n).toLocaleString("en-GB");
 }
+function fmtGbpExact(n: number): string {
+  return "£" + n.toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
 
 function SegmentedBar({
   ongoing,
@@ -529,6 +532,7 @@ function StatsGridDetails() {
         // query already tracks confirmed revenue from current reservations.
         // The live headline already includes insurance payouts credited to this month.
         month_revenue: rentalHeadlines?.monthly.confirmed_revenue ?? rawAsAny.confirmed?.month_revenue,
+        claims_value_gbp: rentalHeadlines?.monthly.claims_value_gbp ?? rawAsAny.confirmed?.claims_value_gbp ?? 0,
         rentals: pickRentals("confirmed"),
       },
     } as any;
@@ -678,6 +682,9 @@ function StatsGridDetails() {
               )}
               <span className="block text-slate-400 text-[11px] leading-tight mt-0.5">
                 {data.confirmed.done_count} done, {data.confirmed.active_count} active, {data.confirmed.upcoming_count} upcoming · {data.confirmed.total_rentals} rentals
+              </span>
+              <span className="block text-slate-400 text-[11px] leading-tight mt-1">
+                Rentals {fmtGbpExact(data.confirmed.month_revenue - (data.confirmed.claims_value_gbp ?? 0))} · compensation {fmtGbpExact(data.confirmed.claims_value_gbp ?? 0)}
               </span>
             </span>
           )}

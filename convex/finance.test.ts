@@ -9,7 +9,7 @@ vi.mock("../src/hygglo-core/auth", () => ({
 import { freeze, overview, saveEntry } from "./finance";
 import { list, retry, ingest, claim, finish, fail, stats, archivedInvoiceSource, queueChangedProviderInvoice, reconcileArchivedInvoice } from "./invoices";
 import { reparseArchivedInvoice } from "./invoice_sync";
-import { creditInvoiceCompensation, creditToRevenue, reconcileInvoiceClaimSplit } from "./insurance_claims";
+import { creditInvoiceCompensation, creditToRevenue, excludeInvoiceCompensation, reconcileInvoiceClaimSplit, remove as removeClaim } from "./insurance_claims";
 import { refreshInvoiceIfPayoutChanged } from "./lib/invoice_refresh";
 import { isRealisedMonthRow } from "./lib/reservations/monthRevenue";
 import { netOf, revenueDate } from "./lib/reservations/predicates";
@@ -121,6 +121,22 @@ function rental(id: string, net: number, extra: any = {}) {
   };
 }
 describe("real finance registrations", () => {
+  it("retains an owner-excluded invoice claim without allowing replay or recredit", async () => {
+    const seed = { invoice_archive: [{ _id: "invoice", status: "ready", date: "2026-12-01", amounts: { currency: "GBP", revenue: 10000, lender_fee: 2000, compensation: 330000, payout: 338000 } }],
+      insurance_claims: [{ _id: "claim", invoice_compensation_id: "invoice", account_slug: "leo", status: "settled",
+        stage: "added_to_revenue", credited_to_month: "2026-12", payout_amount_gbp: 3300 }] };
+    const { ctx, tables } = database(seed);
+    const args = { claimId: "claim", invoiceId: "invoice", expectedPence: 330000 };
+    await expect(invoke(excludeInvoiceCompensation, ctx, { ...args, expectedPence: 1 })).rejects.toThrow(/no longer match/);
+    expect(await invoke(excludeInvoiceCompensation, ctx, args)).toEqual({ applied: true });
+    expect(tables.insurance_claims[0]).toMatchObject({ payout_amount_gbp: 3300, credited_to_month: "2026-12", revenue_excluded_at: expect.any(Number) });
+    expect(await invoke(excludeInvoiceCompensation, ctx, args)).toEqual({ applied: false });
+    expect(await invoke(creditInvoiceCompensation, ctx, { invoiceId: "invoice", payoutDate: "2026-12-01", expectedPence: 330000 })).toEqual({ applied: false, id: "claim" });
+    expect(tables.audit_log).toHaveLength(1);
+    await expect(invoke(creditToRevenue, ctx, { id: "claim", credited_to_month: "2026-12", payout_amount_gbp: 3300 })).rejects.toThrow(/excluded/);
+    await expect(invoke(removeClaim, ctx, { id: "claim" })).rejects.toThrow(/retained/);
+    expect((await invoke(overview, ctx, { month: "2026-12" })).source).toBe(0);
+  });
   it("corrects an owner-confirmed duplicate claim once and prevents it being recredited", async () => {
     const seed = {
       invoice_archive: [{ _id: "invoice", account_slug: "diogo", source_id: "4302532", status: "ready",

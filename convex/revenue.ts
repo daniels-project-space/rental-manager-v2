@@ -1,4 +1,5 @@
 import { startDateWindow, accountStatusRows, type ItemAnalyticsInputs } from "./lib/analytics_source_order";
+import { claimRevenuePayout } from "./lib/claimRevenue";
 import { loadPricingRows } from "./lib/pricing_input_cache";
 import { query, internalQueryOf } from "./owner_functions";
 import { v } from "convex/values";
@@ -394,10 +395,12 @@ export const getLifetimeByMonth = query({
     // Source: pipeline in InsuranceClaimsDrawer.tsx → creditToRevenue mutation.
     const allClaims = await ctx.db.query("insurance_claims").collect();
     const claimsByMonth = new Map<string, number>();
+    const excludedClaimMonths = new Set(allClaims.filter(c => c.revenue_excluded_at !== undefined && c.credited_to_month)
+      .map(c => c.credited_to_month!));
     for (const c of allClaims) {
       if (accountSlug && c.account_slug !== accountSlug) continue;
       const credited = (c as any).credited_to_month as string | undefined;
-      const payout   = (c as any).payout_amount_gbp as number | undefined;
+      const payout = claimRevenuePayout(c);
       if (!credited || !payout) continue;
       claimsByMonth.set(credited, r2((claimsByMonth.get(credited) ?? 0) + payout));
     }
@@ -405,7 +408,7 @@ export const getLifetimeByMonth = query({
     // Historical damage costs — overlay onto claimsByMonth if no tracked claim exists.
     if (!accountSlug) {
       for (const [month, hist] of histByMonth) {
-        if (hist.damage > 0 && !claimsByMonth.has(month)) {
+        if (hist.damage > 0 && !claimsByMonth.has(month) && !excludedClaimMonths.has(month)) {
           claimsByMonth.set(month, hist.damage);
         }
       }
@@ -640,7 +643,7 @@ export const getLifetimeByMonth = query({
           // v1 pre-tracking window (2022-08→2024-07): totalOverallMade is the definitive total.
           // Use stored per-account splits when available (populated by extended backfill script).
           // Fall back to v1's subtraction formula if splits not yet written.
-          damageClaims = hist.damage;
+          damageClaims = excludedClaimMonths.has(mo) ? (claimsByMonth.get(mo) ?? 0) : hist.damage;
           if (hasPerAccountHist) {
             // Per-account splits already computed + stored by backfill script
             dbOrganic = hist.dbcinema ?? 0;
@@ -673,9 +676,10 @@ export const getLifetimeByMonth = query({
           diogoOrganic = diogoRaw; // diogo is live-only — no hist column to prefer
           danielOrganic = hist!.daniel !== undefined ? hist!.daniel : 0;
           vertusOrganic = hist!.vertus !== undefined ? hist!.vertus : 0;
-          damageClaims = hist!.damage > 0 ? hist!.damage : (claimsByMonth.get(mo) ?? 0);
+          damageClaims = excludedClaimMonths.has(mo) ? (claimsByMonth.get(mo) ?? 0) :
+            hist!.damage > 0 ? hist!.damage : (claimsByMonth.get(mo) ?? 0);
           aiBoost = 0; // already baked into hist splits
-        } else if (!accountSlug && totalRaw === 0 && hist && hist.total > 0) {
+        } else if (!accountSlug && totalRaw === 0 && hist && hist.total > 0 && !excludedClaimMonths.has(mo)) {
           // No live reservations and no per-account splits — use historical aggregate.
           dbOrganic = hist.total;
           damageClaims = claimsByMonth.get(mo) ?? 0;
@@ -847,7 +851,7 @@ export const getLifetimeByMonth = query({
         reference: r.hygglo_order_id ?? String(r._id),
         date: revenueDate(r), amountPence: Math.round(netOf(r) * 100),
       }));
-      const claims = allClaims.filter(c => c.credited_to_month === month && c.payout_amount_gbp &&
+      const claims = allClaims.filter(c => c.credited_to_month === month && claimRevenuePayout(c) &&
         (!accountSlug || c.account_slug === accountSlug)).map(c => ({
           id: String(c._id), kind: "claim" as const, account: c.account_slug,
           reference: String(c._id),

@@ -62,6 +62,7 @@ export const list = query({
       payoutAmountGbp: r.payout_amount_gbp ?? null,
       creditedToMonth: r.credited_to_month ?? null,
       creditedAt: r.credited_at ?? null,
+      revenueExcluded: r.revenue_excluded_at !== undefined,
       createdAt: r.created_at,
     }));
   },
@@ -310,6 +311,7 @@ export const creditToRevenue = mutation({
   handler: async (ctx, { id, credited_to_month, payout_amount_gbp }) => {
     const row = await ctx.db.get(id);
     if (!row) throw Error("Claim not found");
+    if (row.revenue_excluded_at !== undefined) throw Error("This claim is excluded from revenue by the owner");
     if (row.duplicate_rental_invoice_id) throw Error("This entry duplicates rental proceeds already counted from its invoice");
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(credited_to_month)) throw Error("Credited month must be YYYY-MM");
     if (!Number.isFinite(payout_amount_gbp) || payout_amount_gbp <= 0) throw Error("Payout must be greater than zero");
@@ -347,6 +349,8 @@ export const reconcileInvoiceClaimSplit = internalMutation({
       ctx.db.get(args.invoiceId), ctx.db.get(args.compensationClaimId), ctx.db.get(args.duplicateClaimId),
     ]);
     if (!invoice || !compensation || !duplicate) throw Error("Invoice or claim missing");
+    if (compensation.revenue_excluded_at !== undefined || duplicate.revenue_excluded_at !== undefined)
+      throw Error("An excluded claim cannot be credited to revenue");
     const rentalPence = invoiceRentalNetPence(invoice);
     const compensationPence = invoice.amounts?.compensation;
     if (rentalPence === undefined || !Number.isSafeInteger(compensationPence) || !compensationPence ||
@@ -423,10 +427,31 @@ export const creditInvoiceCompensation = internalMutation({
   },
 });
 
+/** Preserve the original provider evidence while permanently excluding this claim from revenue. */
+export const excludeInvoiceCompensation = internalMutation({
+  args: { claimId: v.id("insurance_claims"), invoiceId: v.id("invoice_archive"), expectedPence: v.number() },
+  handler: async (ctx, { claimId, invoiceId, expectedPence }) => {
+    const [claim, invoice] = await Promise.all([ctx.db.get(claimId), ctx.db.get(invoiceId)]);
+    if (!claim || !invoice || claim.invoice_compensation_id !== invoiceId ||
+        !Number.isSafeInteger(expectedPence) || expectedPence <= 0 ||
+        invoice.amounts?.compensation !== expectedPence || Math.round((claim.payout_amount_gbp ?? 0) * 100) !== expectedPence)
+      throw Error("Claim and invoice no longer match the requested exclusion");
+    if (claim.revenue_excluded_at !== undefined) return { applied: false };
+    const now = Date.now();
+    await patchStockInput(ctx, claimId, { revenue_excluded_at: now });
+    await ctx.db.insert("audit_log", { table_name: "insurance_claims", actor: "owner", op: "update", count: 1,
+      source_file: "insurance_claims.excludeInvoiceCompensation", ts: now,
+      note: `Owner excluded invoice compensation claim ${claimId} (£${(expectedPence / 100).toFixed(2)}) from revenue; provider evidence and original credit retained.` });
+    await refreshClaimRevenue(ctx, claim.account_slug);
+    return { applied: true };
+  },
+});
+
 export const remove = mutation({
   args: { id: v.id("insurance_claims") },
   handler: async (ctx, { id }) => {
     const record = await ctx.db.get(id);
+    if (record?.revenue_excluded_at !== undefined) throw Error("Excluded compensation evidence must be retained");
     if (record?.site_case_id) throw Error("Website return cases are retained for audit. Resolve the source case instead of deleting it.");
     // Release any rentals this case pulled out of the Return Hub.
     const linked = (await ctx.db.query("reservations").collect()).filter( // check-patterns:ok — rare operator action; case_id has no index

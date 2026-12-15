@@ -32,6 +32,7 @@ interface Claim {
   payoutAmountGbp: number | null;
   creditedToMonth: string | null;
   creditedAt: number | null;
+  revenueExcluded?: boolean;
   createdAt: number;
 }
 
@@ -150,7 +151,7 @@ export default function InsuranceClaimsModal({
   const removeClaim = useMutation(api.insurance_claims.remove);
 
   const visible = data.claims.filter((c) => {
-    if (filter === "credited") return c.stage === "added_to_revenue";
+    if (filter === "credited") return c.stage === "added_to_revenue" && !c.revenueExcluded;
     if (filter === "all") return true;
     return c.stage !== "added_to_revenue" && c.stage !== "denied" && c.stage !== "closed"; // active
   });
@@ -438,7 +439,7 @@ function ClaimCard({
       {/* Credited info */}
       {claim.creditedToMonth && (
         <div className="mt-3 text-xs text-emerald-300">
-          Credited {fmtGbp(claim.payoutAmountGbp ?? 0)} to {fmtMonth(claim.creditedToMonth)}
+          {claim.revenueExcluded ? "Excluded from revenue" : `Credited ${fmtGbp(claim.payoutAmountGbp ?? 0)} to ${fmtMonth(claim.creditedToMonth)}`}
           {claim.creditedAt && (
             <span className="text-slate-500"> · {new Date(claim.creditedAt).toLocaleDateString("en-GB")}</span>
           )}

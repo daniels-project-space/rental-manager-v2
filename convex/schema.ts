@@ -1350,6 +1350,7 @@ const operationalSchema = defineSchema({
     credited_to_month: v.optional(v.string()), // YYYY-MM bucket for revenue chart
     payout_amount_gbp: v.optional(v.number()), // recovered amount (may differ from amount_gbp)
     credited_at: v.optional(v.number()),       // Date.now() when creditToRevenue ran
+    revenue_excluded_at: v.optional(v.number()), // owner-directed exclusion; preserve original settlement evidence
     // ── Case pipeline (build-out) ──
     stage: v.optional(v.string()),             // case_opened|in_for_repair|quote_received|payout_confirmation|added_to_revenue|denied
     reservation_id: v.optional(v.id("reservations")),
