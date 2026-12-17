@@ -46,13 +46,14 @@ export function invalidateStockWhen(ctx: MutationCtx, changes: () => boolean | P
       && typeof state.error === "string" && state.error.startsWith("Source kept changing");
     if (!state.enabled && !state.queued && state.ready_revision !== state.revision && !moving) return;
     if (!await changes()) return;
+    if (state.queued && typeof state.ready_revision === "number" && state.revision > state.ready_revision) return;
     const queue = (state.enabled || moving) && !state.queued;
     const token = queue ? state.job_token + 1 : state.job_token;
     await ctx.db.patch(state._id, { revision: state.revision + 1, updated_at: Date.now(),
       ...(queue ? { queued: true, job_token: token, attempts: 0, error: undefined, ...(moving ? { enabled: true } : {}) } : {}) });
     reads.delete(ctx);
     states.delete(ctx);
-    if (queue) await ctx.scheduler.runAfter(0, anyApi.stock_input_cache_admin.refresh, { token });
+    if (queue) await ctx.scheduler.runAfter(5_000, anyApi.stock_input_cache_admin.refresh, { token });
     current.dirty = true;
   });
   current.tail = next;

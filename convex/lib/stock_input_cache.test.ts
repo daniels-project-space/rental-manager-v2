@@ -137,6 +137,23 @@ describe("atomic stock input cache", () => {
       expect(await loadReservationsForStockWindow(cached, "confirmed", window, includeWebsite)).toEqual(expected);
     }
   });
+  it("writes the stock state once inside a queued burst, then again after publish", async () => {
+    const f = fixture(); await ready(f);
+    for (let n = 0; n < 8; n++) await patchStockInput(f.context(), "item" as never, { qty: 3 + n });
+    expect(f.writes.filter((write) => write.table === "stock_input_cache_state")).toHaveLength(1);
+    expect(f.scheduled).toHaveLength(1);
+    expect((f.scheduled[0] as unknown[])[0]).toBe(5_000);
+    const during = f.context();
+    expect(await loadStockInputCache(during)).toBeNull();
+    expect((await loadStockSources(during)).items[0].qty).toBe(10);
+    const state = f.tables.stock_input_cache_state[0];
+    state.ready_revision = state.revision;
+    state.queued = false;
+    await patchStockInput(f.context(), "item" as never, { qty: 11 });
+    expect(f.writes.filter((write) => write.table === "stock_input_cache_state")).toHaveLength(2);
+    expect(f.scheduled).toHaveLength(2);
+    expect((await loadStockSources(f.context())).items[0].qty).toBe(11);
+  });
   it("uses original indexes for fully tied keys and malformed legacy dates", async () => {
     for (const extra of [{ _id: "tie", _creationTime: 1, end_date: "2026-10-17" }, { _id: "legacy", _creationTime: 2, end_date: "October 17, 2026" }]) {
       const f = fixture(); f.tables.reservations.push({ ...f.tables.reservations[0], ...extra }); await ready(f); f.reads.length = 0;

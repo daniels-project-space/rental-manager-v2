@@ -76,6 +76,7 @@ import { refreshAll as refreshDueReturns } from "./due_returns";
 import { refreshAll as refreshAiInsights } from "./ai_insights";
 import { ACCOUNTS, ACCOUNT_ALL } from "./constants";
 import { refreshFastWidgets, refreshSlowWidgets } from "./widgets";
+import { isLondonNight } from "../lib/london_night";
 
 // ──────────────────────────────────────────────────────────────
 // Shared collectors — one query per underlying table per refresh.
@@ -367,6 +368,9 @@ export const refreshFast = internalAction({
   // reservation and so wouldn't otherwise trip the dirty check.
   args: { force: v.optional(v.boolean()) },
   handler: async (ctx, { force }): Promise<{ batch: "fast"; results: StepResult[] }> => {
+    if (!force && isLondonNight(new Date())) return { batch: "fast", results: [] };
+    const stamp = await ctx.runQuery(internal.mv.master.fastWatermark, {});
+    if (!force && !stamp.dirty) return { batch: "fast", results: [] };
     const startedAt = Date.now();
     // Pass 13 (2026-06-02) — narrowed the fast reservations window 90d → 7d.
     // It now serves ONLY utilization, whose compute reads reservations strictly
@@ -450,7 +454,47 @@ export const refreshFast = internalAction({
       }
     }));
 
+    if (results.every((step) => step.ok)) {
+      await ctx.runMutation(internal.mv.master.noteFastWatermark, stamp.probe);
+    }
     return { batch: "fast", results };
+  },
+});
+
+export const fastWatermark = internalQuery({
+  args: {},
+  handler: async (ctx) => {
+    const mark = await ctx.db.query("cron_watermarks").withIndex("by_key", (q) => q.eq("key", "mv.refreshFast")).unique();
+    const created = await ctx.db.query("reservations").withIndex("by_creation_time").order("desc").first();
+    const polled = await ctx.db.query("reservations").withIndex("by_last_polled_at").order("desc").first();
+    const scheduled = await ctx.db.query("reservations").withIndex("by_schedule_updated_at").order("desc").first();
+    const item = await ctx.db.query("items").withIndex("by_updated").order("desc").first();
+    const probe = {
+      at: created?._creationTime ?? 0,
+      polled_at: polled?.last_polled_at ?? 0,
+      schedule_at: scheduled?.schedule_updated_at ?? 0,
+      item_at: item?.updated_at ?? 0,
+    };
+    const dirty = !mark
+      || probe.at > mark.at
+      || probe.polled_at > (mark.polled_at ?? 0)
+      || probe.schedule_at > (mark.schedule_at ?? 0)
+      || probe.item_at > (mark.item_at ?? 0);
+    return { dirty, probe };
+  },
+});
+
+export const noteFastWatermark = internalMutation({
+  args: {
+    at: v.number(),
+    polled_at: v.number(),
+    schedule_at: v.number(),
+    item_at: v.number(),
+  },
+  handler: async (ctx, probe) => {
+    const mark = await ctx.db.query("cron_watermarks").withIndex("by_key", (q) => q.eq("key", "mv.refreshFast")).unique();
+    if (mark) await ctx.db.patch(mark._id, probe);
+    else await ctx.db.insert("cron_watermarks", { key: "mv.refreshFast", ...probe });
   },
 });
 

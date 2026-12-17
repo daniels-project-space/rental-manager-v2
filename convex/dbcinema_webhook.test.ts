@@ -10,16 +10,17 @@ import { upsertSiteBookingsBatch, upsertStockReviewFinancialBatch } from './sync
 const route=http.lookup('/dbcinema/booking-sync','POST')![0] as any;
 function fixture(){
  const rows=new Map<string,any>();let serial=0;
- const db={normalizeId:(table:string,id:string)=>id.startsWith(table+':')||rows.get(id)?.table===table?id:null,get:async(id:string)=>rows.get(id)??null,delete:async(id:string)=>{rows.delete(id)},insert:async(table:string,value:any)=>{const id=`${table}:${++serial}`;rows.set(id,{...value,_id:id,_creationTime:serial,table});return id},patch:async(id:string,value:any)=>rows.set(id,{...rows.get(id),...value}),query:(table:string)=>{
+ let docs=0;const selected=(table:string,filters:Array<(row:any)=>boolean>)=>[...rows.values()].filter(r=>r.table===table&&filters.every(filter=>filter(r)));
+ const db={normalizeId:(table:string,id:string)=>id.startsWith(table+':')||rows.get(id)?.table===table?id:null,get:async(id:string)=>{const row=rows.get(id)??null;if(row)docs++;return row},delete:async(id:string)=>{rows.delete(id)},insert:async(table:string,value:any)=>{const id=`${table}:${++serial}`;rows.set(id,{...value,_id:id,_creationTime:serial,table});return id},patch:async(id:string,value:any)=>rows.set(id,{...rows.get(id),...value}),query:(table:string)=>{
   const filters:Array<(row:any)=>boolean>=[];const q:any={withIndex:(_:string,select:any)=>{const selector:any={
     eq:(k:string,v:any)=>{filters.push(r=>r[k]===v);return selector},
     gte:(k:string,v:any)=>{filters.push(r=>r[k]>=v);return selector},
     lte:(k:string,v:any)=>{filters.push(r=>r[k]<=v);return selector},
-  };select?.(selector);return q},collect:async()=>[...rows.values()].filter(r=>r.table===table&&filters.every(filter=>filter(r))),take:async(n:number)=>(await q.collect()).slice(0,n),first:async()=>(await q.collect())[0]??null,unique:async()=>{const selected=await q.collect();if(selected.length>1)throw Error('Duplicate unique key');return selected[0]??null}};return q;
+  };select?.(selector);return q},collect:async()=>{const found=selected(table,filters);docs+=found.length;return found},take:async(n:number)=>{const found=selected(table,filters).slice(0,n);docs+=found.length;return found},first:async()=>{const row=selected(table,filters)[0]??null;if(row)docs++;return row},unique:async()=>{const found=selected(table,filters);if(found.length>1)throw Error('Duplicate unique key');if(found[0])docs++;return found[0]??null}};return q;
  }};
  const ctx:any={db,scheduler:{runAfter:vi.fn()}};ctx.runMutation=vi.fn(async(ref,args)=>{
   if(getFunctionName(ref).endsWith('upsertStockReviewFinancialBatch')) return(upsertStockReviewFinancialBatch as any)._handler(ctx,args);
-  expect(args.reconcile).toBe(false);return(upsertSiteBookingsBatch as any)._handler(ctx,args)});return{ctx,rows};
+  expect(args.reconcile).toBe(false);return(upsertSiteBookingsBatch as any)._handler(ctx,args)});return{ctx,rows,docs:()=>docs,resetDocs(){docs=0}};
 }
 const booking=(extra:any={})=>({id:'web-receipt',revision:4,status:'confirmed',start:Date.UTC(2035,0,1),end:Date.UTC(2035,0,2),subtotal:100,total:100,currency:'GBP',lineItems:[],...extra});
 const request=(b:any,token='receipt-fixture')=>new Request('https://manager.example.invalid/dbcinema/booking-sync',{method:'POST',headers:{'content-type':'application/json','x-dbcinema-sync-token':token},body:JSON.stringify({booking:b})});
@@ -181,6 +182,32 @@ describe('actual website producer -> authenticated receiver -> native stock inqu
   expect(await(await invoke(ctx,request(rejected))).json()).toMatchObject({outcome:'applied'});
   expect(row().status).toBe('pending_review');expect((await lookup()).free_units).toBe(1);
   expect(await(await invoke(ctx,request(pending))).json()).toMatchObject({outcome:'stale'});expect((await lookup()).free_units).toBe(1);
+ });
+ it('maps an override, an index row and an unmapped product without collecting the catalogue', async () => {
+  const { ctx, rows, docs, resetDocs } = fixture();
+  const overrideItem = await ctx.db.insert('items', { name_canonical: 'Override cam', qty: 2, status: 'active', is_marketing_only: false });
+  const indexItem = await ctx.db.insert('items', { name_canonical: 'Index cam', qty: 1, status: 'active', is_marketing_only: false });
+  const decoy = await ctx.db.insert('items', { name_canonical: 'Decoy', qty: 1, status: 'active', is_marketing_only: false });
+  await ctx.db.insert('listing_resolution_override', { account_slug: 'dbcinema', product_id: 1, components: [{ item_id: overrideItem, qty: 2 }] });
+  await ctx.db.insert('hygglo_product_index', { account_slug: 'dbcinema', product_id: 1, item_id: decoy, source: 'manual', evidence_count: 1, created_at: 1, last_seen_at: 1 });
+  await ctx.db.insert('hygglo_product_index', { account_slug: 'dbcinema', product_id: 2, item_id: indexItem, source: 'manual', evidence_count: 1, created_at: 1, last_seen_at: 1 });
+  await ctx.db.insert('listing_resolution_override', { account_slug: 'dbcinema', product_id: 4, components: [] });
+  await ctx.db.insert('hygglo_product_index', { account_slug: 'dbcinema', product_id: 4, item_id: indexItem, source: 'manual', evidence_count: 1, created_at: 1, last_seen_at: 1 });
+  for (let n = 0; n < 40; n++) {
+    await ctx.db.insert('items', { name_canonical: `Spare ${n}`, qty: 1, status: 'active', is_marketing_only: false });
+    await ctx.db.insert('hygglo_product_index', { account_slug: 'dbcinema', product_id: 1000 + n, item_id: decoy, source: 'manual', evidence_count: 1, created_at: 1, last_seen_at: 1 });
+    await ctx.db.insert('listing_resolution_override', { account_slug: 'dbcinema', product_id: 2000 + n, components: [{ item_id: decoy, qty: 1 }] });
+  }
+  const booking = { id: 'mapped-web', revision: 3, status: 'confirmed', start: Date.UTC(2035, 0, 1), end: Date.UTC(2035, 0, 2), subtotal: 80, total: 80, currency: 'GBP', lineItems: [{ title: 'Kit', qty: 1, units: [
+    { hyggloProductId: 1, qty: 1 }, { hyggloProductId: 2, qty: 1 }, { hyggloProductId: 3, qty: 1 }, { hyggloProductId: 4, qty: 1 },
+  ] }] };
+  resetDocs();
+  const result = await (upsertSiteBookingsBatch as any)._handler(ctx, { bookings: [booking], reconcile: false });
+  expect(result.receipts).toEqual([expect.objectContaining({ bookingId: 'mapped-web', outcome: 'applied', appliedRevision: 3 })]);
+  expect(result).toMatchObject({ mapped_units: 2, unmapped_units: 1, marketing_units: 1 });
+  const reservation = [...rows.values()].find((row) => row.table === 'reservations');
+  expect(reservation.expanded_items.map((item: { item_name_canonical: string }) => item.item_name_canonical).sort()).toEqual(['Index cam', 'Override cam']);
+  expect(docs()).toBeLessThanOrEqual(40);
  });
  it('reserves paid stock before verification even without income evidence, ignores stale events and releases returned gear',async()=>{
   vi.stubEnv('DBCINEMA_WEBHOOK_SECRET','receipt-fixture');const{ctx,rows}=fixture();

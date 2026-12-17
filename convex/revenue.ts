@@ -11,6 +11,7 @@ import { realisedMonthRevenue, rentalMonthProjectionInputs, isRealisedMonthRow }
 import { websiteCashBreakdown } from "./lib/websiteCashTiming";
 import { computeEarningsByPeriod, readCachedEarnings, readEarningsSource } from "./mv/earnings_by_period";
 import { ACCOUNT_ALL, ACCOUNTS } from "./mv/constants";
+import { assembleLifetimeAll, publicLifetimePayload } from "./mv/lifetime_parts";
 import { ACCOUNT_SLUGS } from "./lib/reservations/accounts";
 import { projectCurrentMonth, previousMonthKeys, trailingBaseline } from "./lib/month_projection";
 import { isPaid, isAwaitingPayment } from "./order_step_semantics";
@@ -271,9 +272,9 @@ export const getLifetimeByMonth = query({
         .first();
       if (cached?.payload?.accountBreakdownVersion === 4 &&
           cached.payload.realisedHistoryVersion === 1 &&
-          ((accountSlug && accountSlug !== "dbcinema_web") || cached.payload.websiteCashVersion === 1)) return cached.payload;
+          ((accountSlug && accountSlug !== "dbcinema_web") || cached.payload.websiteCashVersion === 1)) return publicLifetimePayload(cached.payload);
     }
-    return computeLifetimeByMonth(await loadLifetimeInputs(ctx, accountSlug), accountSlug);
+    return publicLifetimePayload(computeLifetimeByMonth(await loadLifetimeInputs(ctx, accountSlug), accountSlug));
   },
 });
 
@@ -299,7 +300,7 @@ async function loadLifetimeInputs(ctx: QueryCtx, accountSlug: string | null): Pr
   const allReservations = accountSlug
     ? await ctx.db
         .query("reservations")
-        .withIndex("by_account_status", (q) => q.eq("account_slug", accountSlug))
+        .withIndex("by_account_slug", (q) => q.eq("account_slug", accountSlug))
         .collect()
     : await ctx.db.query("reservations").collect(); // check-patterns:ok — lifetime aggregate; TODO back with an MV
   const websiteCash = await websiteCashBreakdown(ctx, accountSlug, allReservations);
@@ -400,6 +401,7 @@ function computeLifetimeByMonth(loaded: LifetimeInputs, accountSlug: string | nu
         boostRate,
         aiActiveFrom: AI_ACTIVE_FROM,
         forecast: [],
+        _parts: { realisedToDate: 0, bookedRemainder: 0, recent: [0, 0, 0] },
       };
     }
     const now = new Date();
@@ -911,17 +913,50 @@ function computeLifetimeByMonth(loaded: LifetimeInputs, accountSlug: string | nu
       forecast,
       currentMonthTarget,
       currentMonth,
+      _parts: { realisedToDate: inputs.realisedToDate, bookedRemainder: inputs.bookedRemainder, recent },
     };
+}
+
+async function fullLifetimeScopes(ctx: QueryCtx) {
+  const full = await loadLifetimeInputs(ctx, null);
+  const scopes: Record<string, ReturnType<typeof computeLifetimeByMonth>> = {
+    all: computeLifetimeByMonth(full, null),
+  };
+  for (const slug of ACCOUNTS) scopes[slug] = computeLifetimeByMonth(scopeLifetimeInputs(full, slug), slug);
+  return scopes;
 }
 
 export const __service_getLifetimeScopes = internalQuery({
   args: {},
-  handler: async (ctx) => {
-    const full = await loadLifetimeInputs(ctx, null);
-    const scopes: Record<string, ReturnType<typeof computeLifetimeByMonth>> = {
-      all: computeLifetimeByMonth(full, null),
-    };
-    for (const slug of ACCOUNTS) scopes[slug] = computeLifetimeByMonth(scopeLifetimeInputs(full, slug), slug);
+  handler: async (ctx) => fullLifetimeScopes(ctx),
+});
+
+export const __service_getLifetimeScopesFor = internalQuery({
+  args: { accounts: v.optional(v.array(v.string())) },
+  handler: async (ctx, { accounts }) => {
+    const requested = [...new Set((accounts ?? []).filter((slug) => (ACCOUNTS as readonly string[]).includes(slug)))];
+    if (!requested.length) return fullLifetimeScopes(ctx);
+    const stored: Record<string, any> = {};
+    for (const account of [ACCOUNT_ALL, ...ACCOUNTS]) {
+      const row = await ctx.db.query("mv_lifetime_revenue").withIndex("by_account", (q) => q.eq("account", account)).first();
+      stored[account] = row?.payload ?? null;
+    }
+    const fresh: Record<string, any> = {};
+    for (const slug of requested) fresh[slug] = computeLifetimeByMonth(await loadLifetimeInputs(ctx, slug), slug);
+    const next: Record<string, any> = {};
+    for (const slug of ACCOUNTS) next[slug] = fresh[slug] ?? stored[slug];
+    const hist = await ctx.db.query("historical_revenue").collect();
+    const all = assembleLifetimeAll({
+      previousAll: stored[ACCOUNT_ALL],
+      previousAccounts: stored,
+      nextAccounts: next,
+      changed: requested,
+      hist,
+      now: new Date(),
+    });
+    if (!all) return fullLifetimeScopes(ctx);
+    const scopes: Record<string, any> = { all };
+    for (const slug of requested) scopes[slug] = fresh[slug];
     return scopes;
   },
 });

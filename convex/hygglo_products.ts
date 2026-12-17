@@ -31,7 +31,7 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
 import type { MutationCtx } from "./_generated/server";
 import { action, mutation, query, internalAction, internalMutation, internalQuery, internalQueryOf, requireOwner } from "./owner_functions";
-import { insertProduct, patchProduct, refreshProductContext } from "./lib/product_context";
+import { insertProduct, patchProduct, productSyncUnchanged, refreshProductContext, touchProductSyncedAt } from "./lib/product_context";
 import { v } from "convex/values";
 import { resolveListingComponents } from "./lib/listing_inventory";
 
@@ -215,7 +215,13 @@ export const upsertProductsBatch = mutation({
         lastSyncedAt: now,
       };
 
-      if (existing) {
+      if (existing && productSyncUnchanged(existing, row)) {
+        const stamp: { lastSyncedAt: number; descriptionSyncedAt?: number } = { lastSyncedAt: now };
+        if (row.descriptionSyncedAt !== undefined) stamp.descriptionSyncedAt = row.descriptionSyncedAt;
+        await ctx.db.patch(existing._id, stamp);
+        await touchProductSyncedAt(ctx, { ...existing, ...stamp });
+        updated++;
+      } else if (existing) {
         await patchProduct(ctx, existing._id, row, existing);
         updated++;
       } else {

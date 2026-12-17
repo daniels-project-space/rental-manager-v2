@@ -2,7 +2,8 @@ import type { WithoutSystemFields } from "convex/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { cataloguePatchChanges, invalidateCatalogue } from "./catalogue_read_cache";
-import { disableProductReadModel, syncProductReadRecord } from "./product_read_model";
+import { cacheByteDigest, cacheValueDigest, packCacheValue, unpackCacheValue } from "./lossless_cache_codec";
+import { disableProductReadModel, productReadGate, syncProductReadRecord } from "./product_read_model";
 import { invalidateStockWhen } from "./stock_input_cache";
 
 export type ProductContext = {
@@ -36,6 +37,50 @@ export function projectProduct(product: Doc<"hygglo_products">): ProductContext 
       .flatMap((image) => [image.thumbnailUrl, image.fullSizeUrl])
       .filter((url): url is string => typeof url === "string" && !!url))],
   };
+}
+
+const SYNC_STAMPS = new Set(["lastSyncedAt", "descriptionSyncedAt"]);
+
+function sameValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left == null || right == null) return left == null && right == null;
+  if (typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left) || Array.isArray(right)) return JSON.stringify(left) === JSON.stringify(right);
+  const a = left as Record<string, unknown>;
+  const b = right as Record<string, unknown>;
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const key of keys) if (!sameValue(a[key], b[key])) return false;
+  return true;
+}
+
+export function productSyncUnchanged(
+  existing: Doc<"hygglo_products">,
+  row: Record<string, unknown>,
+) {
+  for (const key of Object.keys(row)) {
+    if (SYNC_STAMPS.has(key)) continue;
+    if (!sameValue(existing[key as keyof Doc<"hygglo_products">], row[key])) return false;
+  }
+  return true;
+}
+
+/** Advance sync clocks without rebuilding catalogue, context, or the read-model blob. */
+export async function touchProductSyncedAt(ctx: MutationCtx, source: Doc<"hygglo_products">) {
+  const mirror = await ctx.db.query("hygglo_product_context").withIndex("by_account_product", (q) =>
+    q.eq("account_slug", source.accountSlug).eq("product_id", source.productId)).first();
+  if (mirror) await ctx.db.patch(mirror._id, { source_last_synced_at: source.lastSyncedAt });
+  if (!await productReadGate(ctx)) return;
+  const record = await ctx.db.query("product_read_records").withIndex("by_source", (q) => q.eq("source_id", source._id)).unique();
+  if (!record?.valid || !record.data) return;
+  const decoded = unpackCacheValue(record.data) as Doc<"hygglo_products">;
+  decoded.lastSyncedAt = source.lastSyncedAt;
+  if (source.descriptionSyncedAt !== undefined) decoded.descriptionSyncedAt = source.descriptionSyncedAt;
+  const data = packCacheValue(decoded);
+  await ctx.db.patch(record._id, {
+    data,
+    packed_sha256: await cacheByteDigest(data),
+    source_sha256: await cacheValueDigest(decoded),
+  });
 }
 
 /** Same-transaction read through, including an exact source fallback during rollout. */
