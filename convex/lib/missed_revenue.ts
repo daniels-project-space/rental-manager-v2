@@ -32,7 +32,6 @@ import type { QueryCtx } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import { OWNER_SHARE } from "./revenue_attribution";
 import { classifyRow } from "../demand_loss";
-import { bookedUnitsOnDate } from "./availability";
 import {
   reservationItemUnits,
   buildProductIndexMap,
@@ -99,13 +98,101 @@ function rollup(rows: { name: string; value: number }[]): MissedItem[] {
     .sort((a, b) => b.value - a.value);
 }
 
+function isoShift(iso: string, days: number): string {
+  return new Date(Date.parse(`${iso}T00:00:00Z`) + days * DAY).toISOString().slice(0, 10);
+}
+
+function isoSpan(from: string, to: string): string[] {
+  const out: string[] = [];
+  for (let t = Date.parse(`${from}T00:00:00Z`); ; t += DAY) {
+    const iso = new Date(t).toISOString().slice(0, 10);
+    if (iso > to) break;
+    out.push(iso);
+  }
+  return out;
+}
+
+// A return or end after the window can still belong to a rental that started
+// on or before `to`. Convex allows one range field, so each such day is an
+// equality and start/pickup carries the upper bound. That excludes bookings
+// whose whole interval is after the window. A dense tail is probed together;
+// a sparse tail past a year walks only dates that actually exist.
+const TAIL_PROBE_DAYS = 366;
+
+async function horizonDate(
+  ctx: QueryCtx,
+  kind: "return" | "end",
+): Promise<string | null> {
+  const row = kind === "return"
+    ? await ctx.db.query("reservations").withIndex("by_status_return_date", (q) =>
+        q.eq("status", "confirmed")).order("desc").first()
+    : await ctx.db.query("reservations").withIndex("by_status_return_end_date", (q) =>
+        q.eq("status", "confirmed").eq("return_date", undefined)).order("desc").first();
+  const value = kind === "return" ? row?.return_date : row?.end_date;
+  return typeof value === "string" ? value : null;
+}
+
+async function tailDay(
+  ctx: QueryCtx,
+  kind: "return" | "end",
+  day: string,
+  to: string,
+): Promise<Doc<"reservations">[]> {
+  if (kind === "return") {
+    const [byStart, byPickup] = await Promise.all([
+      ctx.db.query("reservations").withIndex("by_status_return_start", (q) =>
+        q.eq("status", "confirmed").eq("return_date", day).lte("start_date", to)).collect(),
+      ctx.db.query("reservations").withIndex("by_status_return_pickup", (q) =>
+        q.eq("status", "confirmed").eq("return_date", day).lte("pickup_date", to)).collect(),
+    ]);
+    return [...byStart, ...byPickup];
+  }
+  const [byStart, byPickup] = await Promise.all([
+    ctx.db.query("reservations").withIndex("by_status_open_end_start", (q) =>
+      q.eq("status", "confirmed").eq("return_date", undefined).eq("end_date", day).lte("start_date", to)).collect(),
+    ctx.db.query("reservations").withIndex("by_status_open_end_pickup", (q) =>
+      q.eq("status", "confirmed").eq("return_date", undefined).eq("end_date", day).lte("pickup_date", to)).collect(),
+  ]);
+  return [...byStart, ...byPickup];
+}
+
+async function overlappingTail(
+  ctx: QueryCtx,
+  kind: "return" | "end",
+  after: string,
+  to: string,
+): Promise<Doc<"reservations">[]> {
+  const latest = await horizonDate(ctx, kind);
+  if (!latest || latest < after) return [];
+  const days = isoSpan(after, latest);
+  if (days.length <= TAIL_PROBE_DAYS) {
+    return (await Promise.all(days.map((day) => tailDay(ctx, kind, day, to)))).flat();
+  }
+  const out: Doc<"reservations">[] = [];
+  const seen = new Set<string>();
+  let cursor = after;
+  while (seen.size < 4000) {
+    const next = kind === "return"
+      ? await ctx.db.query("reservations").withIndex("by_status_return_date", (q) =>
+          q.eq("status", "confirmed").gte("return_date", cursor)).order("asc").first()
+      : await ctx.db.query("reservations").withIndex("by_status_return_end_date", (q) =>
+          q.eq("status", "confirmed").eq("return_date", undefined).gte("end_date", cursor)).order("asc").first();
+    const day = kind === "return" ? next?.return_date : next?.end_date;
+    if (!next || typeof day !== "string" || day < cursor || seen.has(day)) break;
+    seen.add(day);
+    out.push(...await tailDay(ctx, kind, day, to));
+    cursor = isoShift(day, 1);
+  }
+  return out;
+}
+
 /**
  * Read only confirmed rentals that can overlap the demand date envelope.
- * Starts inside the envelope are found through the start/pickup indexes;
- * older long rentals are found through return/end indexes. The latter range
- * is intentionally open-ended: a booking that began years ago can still
- * overlap a requested date. Effective dates are rechecked with the exact same
- * pickup/return fallbacks as bookedUnitsOnDate before a row is retained.
+ * Starts and returns inside the envelope use bounded indexes. A rental that
+ * began before the envelope and is still out afterwards is read by its
+ * return or end day with start/pickup capped at the envelope end, so a
+ * booking that starts later is not part of the read. Effective dates are
+ * rechecked with the same pickup/return fallbacks as bookedUnitsOnDate.
  */
 export async function confirmedForDemandWindow(
   ctx: QueryCtx,
@@ -115,7 +202,8 @@ export async function confirmedForDemandWindow(
   // Keep this capacity set cross-account: physical item rows can be listed
   // through multiple rental accounts, so another account's confirmed booking
   // can still occupy the same inventory unit.
-  const [byStart, byPickup, byReturn, byEnd] = await Promise.all([
+  const after = isoShift(to, 1);
+  const [byMissingPickup, byPickup, byStart, byReturn, byEnd, returnTail, endTail] = await Promise.all([
     // The start-date fallback only needs rows that lack a negotiated pickup
     // date. The pickup index has start_date as its third field, so this stays
     // bounded without rereading the rows handled by byPickup.
@@ -126,15 +214,20 @@ export async function confirmedForDemandWindow(
     ctx.db.query("reservations").withIndex("by_status_pickup_date", (q) =>
       q.eq("status", "confirmed").gte("pickup_date", from).lte("pickup_date", to),
     ).collect(),
+    ctx.db.query("reservations").withIndex("by_status_start_date", (q) =>
+      q.eq("status", "confirmed").gte("start_date", from).lte("start_date", to),
+    ).collect(),
     ctx.db.query("reservations").withIndex("by_status_return_date", (q) =>
-      q.eq("status", "confirmed").gte("return_date", from),
+      q.eq("status", "confirmed").gte("return_date", from).lte("return_date", to),
     ).collect(),
-    // Same rule for the legacy return-date fallback: query end_date only when
-    // return_date is absent. This avoids reading the same reservation through
-    // both indexes while retaining older long-term rentals in the overlap set.
+    // Legacy rows store the end only. Keep the same absence check, and bound
+    // it to the envelope; later ends are the end tail below.
     ctx.db.query("reservations").withIndex("by_status_return_end_date", (q) =>
-      q.eq("status", "confirmed").eq("return_date", undefined).gte("end_date", from),
+      q.eq("status", "confirmed").eq("return_date", undefined)
+        .gte("end_date", from).lte("end_date", to),
     ).collect(),
+    overlappingTail(ctx, "return", after, to),
+    overlappingTail(ctx, "end", after, to),
   ]);
 
   const rows = new Map<string, Doc<"reservations">>();
@@ -144,7 +237,7 @@ export async function confirmedForDemandWindow(
     if (!start || !end || start > to || end < from) return;
     rows.set(String(r._id), r);
   };
-  for (const r of [...byStart, ...byPickup, ...byReturn, ...byEnd]) retainOverlap(r);
+  for (const r of [...byMissingPickup, ...byPickup, ...byStart, ...byReturn, ...byEnd, ...returnTail, ...endTail]) retainOverlap(r);
   return [...rows.values()];
 }
 
@@ -334,7 +427,12 @@ export async function computeMissedRevenue(
     productIndexRows as Array<{ account_slug: string; product_id: number; item_id: Id<"items"> }>,
   );
 
-  const overrideMap = await loadCanonicalListingAllocation(ctx,items,overrideRows,[...confirmed,...cancelled]);
+  const countable = cancelled.filter((r) =>
+    classifyRow(r) === "genuine_demand" &&
+    (r.net_to_owner_gbp ?? (r.gross_paid_gbp ?? 0) * OWNER_SHARE) > 0);
+  const overrideMap = await loadCanonicalListingAllocation(
+    ctx, items, overrideRows, [...confirmed, ...countable], undefined, { skipDescribedListings: true },
+  );
 
   const ownedUnitsOf = (r: Doc<"reservations">): Array<[Id<"items">, number]> => {
     const out: Array<[Id<"items">, number]> = [];
@@ -347,12 +445,47 @@ export async function computeMissedRevenue(
     return out;
   };
 
+  // bookedUnitsOnDate reparses every confirmed row once per demand date.
+  // Non-website units do not depend on the date, so build one date→item map
+  // for the dates this run will actually test. Website windows stay per date.
+  const demandDates = new Set<string>();
+  for (const r of countable) {
+    const start = r.pickup_date ?? r.start_date;
+    const end = r.return_date ?? r.end_date;
+    if (start && end) for (const date of expandDates(start, end)) demandDates.add(date);
+  }
+  const confirmedIds = new Set(confirmed.map((c) => String(c._id)));
+  const stableUnits = new Map<string, Map<string, number>>();
+  const bookedByDate = new Map<string, Map<string, number>>();
+  for (const date of demandDates) bookedByDate.set(date, new Map());
+  const unitsOn = (r: Doc<"reservations">, date: string) => {
+    if (r.is_obsolete) return new Map<string, number>();
+    if (r.account_slug === "dbcinema_web" && r.site_item_windows !== undefined) {
+      return reservationItemUnits(r, productIndex, overrideMap, items, date);
+    }
+    let units = stableUnits.get(String(r._id));
+    if (!units) {
+      units = reservationItemUnits(r, productIndex, overrideMap, items);
+      stableUnits.set(String(r._id), units);
+    }
+    return units;
+  };
+  for (const rental of confirmed) {
+    if (rental.is_obsolete) continue;
+    const effPick = rental.pickup_date ?? rental.start_date;
+    const effRet = rental.return_date ?? rental.end_date;
+    if (!effPick || !effRet) continue;
+    for (const date of demandDates) {
+      if (date < effPick || date > effRet) continue;
+      const day = bookedByDate.get(date)!;
+      for (const [id, qty] of unitsOn(rental, date)) day.set(id, (day.get(id) ?? 0) + qty);
+    }
+  }
+
   const lostRows: { name: string; value: number }[] = [];
   const marketingRows: { name: string; value: number }[] = [];
-  for (const r of cancelled) {
-    if (classifyRow(r) !== "genuine_demand") continue;
+  for (const r of countable) {
     const value = r.net_to_owner_gbp ?? (r.gross_paid_gbp ?? 0) * OWNER_SHARE;
-    if (value <= 0) continue;
 
     const owned = ownedUnitsOf(r);
     if (owned.length === 0) {
@@ -365,14 +498,14 @@ export async function computeMissedRevenue(
     const end = r.return_date ?? r.end_date;
     if (!start || !end) continue;
     const dates = expandDates(start, end);
-    const otherConfirmed = confirmed.filter((c) => c._id !== r._id);
     let fullyBooked = false;
     let lostName = "";
     for (const [id, reqQty] of owned) {
       const total = itemById.get(String(id))?.qty ?? 0;
       let peak = 0;
       for (const d of dates) {
-        const b = bookedUnitsOnDate(otherConfirmed, id, d, {productIndex,overrides:overrideMap,inventory:items});
+        let b = bookedByDate.get(d)?.get(String(id)) ?? 0;
+        if (confirmedIds.has(String(r._id))) b -= unitsOn(r, d).get(String(id)) ?? 0;
         if (b > peak) peak = b;
       }
       if (total - peak < reqQty) {

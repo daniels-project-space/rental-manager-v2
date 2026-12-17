@@ -57,8 +57,23 @@ export function reservedListingKeys(rentals: ResolvableRes[]): Array<{account:st
   return [...keys.values()];
 }
 
-export async function loadCanonicalListingAllocation(ctx: QueryCtx, inventory?: Doc<"items">[], overrideRows?: Override[], rentals?: ResolvableRes[], productCache?: ProductContextCache): Promise<OverrideMap> {
+export async function loadCanonicalListingAllocation(ctx: QueryCtx, inventory?: Doc<"items">[], overrideRows?: Override[], rentals?: ResolvableRes[], productCache?: ProductContextCache, options?: { skipDescribedListings?: boolean }): Promise<OverrideMap> {
   const keys=rentals===undefined?undefined:reservedListingKeys(rentals);
+  // Listing text is only consulted when the product description is missing.
+  // Callers that already need the product rows can skip the other point reads.
+  if(keys!==undefined && options?.skipDescribedListings){
+    const [items,overrides,contextRows]=await Promise.all([
+      inventory??ctx.db.query("items").collect(),
+      overrideRows??ctx.db.query("listing_resolution_override").collect(),
+      Promise.all(keys.map(k=>loadProductContext(ctx,k.account,k.productId,productCache))),
+    ]);
+    const pending=keys.filter((_,i)=>contextRows[i]?.description==null);
+    const listings=(await Promise.all(pending.map(k=>ctx.db.query("online_listings")
+      .withIndex("by_account_product",q=>q.eq("account_slug",k.account).eq("product_id",k.productId)).first()))).filter((r):r is Doc<"online_listings">=>r!==null);
+    const products=contextRows.filter((r):r is NonNullable<typeof r>=>r!==null)
+      .map(r=>({accountSlug:r.account_slug,productId:r.product_id,name:r.name,description:r.description,masterItemId:r.master_item_id}));
+    return canonicalListingAllocation(items,overrides,products,listings);
+  }
   const [items,overrides,contextRows,listings]=await Promise.all([
     inventory??ctx.db.query("items").collect(),
     overrideRows??ctx.db.query("listing_resolution_override").collect(),

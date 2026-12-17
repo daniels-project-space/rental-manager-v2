@@ -938,6 +938,13 @@ const operationalSchema = defineSchema({
     .index("by_status_pickup_date", ["status", "pickup_date", "start_date"])
     .index("by_status_return_date", ["status", "return_date"])
     .index("by_status_return_end_date", ["status", "return_date", "end_date"])
+    // A rental can start before the demand window and still be out after it.
+    // Equality on the return or end day makes start/pickup the range field, so
+    // bookings that start after the window are not read with that tail.
+    .index("by_status_return_start", ["status", "return_date", "start_date"])
+    .index("by_status_return_pickup", ["status", "return_date", "pickup_date"])
+    .index("by_status_open_end_start", ["status", "return_date", "end_date", "start_date"])
+    .index("by_status_open_end_pickup", ["status", "return_date", "end_date", "pickup_date"])
     .index("by_status_end_date", ["status", "end_date"])
     // Hourly Return Hub refresh reads only physical-out states and legacy due
     // rows instead of collecting the confirmed reservation history.

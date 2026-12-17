@@ -321,13 +321,21 @@ describe("missed-revenue capacity reservation reads", () => {
       start_date: "2026-08-15",
       end_date: "2026-10-05",
     });
+    const future = reservation("future", {
+      start_date: "2026-11-01",
+      pickup_date: "2026-11-01",
+      end_date: "2026-11-05",
+      return_date: "2026-11-04",
+    });
+    const stored = [negotiatedDates, sourceDates, returnOnly, endOnly, future];
 
-    const reads: Array<{ index: string; filters: FilterSet }> = [];
+    const reads: Array<{ index: string; filters: FilterSet; ids: string[] }> = [];
     const ctx = {
       db: {
         query() {
           let index = "table_scan";
           const filters: FilterSet = {};
+          let direction: "asc" | "desc" = "asc";
           const builder = {
             eq(field: string, value: unknown) {
               (filters[field] ??= []).push({ op: "eq", value });
@@ -342,22 +350,43 @@ describe("missed-revenue capacity reservation reads", () => {
               return builder;
             },
           };
+          const matching = () => stored.filter((row) => Object.entries(filters).every(([field, entries]) =>
+            entries.every(({ op, value }) => {
+              const cell = row[field];
+              if (op === "eq") return cell === value;
+              if (cell === undefined) return false;
+              if (op === "gte") return cell >= (value as string | number);
+              return cell <= (value as string | number);
+            })));
           const query = {
             withIndex(name: string, range?: (q: typeof builder) => unknown) {
               index = name;
               range?.(builder);
               return query;
             },
+            order(next: "asc" | "desc") {
+              direction = next;
+              return query;
+            },
             async collect() {
-              reads.push({ index, filters: structuredClone(filters) });
-              if (index === "by_status_pickup_date") {
-                return filters.pickup_date?.some(({ op, value }) => op === "eq" && value === undefined)
-                  ? [sourceDates]
-                  : [negotiatedDates];
-              }
-              if (index === "by_status_return_date") return [negotiatedDates, returnOnly];
-              if (index === "by_status_return_end_date") return [sourceDates, endOnly];
-              throw new Error(`Unexpected reservation index: ${index}`);
+              const rows = matching();
+              reads.push({ index, filters: structuredClone(filters), ids: rows.map((row) => String(row._id)) });
+              return rows;
+            },
+            async first() {
+              const fields = index.includes("end_date") ? ["end_date"] : index.includes("return_date") ? ["return_date"] : ["start_date"];
+              const ordered = [...matching()].sort((a, b) => {
+                for (const field of fields) {
+                  if (a[field] === b[field]) continue;
+                  if (a[field] === undefined) return -1;
+                  if (b[field] === undefined) return 1;
+                  return a[field] < b[field] ? -1 : 1;
+                }
+                return 0;
+              });
+              const row = (direction === "desc" ? ordered.at(-1) : ordered[0]) ?? null;
+              reads.push({ index, filters: structuredClone(filters), ids: row ? [String(row._id)] : [] });
+              return row;
             },
           };
           return query;
@@ -373,7 +402,6 @@ describe("missed-revenue capacity reservation reads", () => {
       "return-only",
       "start-end",
     ]);
-    expect(reads).toHaveLength(4);
     expect(reads.filter(({ index }) => index === "by_status_pickup_date")).toHaveLength(2);
     expect(reads.find(({ index, filters }) =>
       index === "by_status_pickup_date" &&
@@ -382,12 +410,19 @@ describe("missed-revenue capacity reservation reads", () => {
       { op: "gte", value: "2026-09-01" },
       { op: "lte", value: "2026-09-30" },
     ]);
-    expect(reads.find(({ index }) => index === "by_status_return_end_date")?.filters)
+    expect(reads.find(({ index, filters }) => index === "by_status_return_end_date" && filters.end_date?.some(({ op }) => op === "lte"))?.filters)
       .toEqual({
         status: [{ op: "eq", value: "confirmed" }],
         return_date: [{ op: "eq", value: undefined }],
-        end_date: [{ op: "gte", value: "2026-09-01" }],
+        end_date: [{ op: "gte", value: "2026-09-01" }, { op: "lte", value: "2026-09-30" }],
       });
+    const openReturn = reads.find(({ index, filters }) =>
+      index === "by_status_return_date" &&
+      filters.return_date?.some(({ op, value }) => op === "gte" && value === "2026-09-01") &&
+      !filters.return_date?.some(({ op }) => op === "lte"));
+    expect(openReturn).toBeUndefined();
+    const futureReads = reads.filter(({ ids }) => ids.includes("future"));
+    expect(futureReads.map(({ index }) => index)).toEqual(["by_status_return_date"]);
   });
 });
 
