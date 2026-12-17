@@ -65,7 +65,13 @@ export function productSyncUnchanged(
 }
 
 /** Advance sync clocks without rebuilding catalogue, context, or the read-model blob. */
-export async function touchProductSyncedAt(ctx: MutationCtx, source: Doc<"hygglo_products">) {
+export async function touchProductSyncedAt(
+  ctx: MutationCtx,
+  existing: Doc<"hygglo_products">,
+  stamp: { lastSyncedAt: number; descriptionSyncedAt?: number },
+) {
+  await ctx.db.patch(existing._id, stamp);
+  const source = { ...existing, ...stamp };
   const mirror = await ctx.db.query("hygglo_product_context").withIndex("by_account_product", (q) =>
     q.eq("account_slug", source.accountSlug).eq("product_id", source.productId)).first();
   if (mirror) await ctx.db.patch(mirror._id, { source_last_synced_at: source.lastSyncedAt });

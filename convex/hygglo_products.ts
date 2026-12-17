@@ -218,8 +218,7 @@ export const upsertProductsBatch = mutation({
       if (existing && productSyncUnchanged(existing, row)) {
         const stamp: { lastSyncedAt: number; descriptionSyncedAt?: number } = { lastSyncedAt: now };
         if (row.descriptionSyncedAt !== undefined) stamp.descriptionSyncedAt = row.descriptionSyncedAt;
-        await ctx.db.patch(existing._id, stamp);
-        await touchProductSyncedAt(ctx, { ...existing, ...stamp });
+        await touchProductSyncedAt(ctx, existing, stamp);
         updated++;
       } else if (existing) {
         await patchProduct(ctx, existing._id, row, existing);
