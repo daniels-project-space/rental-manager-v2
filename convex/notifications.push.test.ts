@@ -194,6 +194,18 @@ describe("real timing event queue, bell and delivery claims",()=>{
    expect(await invoke(claimPending,f.ctx,{})).toEqual([]);
   }finally{vi.restoreAllMocks()}
  });
+ it("writes telegram_uncertain_at and rejects the old telegram_uncertain boolean",async()=>{
+  vi.spyOn(Date,"now").mockReturnValue(now);
+  try{
+   const f=fixture(),id=await f.ctx.db.insert("notification_events",{type:"booking_confirmed",thread_id:"fixture",account_slug:"dbcinema_web",title:"Rental confirmed",body:"Camera",url:"/",created_at:now});
+   const [claimed]=await invoke(claimPending,f.ctx,{});
+   await invoke(markDelivered,f.ctx,{claims:[{id,claimAt:claimed.dispatch_claimed_at}],outcomes:[{id,claimAt:claimed.dispatch_claimed_at,push_ok:0,push_eligible:0,push_suppressed:0,telegram_ok:false,telegram_uncertain:true,telegram_eligible:true,telegram_suppressed:false}]});
+   const event=f.rows.find(row=>row._id===id);
+   expect(event.telegram_uncertain_at).toBe(now);
+   expect(event).not.toHaveProperty("telegram_uncertain");
+   expect(f.writes.every(write=>!Object.prototype.hasOwnProperty.call(write.fields,"telegram_uncertain"))).toBe(true);
+  }finally{vi.restoreAllMocks()}
+ });
  it("refreshes both reminder countdowns on a delayed claim and drops cancelled, rescheduled and expired claims",async()=>{
   vi.spyOn(Date,"now").mockReturnValue(now);
   try{
