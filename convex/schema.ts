@@ -231,6 +231,7 @@ const operationalSchema = defineSchema({
     .index("by_slug", ["slug"])
     .index("by_kind", ["kind"])
     .index("by_status", ["status"])
+    .index("by_updated", ["updated_at"])
     .index("by_lab_source_inventory_id", ["lab_source_inventory_id"])
     .searchIndex("search_substitution_stock", { searchField: "name_canonical", filterFields: ["status", "is_marketing_only"] }),
 
@@ -3383,6 +3384,14 @@ export default defineSchema({
     booking_id:v.string(), event_id:v.string(), booking_revision:v.number(), reason:v.union(v.literal("booking_cancelled"),v.literal("booking_returned")),
     request_fingerprint:v.string(), released_claims:v.number(), created_at:v.number(),
   }).index("by_event_id",["event_id"]).index("by_booking_id",["booking_id"]),
+
+  cron_watermarks: defineTable({
+    key: v.string(),
+    at: v.number(),
+    polled_at: v.optional(v.number()),
+    schedule_at: v.optional(v.number()),
+    item_at: v.optional(v.number()),
+  }).index("by_key", ["key"]),
 
   ...operationalSchema.tables,
   renter_bot_lab_bookings: defineTable(operationalSchema.tables.reservations.validator)

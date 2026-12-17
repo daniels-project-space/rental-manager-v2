@@ -269,7 +269,7 @@ export const upsertStockReviewFinancialBatch = internalMutation({
         await ctx.db.patch(alert._id, { revision: fact.revision, reservationId: mine._id, updatedAt: Date.now() });
       if (await syncWebsiteCashTiming(ctx, mine._id, fact.revision, timing)) updated++;
     }
-    if (updated) await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, {});
+    if (updated) await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, { accounts: [WEB_SLUG] });
     await applyReservationEarningsChanges(ctx, changes);
     return { updated };
   },
@@ -294,35 +294,49 @@ export const upsertSiteBookingsBatch = internalMutation({
     // An override with zero components means "nothing in master inventory
     // backs this listing" (DANIEL RULE 18) — it must hold nothing, and is
     // counted separately from a genuinely unmapped product.
-    const [idxRows, overrideRows, items] = await Promise.all([
-      ctx.db.query("hygglo_product_index").collect(),
-      ctx.db
-        .query("listing_resolution_override")
-        .withIndex("by_account_product", (q) => q.eq("account_slug", STOCK_ACCOUNT))
-        .collect(),
-      ctx.db.query("items").collect(),
-    ]);
-    const itemById = new Map(items.map((i) => [String(i._id), i]));
+    const productIds = new Set<number>();
+    const itemIds = new Set<string>();
+    for (const booking of bookings as SiteBooking[]) {
+      for (const line of booking?.lineItems ?? []) {
+        for (const unit of line.units ?? []) if (Number.isFinite(unit?.hyggloProductId)) productIds.add(unit.hyggloProductId);
+      }
+      for (const window of booking?.physicalReservations ?? []) if (window?.rmv2ItemId) itemIds.add(String(window.rmv2ItemId));
+      for (const damage of booking?.damageCases ?? []) if (damage?.rmv2ItemId) itemIds.add(String(damage.rmv2ItemId));
+    }
+    const components = new Map<number, Array<{ item_id: Id<"items">; qty: number }>>();
+    for (const productId of productIds) {
+      const override = await ctx.db.query("listing_resolution_override")
+        .withIndex("by_account_product", (q) => q.eq("account_slug", STOCK_ACCOUNT).eq("product_id", productId))
+        .first();
+      if (override) {
+        components.set(productId, override.components.map((component) => ({ item_id: component.item_id, qty: component.qty })));
+        for (const component of override.components) itemIds.add(String(component.item_id));
+        continue;
+      }
+      const indexed = await ctx.db.query("hygglo_product_index")
+        .withIndex("by_account_product", (q) => q.eq("account_slug", STOCK_ACCOUNT).eq("product_id", productId))
+        .first();
+      if (!indexed) continue;
+      components.set(productId, [{ item_id: indexed.item_id, qty: 1 }]);
+      itemIds.add(String(indexed.item_id));
+    }
+    const itemById = new Map<string, Doc<"items">>();
+    for (const id of itemIds) {
+      const item = await ctx.db.get(id as Id<"items">);
+      if (item) itemById.set(String(item._id), item);
+    }
     const describe = (item_id: Id<"items">, qty: number) => {
       const it = itemById.get(String(item_id));
       return {
         item_id,
         qty,
         name: it?.name_canonical ?? "item",
-        image_url: (it as { image_url?: string | null } | undefined)?.image_url ?? null,
+        image_url: it?.image_url ?? null,
       };
     };
     const pidToItems = new Map<number, Array<ReturnType<typeof describe>>>();
-    for (const r of idxRows) {
-      if (r.account_slug !== STOCK_ACCOUNT) continue;
-      pidToItems.set(r.product_id, [describe(r.item_id, 1)]);
-    }
-    // Overrides applied second so they win over any index row.
-    for (const o of overrideRows) {
-      pidToItems.set(
-        o.product_id,
-        o.components.map((c) => describe(c.item_id, c.qty)),
-      );
+    for (const [productId, parts] of components) {
+      pidToItems.set(productId, parts.map((part) => describe(part.item_id, part.qty)));
     }
 
     const receipts: Array<{
@@ -793,7 +807,7 @@ export const upsertSiteBookingsBatch = internalMutation({
       await ctx.scheduler.runAfter(0, internal.mv.reply_queue.requestRefresh, {});
     }
     if (revenueProjectionChanged) {
-      await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, {});
+      await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, { accounts: [WEB_SLUG] });
     }
     await applyReservationEarningsChanges(ctx, earningsChanges);
     if (handoverMethodsChanged) {

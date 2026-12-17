@@ -8,7 +8,7 @@ import { loadReservationsForStockWindow, loadStockSources } from "./renter_stock
 import { patchStockInput, insertStockInput, deleteStockInput } from "./stock_input_writes";
 import { insertOnlineListing } from "./stock_listing_writes";
 import { patchRevenueReservation, insertRevenueReservation } from "./reservation_revenue";
-import { publish, failed, enable, reset } from "../stock_input_cache_admin";
+import { publish, failed, enable, reset, snapshot } from "../stock_input_cache_admin";
 
 function fixture(input?: StockInputSnapshot) {
   const tables: Record<string, any[]> = Object.fromEntries([...stockStaticTables, "reservations", "renter_bot_lab_bookings", "stock_input_cache_state", "stock_input_cache_blobs", "reservation_revenue_facts", "reservation_revenue_ready", "hygglo_product_context", "hygglo_products", "online_listings", "storefront_checkout_stock"].map((key) => [key, []]));
@@ -136,6 +136,43 @@ describe("atomic stock input cache", () => {
       const expected = await withSourceStockInputs(raw, () => loadReservationsForStockWindow(raw, "confirmed", window, includeWebsite));
       expect(await loadReservationsForStockWindow(cached, "confirmed", window, includeWebsite)).toEqual(expected);
     }
+  });
+  it("bumps revision on every queued change and schedules one refresh", async () => {
+    const f = fixture(); await ready(f);
+    for (let n = 0; n < 8; n++) await patchStockInput(f.context(), "item" as never, { qty: 3 + n });
+    expect(f.writes.filter((write) => write.table === "stock_input_cache_state")).toHaveLength(8);
+    expect(f.tables.stock_input_cache_state[0].revision).toBe(9);
+    expect(f.scheduled).toHaveLength(1);
+    expect((f.scheduled[0] as unknown[])[0]).toBe(5_000);
+    const during = f.context();
+    expect(await loadStockInputCache(during)).toBeNull();
+    expect((await loadStockSources(during)).items[0].qty).toBe(10);
+    const state = f.tables.stock_input_cache_state[0];
+    state.ready_revision = state.revision;
+    state.queued = false;
+    await patchStockInput(f.context(), "item" as never, { qty: 11 });
+    expect(f.tables.stock_input_cache_state[0].revision).toBe(10);
+    expect(f.scheduled).toHaveLength(2);
+    expect((await loadStockSources(f.context())).items[0].qty).toBe(11);
+  });
+  it("does not publish a snapshot taken before a later stock write", async () => {
+    const f = fixture(); await ready(f);
+    await patchStockInput(f.context(), "item" as never, { qty: 3 });
+    const state = f.tables.stock_input_cache_state[0];
+    const shot = await handler(snapshot)(f.context(), { token: state.job_token });
+    expect(shot).toMatchObject({ revision: 2 });
+    await patchStockInput(f.context(), "item" as never, { qty: 4 });
+    expect(state.revision).toBe(3);
+    expect(f.scheduled).toHaveLength(1);
+    const blob = f.tables.stock_input_cache_blobs[0];
+    expect(await handler(publish)(f.context(), {
+      token: state.job_token, revision: shot.revision, implementation: shot.implementation,
+      data: blob.data, sha256: blob.sha256, packed_sha256: blob.packed_sha256,
+    })).toBe(false);
+    expect(state.ready_revision).toBe(1);
+    expect(state.queued).toBe(true);
+    expect(state.error).toBe("Source kept changing; retry scheduled");
+    expect(f.scheduled).toHaveLength(2);
   });
   it("uses original indexes for fully tied keys and malformed legacy dates", async () => {
     for (const extra of [{ _id: "tie", _creationTime: 1, end_date: "2026-10-17" }, { _id: "legacy", _creationTime: 2, end_date: "October 17, 2026" }]) {

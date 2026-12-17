@@ -68,7 +68,7 @@ async function reconcileInvoiceRental(ctx: MutationCtx, row: Doc<"invoice_archiv
   }
   if (changes.length) {
     await applyReservationEarningsChanges(ctx, changes);
-    await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, {});
+    await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, row.account_slug ? { accounts: [row.account_slug] } : {});
   }
 }
 export const list = query({
@@ -408,7 +408,7 @@ export const reconcileArchivedInvoice = internalMutation({
         await ctx.db.insert("audit_log", { table_name: "reservations", actor: "invoice_reconciliation", op: "update", count: 1,
           source_file: "invoices.reconcileArchivedInvoice", note: `Order ${row.source_id} restored as returned using provider and invoice ${row._id}`, ts: Date.now() });
         await applyReservationEarningsChanges(ctx, [{ before, after }]);
-        await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, {});
+        await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, row.account_slug ? { accounts: [row.account_slug] } : {});
       }
     }
     if (providerCancelled) {
@@ -425,7 +425,7 @@ export const reconcileArchivedInvoice = internalMutation({
         await ctx.db.insert("audit_log", { table_name: "reservations", actor: "invoice_reconciliation", op: "update", count: 1,
           source_file: "invoices.reconcileArchivedInvoice", note: `Order ${row.source_id} marked cancelled using current provider status`, ts: Date.now() });
         await applyReservationEarningsChanges(ctx, [{ before, after }]);
-        await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, {});
+        await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, row.account_slug ? { accounts: [row.account_slug] } : {});
       }
     }
     if (row.status !== "ready" || row.date !== args.payoutDate || JSON.stringify(row.amounts) !== JSON.stringify(args.amounts)) {

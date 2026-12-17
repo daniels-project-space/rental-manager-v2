@@ -52,7 +52,7 @@ export function invalidateStockWhen(ctx: MutationCtx, changes: () => boolean | P
       ...(queue ? { queued: true, job_token: token, attempts: 0, error: undefined, ...(moving ? { enabled: true } : {}) } : {}) });
     reads.delete(ctx);
     states.delete(ctx);
-    if (queue) await ctx.scheduler.runAfter(0, anyApi.stock_input_cache_admin.refresh, { token });
+    if (queue) await ctx.scheduler.runAfter(5_000, anyApi.stock_input_cache_admin.refresh, { token });
     current.dirty = true;
   });
   current.tail = next;

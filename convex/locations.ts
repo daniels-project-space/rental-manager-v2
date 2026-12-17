@@ -18,6 +18,7 @@ import { internal } from "./_generated/api";
 import { v } from "convex/values";
 import type { Id } from "./_generated/dataModel";
 import { classifyOrderWeight } from "./lib/delivery_weight";
+import { messageGateRead, messageGateWrite, watermarkForBatch } from "./lib/message_watermark";
 import {
   getAccountCredentials,
   getHyggloAccessToken,
@@ -187,18 +188,31 @@ export const unresolvedThreads = internalQuery({
   },
 });
 
+export const messageGate = internalQuery({
+  args: {},
+  handler: async (ctx) => messageGateRead(ctx, "locations.resolveActive"),
+});
+
+export const noteMessageGate = internalMutation({
+  args: { at: v.number() },
+  handler: async (ctx, { at }) => { await messageGateWrite(ctx, "locations.resolveActive", at); },
+});
+
 /** Cron: backfill locations for active threads, capped per run. */
 export const resolveActive = internalAction({
   args: { limit: v.optional(v.number()) },
   handler: async (ctx, { limit }): Promise<{ resolved: number }> => {
-    const threads = await ctx.runQuery(internal.locations.unresolvedThreads, {
-      limit: limit ?? 30,
-    });
+    const gate = await ctx.runQuery(internal.locations.messageGate, {});
+    if (!gate.changed) return { resolved: 0 };
+    const cap = limit ?? 30;
+    const threads = await ctx.runQuery(internal.locations.unresolvedThreads, { limit: cap });
     let resolved = 0;
     for (const t of threads) {
       const r = await ctx.runAction(internal.locations.__service_resolveForThread, { thread_id: t });
       if (r.ok) resolved++;
     }
+    const at = watermarkForBatch(gate.at, threads.length, cap);
+    if (at !== null) await ctx.runMutation(internal.locations.noteMessageGate, { at });
     return { resolved };
   },
 });

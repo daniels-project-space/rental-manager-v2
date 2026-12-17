@@ -1,4 +1,5 @@
 import { hasReservationByOrder, useReservationReadModel } from "./lib/reservation_read_queries";
+import { messageGateRead, messageGateWrite, watermarkForBatch } from "./lib/message_watermark";
 /**
  * Inquiry listing context (2026-06-27).
  *
@@ -140,13 +141,24 @@ export const threadsNeedingListing = internalQuery({
   },
 });
 
+export const messageGate = internalQuery({
+  args: {},
+  handler: async (ctx) => messageGateRead(ctx, "inquiry_context.resolveActive"),
+});
+
+export const noteMessageGate = internalMutation({
+  args: { at: v.number() },
+  handler: async (ctx, { at }) => { await messageGateWrite(ctx, "inquiry_context.resolveActive", at); },
+});
+
 /** Cron: backfill inquiry listings, capped per run. */
 export const resolveActive = internalAction({
   args: { limit: v.optional(v.number()) },
   handler: async (ctx, { limit }): Promise<{ resolved: number }> => {
-    const threads = await ctx.runQuery(internal.inquiry_context.threadsNeedingListing, {
-      limit: limit ?? 30,
-    });
+    const gate = await ctx.runQuery(internal.inquiry_context.messageGate, {});
+    if (!gate.changed) return { resolved: 0 };
+    const cap = limit ?? 30;
+    const threads = await ctx.runQuery(internal.inquiry_context.threadsNeedingListing, { limit: cap });
     let resolved = 0;
     for (const t of threads) {
       const r = await ctx.runAction(internal.inquiry_context.__service_resolveForThread, {
@@ -154,6 +166,8 @@ export const resolveActive = internalAction({
       });
       if (r.ok && r.count) resolved++;
     }
+    const at = watermarkForBatch(gate.at, threads.length, cap);
+    if (at !== null) await ctx.runMutation(internal.inquiry_context.noteMessageGate, { at });
     return { resolved };
   },
 });

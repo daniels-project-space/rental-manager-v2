@@ -1488,6 +1488,7 @@ export const upsertOrdersAsReservationsBatch = mutation({
     // revenue + investment MVs (otherwise daily-only, so a fresh pickup — e.g.
     // diogo's first delivered rental — wouldn't show on the chart for up to 24h).
     let anyRevenueRealized = false;
+    const revenueAccounts = new Set<string>();
     // Push-worthy transitions (confirmed bookings / new requests) detected
     // across the batch — queued once at the end so a busy poll fans out a
     // single dispatch rather than one per order.
@@ -1507,7 +1508,10 @@ export const upsertOrdersAsReservationsBatch = mutation({
         else perAccountBank.set(args.account_slug, [...bankItems]);
       }
       if (transitionedToObsolete) anyTransitionedToObsolete = true;
-      if (revenueRealized) anyRevenueRealized = true;
+      if (revenueRealized) {
+        anyRevenueRealized = true;
+        if (args.account_slug) revenueAccounts.add(args.account_slug);
+      }
       if (notify && notify.length > 0) allNotify.push(...notify);
       if (earningsChange) earningsChanges.push(earningsChange);
     }
@@ -1547,7 +1551,7 @@ export const upsertOrdersAsReservationsBatch = mutation({
           await ctx.scheduler.runAfter(0, internal.mv.due_returns.refresh, {});
         }
         if (anyRevenueRealized) {
-          await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, {});
+          await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, revenueAccounts.size ? { accounts: [...revenueAccounts] } : {});
           await ctx.scheduler.runAfter(0, internal.mv.investment_scorecard.refresh, {});
         }
       } catch (err) {
