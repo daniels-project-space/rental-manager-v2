@@ -587,7 +587,6 @@ export const markDelivered = internalMutation({
           push_eligible: o.push_eligible ?? 0,
           push_suppressed: o.push_suppressed ?? 0,
           telegram_ok: o.telegram_ok,
-          telegram_uncertain: o.telegram_uncertain ?? false,
           telegram_eligible: o.telegram_eligible ?? false,
           telegram_suppressed: o.telegram_suppressed ?? false,
         } : {}),

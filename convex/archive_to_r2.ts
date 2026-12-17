@@ -33,6 +33,10 @@ import { internalAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
 import { gzipSync } from "zlib";
+// Static import. Convex code-splits a dynamic import of this package into a
+// default-only chunk, so the destructured command is undefined and `new s()`
+// throws "s is not a constructor".
+import { HeadObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { getR2 } from "../src/mastra/lib/r2-client";
 import { loadArchivedRange } from "../src/lib/r2-cold-storage";
 
@@ -63,7 +67,6 @@ function archiveKey(table: string, minCreationMs: number): string {
 
 async function r2KeyExists(key: string): Promise<boolean> {
   const { s3, bucket } = await getR2();
-  const { HeadObjectCommand } = await import("@aws-sdk/client-s3");
   try {
     await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
     return true;
@@ -79,7 +82,6 @@ async function r2KeyExists(key: string): Promise<boolean> {
 
 async function r2PutChunk(key: string, body: Buffer): Promise<void> {
   const { s3, bucket } = await getR2();
-  const { PutObjectCommand } = await import("@aws-sdk/client-s3");
   await s3.send(
     new PutObjectCommand({
       Bucket: bucket,
