@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { getFunctionName } from "convex/server";
 vi.mock("../auth", () => ({ authComponent: { safeGetAuthUser: vi.fn(async () => null) } }));
-import { write, getRevisions } from "./lifetime_revenue";
+import { beginRefreshRequest, getRevisions, requestRefresh, write } from "./lifetime_revenue";
 
 const payload = (revenue: number) => ({
   currentMonth: "2026-12", realisedHistoryVersion: 1,
@@ -22,6 +23,25 @@ function fixture() {
 }
 
 type TestHandler = { _handler: (ctx: unknown, args: Record<string, unknown>) => Promise<unknown> };
+
+describe("lifetime revenue refresh requests", () => {
+  it("coalesces a burst into one rebuild", async () => {
+    const rows: Record<string, unknown>[] = [];
+    const scheduled: unknown[][] = [];
+    const ctx = { db: {
+      query: () => ({ withIndex: () => ({ first: async () => rows[0] ?? null }) }),
+      insert: async (_table: string, value: Record<string, unknown>) => { const row = { ...value, _id: "request" }; rows[0] = row; return row._id; },
+      patch: async (_id: string, value: Record<string, unknown>) => { rows[0] = { ...rows[0], ...value }; },
+      delete: async () => { rows.length = 0; },
+    }, scheduler: { runAfter: async (...args: unknown[]) => { scheduled.push(args); return "job"; } } };
+    const run = () => (requestRefresh as unknown as TestHandler)._handler(ctx, {});
+    for (let n = 0; n < 8; n++) await run();
+    expect(scheduled).toHaveLength(1);
+    expect(getFunctionName(scheduled[0][1] as never)).toBe("mv/lifetime_revenue:refreshQueued");
+    expect(await (beginRefreshRequest as unknown as TestHandler)._handler(ctx, {})).toMatchObject({ generation: 8 });
+    expect(await (beginRefreshRequest as unknown as TestHandler)._handler(ctx, {})).toBeNull();
+  });
+});
 
 describe("lifetime revenue refresh", () => {
   it("records changes once and rejects stale or replayed refreshes", async () => {

@@ -1088,7 +1088,7 @@ export const pollHyggloInbox = schedules.task({
       }
 
       // Reconcile only dirty reservations on every full poll, reserving the
-      // broad indexed snapshot for a six-hour repair pass. The full scan reads
+      // broad indexed snapshot for a daily repair pass. The full scan reads
       // about 4,500 large reservation documents (roughly 11 MB) every 15 min.
       if (isFullPoll) {
         const successfulSlugs = reconciliationSlugs;

@@ -101,6 +101,17 @@ describe("atomic stock input cache", () => {
     const blob = f.tables.stock_input_cache_blobs[0];
     await expect(handler(enable)(f.context(), { revision: 1, sha256: blob.sha256 })).rejects.toThrow("changed");
   });
+  it("retries a moving stock source instead of disabling the cache", async () => {
+    const f = fixture(); await ready(f);
+    const state = f.tables.stock_input_cache_state[0];
+    state.queued = true; state.attempts = 2; state.job_token = 4; state.revision = 3;
+    const blob = f.tables.stock_input_cache_blobs[0];
+    expect(await handler(publish)(f.context(), { token: 4, revision: 1, implementation: state.implementation, data: blob.data, sha256: blob.sha256, packed_sha256: blob.packed_sha256 })).toBe(false);
+    expect(state.enabled).toBe(true);
+    expect(state.queued).toBe(true);
+    expect(state.error).toBe("Source kept changing; retry scheduled");
+    expect((f.scheduled[0] as unknown[])[0]).toBe(240_000);
+  });
   it("rejects stale workers and stops permanent retries", async () => {
     const f = fixture(); await ready(f); await patchStockInput(f.ctx, "item" as never, { qty: 3 }); const blob = f.tables.stock_input_cache_blobs[0];
     expect(await handler(publish)(f.context(), { token: 1, revision: 1, data: blob.data, sha256: blob.sha256, packed_sha256: blob.packed_sha256 })).toBe(false);

@@ -151,22 +151,33 @@ export async function fetchMissedDeniedData(
 ): Promise<RecomputeData> {
   const allItems = await ctx.db.query("items").collect();
   const pricingRows = await loadPricingRows(ctx);
-  // ALL obsolete rows (no cutoff, no account) — the per-cell window/account
-  // predicates are applied in-memory. ~50 rows.
-  const obsoleteAll = await ctx.db
-    .query("reservations")
-    .withIndex("by_is_obsolete", (q) => q.eq("is_obsolete", true))
-    .collect();
-  // Completed rentals back to the widest window's cutoff (365d from `now`),
-  // no account filter.
   const cutoff365 = new Date(now);
   cutoff365.setDate(cutoff365.getDate() - 365);
   const cutoff365Str = cutoff365.toISOString().slice(0, 10);
+  const obsoleteAll = await ctx.db
+    .query("reservations")
+    .withIndex("by_is_obsolete_start_date", (q) => q.eq("is_obsolete", true).gte("start_date", cutoff365Str))
+    .collect();
   const completed365 = await ctx.db
     .query("reservations")
     .withIndex("by_start_date", (q) => q.gte("start_date", cutoff365Str))
     .collect();
   return { allItems, pricingRows, obsoleteAll, completed365 };
+}
+
+export function missedDeniedFromSnapshot(
+  snapshot: { reservations: Doc<"reservations">[]; items: Doc<"items">[]; pricing: Doc<"pricing_catalog">[] },
+  now: number,
+): RecomputeData {
+  const cutoff365 = new Date(now);
+  cutoff365.setDate(cutoff365.getDate() - 365);
+  const cutoff365Str = cutoff365.toISOString().slice(0, 10);
+  return {
+    allItems: snapshot.items,
+    pricingRows: snapshot.pricing,
+    obsoleteAll: snapshot.reservations.filter((row) => row.is_obsolete === true),
+    completed365: snapshot.reservations.filter((row) => !!row.start_date && row.start_date >= cutoff365Str),
+  };
 }
 
 /**

@@ -80,13 +80,13 @@ export const upsert = mutation({
   },
 });
 
-const FULL_RECONCILIATION_MIN_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const FULL_RECONCILIATION_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Atomically rate-limit the expensive full reservation/hold reconciliation.
  * Poll cycles still reconcile changed reservation IDs immediately; this
  * durable marker bounds the broad repair scan to one attempt per account per
- * six hours, including failed attempts.
+ * day, including failed attempts.
  */
 export const tryClaimFullReconciliation = mutation({
   args: {

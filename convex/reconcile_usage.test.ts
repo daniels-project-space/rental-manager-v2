@@ -161,7 +161,8 @@ describe("durable dirty-row reconciliation", () => {
     expect(await (tryClaimFullReconciliation as any)._handler(ctx, { accounts: ["leo"], now: 1_001_000 })).toEqual([]);
     expect(await (tryClaimFullReconciliation as any)._handler(ctx, { accounts: ["leo"], forceAccounts: ["leo"], now: 1_002_000 })).toEqual(["leo"]);
     expect(await (tryClaimFullReconciliation as any)._handler(ctx, { accounts: ["leo"], now: 1_003_000 })).toEqual([]);
-    const nextRepair = 1_002_000 + 6 * 60 * 60 * 1000;
+    expect(await (tryClaimFullReconciliation as any)._handler(ctx, { accounts: ["leo"], now: 1_002_000 + 6 * 60 * 60 * 1000 })).toEqual([]);
+    const nextRepair = 1_002_000 + 24 * 60 * 60 * 1000;
     expect(await (tryClaimFullReconciliation as any)._handler(ctx, { accounts: ["leo"], now: nextRepair })).toEqual(["leo"]);
     const account = [...state.values()].find((row) => row._table === "account_state");
     expect(account.lastFullReconciliationAttemptAt).toBe(nextRepair);

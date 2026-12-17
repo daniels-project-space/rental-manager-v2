@@ -32,11 +32,9 @@ export const publish = internalMutation({
     const state = await ctx.db.query("stock_input_cache_state").withIndex("by_key", (q) => q.eq("key", STOCK_INPUT_KEY)).unique();
     if (!state?.queued || state.job_token !== args.token) return false;
     if (state.revision !== args.revision || args.implementation !== await sharedStockImplementation()) {
-      if (state.attempts < 2) {
-        const token = state.job_token + 1;
-        await ctx.db.patch(state._id, { job_token: token, attempts: state.attempts + 1 });
-        await ctx.scheduler.runAfter(1000, anyApi.stock_input_cache_admin.refresh, { token });
-      } else await ctx.db.patch(state._id, { enabled: false, queued: false, error: "Source kept changing; source reads remain active" });
+      const token = state.job_token + 1;
+      await ctx.db.patch(state._id, { job_token: token, attempts: state.attempts + 1, queued: true, error: "Source kept changing; retry scheduled" });
+      await ctx.scheduler.runAfter(Math.min(60_000 * 2 ** Math.min(state.attempts, 4), 15 * 60_000), anyApi.stock_input_cache_admin.refresh, { token });
       return false;
     }
     const prior = await ctx.db.query("stock_input_cache_blobs").withIndex("by_key", (q) => q.eq("key", STOCK_INPUT_KEY)).unique();
@@ -144,8 +142,17 @@ export const warm = internalMutation({ args: {}, handler: async (ctx) => {
 } });
 export const reset = internalMutation({ args: {}, handler: async (ctx) => {
   const state = await ctx.db.query("stock_input_cache_state").withIndex("by_key", (q) => q.eq("key", STOCK_INPUT_KEY)).unique();
-  if (state) await ctx.db.patch(state._id, { revision: state.revision + 1, ready_revision: undefined, enabled: false, queued: false, job_token: state.job_token + 1, attempts: 0, updated_at: Date.now() });
+  if (state) await ctx.db.patch(state._id, { revision: state.revision + 1, ready_revision: undefined, enabled: false, queued: false, job_token: state.job_token + 1, attempts: 0, error: undefined, updated_at: Date.now() });
   return { sourceReads: true };
+} });
+export const rearm = internalMutation({ args: {}, handler: async (ctx) => {
+  const state = await ctx.db.query("stock_input_cache_state").withIndex("by_key", (q) => q.eq("key", STOCK_INPUT_KEY)).unique();
+  if (!state) return { queued: false };
+  if (state.queued) return { queued: true };
+  const token = state.job_token + 1;
+  await ctx.db.patch(state._id, { enabled: true, queued: true, job_token: token, attempts: 0, error: undefined, updated_at: Date.now() });
+  await ctx.scheduler.runAfter(0, anyApi.stock_input_cache_admin.refresh, { token });
+  return { queued: true };
 } });
 export const enable = internalMutation({ args: { revision: v.number(), sha256: v.string() }, handler: async (ctx, args) => {
   const state = await ctx.db.query("stock_input_cache_state").withIndex("by_key", (q) => q.eq("key", STOCK_INPUT_KEY)).unique();

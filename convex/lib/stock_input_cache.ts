@@ -41,12 +41,15 @@ export function invalidateStockWhen(ctx: MutationCtx, changes: () => boolean | P
     if (current.dirty) return;
     if (current.state === undefined) current.state = await ctx.db.query("stock_input_cache_state").withIndex("by_key", (q) => q.eq("key", STOCK_INPUT_KEY)).unique();
     const state = current.state;
-    if (!state || (!state.enabled && !state.queued && state.ready_revision !== state.revision)) return;
+    if (!state) return;
+    const moving = !state.enabled && !state.queued && state.ready_revision !== undefined
+      && typeof state.error === "string" && state.error.startsWith("Source kept changing");
+    if (!state.enabled && !state.queued && state.ready_revision !== state.revision && !moving) return;
     if (!await changes()) return;
-    const queue = state.enabled && !state.queued;
+    const queue = (state.enabled || moving) && !state.queued;
     const token = queue ? state.job_token + 1 : state.job_token;
     await ctx.db.patch(state._id, { revision: state.revision + 1, updated_at: Date.now(),
-      ...(queue ? { queued: true, job_token: token, attempts: 0, error: undefined } : {}) });
+      ...(queue ? { queued: true, job_token: token, attempts: 0, error: undefined, ...(moving ? { enabled: true } : {}) } : {}) });
     reads.delete(ctx);
     states.delete(ctx);
     if (queue) await ctx.scheduler.runAfter(0, anyApi.stock_input_cache_admin.refresh, { token });

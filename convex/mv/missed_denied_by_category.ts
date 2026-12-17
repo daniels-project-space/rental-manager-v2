@@ -18,9 +18,11 @@ import { internalAction, internalMutation, internalQuery, query } from "../owner
 import { internal } from "../_generated/api";
 import { anyApi } from "convex/server";
 import { ACCOUNTS, ACCOUNT_ALL } from "./constants";
+import type { Doc } from "../_generated/dataModel";
 import {
   computeMissedAndDeniedByCategory,
   fetchMissedDeniedData,
+  missedDeniedFromSnapshot,
 } from "./missed_denied_compute";
 
 export const STANDARD_WINDOWS = [30, 90, 365] as const;
@@ -94,12 +96,17 @@ export const computeAll = internalQuery({
 export async function refreshAll(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   ctx: any,
+  preload?: { reservations: Doc<"reservations">[]; items: Doc<"items">[]; pricing: Doc<"pricing_catalog">[] },
 ): Promise<{ ok: true; written: number; durationMs: number }> {
   const startedAt = Date.now();
-  const cells = await ctx.runQuery(
-    internal.mv.missed_denied_by_category.computeAll,
-    {},
-  );
+  const preloaded = preload ? missedDeniedFromSnapshot(preload, startedAt) : null;
+  const cells = preloaded
+    ? standardCells().map(({ key, arg, days }) => ({
+        account: key,
+        days,
+        payload: computeMissedAndDeniedByCategory(preloaded, { accountSlug: arg, days, now: startedAt }),
+      }))
+    : await ctx.runQuery(internal.mv.missed_denied_by_category.computeAll, {});
   let written = 0;
   for (const c of cells) {
     await ctx.runMutation(anyApi.mv.missed_denied_by_category.write, {
