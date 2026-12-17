@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { getFunctionName } from "convex/server";
 import { resolveActive as resolveInquiries } from "../inquiry_context";
 import { resolveActive as resolveLocations } from "../locations";
@@ -56,6 +56,7 @@ function fixture() {
 }
 
 describe("thread cron watermark", () => {
+  afterEach(() => { vi.useRealTimers(); });
   it("reads at most two documents on the second run when no message arrived", async () => {
     const f = fixture();
     const ctx = { db: f.db } as any;
@@ -71,6 +72,8 @@ describe("thread cron watermark", () => {
     ["locations", resolveLocations],
     ["inquiries", resolveInquiries],
   ])("keeps draining %s after a full 30-thread batch", async (_name, resolveActive) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-15T12:00:00Z"));
     const pending = Array.from({ length: 31 }, (_, index) => `thread-${index}`);
     const seen: string[] = [];
     let watermark: number | null = null;

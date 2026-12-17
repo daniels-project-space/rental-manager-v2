@@ -1,6 +1,6 @@
 import type { QueryCtx } from "./_generated/server";
 import { resolvedMarketingOnly } from "./lib/power_listing_identity";
-import { loadCatalogueProducts, type CatalogueProduct } from "./lib/catalogue_read_cache";
+import { CATALOGUE_KEY, loadCatalogueProducts, type CatalogueProduct } from "./lib/catalogue_read_cache";
 import { loadProductReadRecords } from "./lib/product_read_model";
 import { canonicalKitContents } from "./lib/canonical_kit_contents";
 import { listingKitItem, ownerConfirmedContentsForListing } from "./lib/listing_kit_context";
@@ -261,8 +261,26 @@ export const getByMasterItem = query({
   },
 });
 
-/** Privileged read used only after storefront service authentication. */
-export const __service_listForStorefront = internalQueryOf(list);
+/** Privileged read used only after storefront service authentication.
+ * The DB Cinema list is the catalogue snapshot when that snapshot is current. */
+export const __service_listForStorefront = internalQuery({
+  args: { accountSlug: v.optional(v.string()) },
+  handler: async (ctx, { accountSlug }) => {
+    if (accountSlug === "dbcinema") return loadCatalogueProducts(ctx);
+    return loadProductReadRecords(ctx, accountSlug);
+  },
+});
+
+/** Revision of the published catalogue. Callers compare it without loading rows. */
+export const storefrontCacheFingerprint = internalQuery({
+  args: { path: v.string() },
+  handler: async (ctx, { path }) => {
+    if (path !== "hygglo_products:list") return null;
+    const state = await ctx.db.query("catalogue_cache_state").withIndex("by_key", (q) => q.eq("key", CATALOGUE_KEY)).unique();
+    if (!state?.enabled || state.ready_revision === undefined || state.ready_revision !== state.revision) return null;
+    return `catalogue:${state.revision}`;
+  },
+});
 
 const storefrontAccount = "dbcinema" as const;
 // One indexed read over the small set of active owner-reviewed offers. The

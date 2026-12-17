@@ -59,6 +59,7 @@ import {
 import { anyApi } from "convex/server";
 import { internal } from "../_generated/api";
 import { londonToday } from "../lib/effectiveDates";
+import { isLondonNight, scheduleLondonCatchUp } from "../lib/london_night";
 import { loadCanonicalListingAllocation } from "../lib/canonical_listing_allocation";
 import {
   CALENDAR_FETCH_PAD_DAYS,
@@ -71,6 +72,7 @@ import {
 } from "../calendar";
 
 const STRIP_DAYS = 7;
+const CALENDAR_NIGHT_KEY = "mv.calendar.night";
 const REFRESH_REQUEST_KEY = "meta:refresh_request";
 const REFRESH_DEBOUNCE_MS = 30_000;
 const REFRESH_LEASE_MS = 10 * 60 * 1000;
@@ -101,8 +103,17 @@ export const refresh = internalAction({
     ctx,
     { force },
   ): Promise<{ ok: true; written: number; skipped: number; durationMs: number }> => {
+    if (!force && isLondonNight(new Date())) {
+      await ctx.runMutation(anyApi.mv.calendar.scheduleNightCatchUp, {});
+      return { ok: true, written: 0, skipped: 1, durationMs: 0 };
+    }
     return await refreshAll(ctx, force ?? false);
   },
+});
+
+export const scheduleNightCatchUp = internalMutation({
+  args: {},
+  handler: async (ctx): Promise<{ coalesced: boolean; at: number }> => scheduleLondonCatchUp(ctx, CALENDAR_NIGHT_KEY, (at) => ctx.scheduler.runAt(at, anyApi.mv.calendar.refresh, {})),
 });
 
 /** Coalesce event-driven refresh requests into one near-term rebuild. The
@@ -112,6 +123,7 @@ export const refresh = internalAction({
 export const requestRefresh = internalMutation({
   args: {},
   handler: async (ctx) => {
+    if (isLondonNight(new Date())) return scheduleLondonCatchUp(ctx, CALENDAR_NIGHT_KEY, (at) => ctx.scheduler.runAt(at, anyApi.mv.calendar.refresh, {}));
     const now = Date.now();
     const queued = await ctx.db
       .query("mv_calendar")
@@ -215,6 +227,10 @@ export const finishRefreshRequest = internalMutation({
 export const refreshQueued = internalAction({
   args: {},
   handler: async (ctx) => {
+    if (isLondonNight(new Date())) {
+      await ctx.runMutation(anyApi.mv.calendar.scheduleNightCatchUp, {});
+      return { ok: true, skipped: 1, reason: "london-night" };
+    }
     const ticket = await ctx.runMutation(anyApi.mv.calendar.beginRefreshRequest, {});
     if (!ticket) return { ok: true, skipped: 1, reason: "already-running-or-cleared" };
     try {

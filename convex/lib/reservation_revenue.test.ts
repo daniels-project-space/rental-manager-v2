@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { getFunctionName } from "convex/server";
 import fs from "node:fs";
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
@@ -50,14 +51,15 @@ describe("completed reservation revenue projection",()=>{
     const f=fixture([source("one")]);
     f.tables.invoice_archive.push({_id:"invoice_archive:one",account_slug:"leo",source_id:"one",status:"ready",text_id:"text",sha256:"hash"});
     await patchRevenueReservation(f.ctx,source("one")._id,{status:"cancelled"});
-    expect(f.ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
+    const invoiceCalls = () => (f.ctx.scheduler.runAfter as any).mock.calls.filter((call: any[]) => getFunctionName(call[1]).endsWith("reparseArchivedInvoice"));
+    expect(invoiceCalls()).toHaveLength(1);
     await patchRevenueReservation(f.ctx,source("one")._id,{hygglo_cancellation_revenue:{invoiceId:"invoice_archive:one" as any,amountPence:1880,date:"2026-10-06"},cancellation_revenue_date:"2026-10-06"});
     await patchRevenueReservation(f.ctx,source("one")._id,{status:"completed"});
     expect(f.tables.reservations[0].hygglo_cancellation_revenue).toBeUndefined();
     expect(f.tables.reservations[0].cancellation_revenue_date).toBeUndefined();
     const {_id,_creationTime,...row}=source("one",{status:"cancelled"});
     await insertRevenueReservation(f.ctx,row);
-    expect(f.ctx.scheduler.runAfter).toHaveBeenCalledTimes(2);
+    expect(invoiceCalls()).toHaveLength(2);
   });
   it("preserves canonical fields and excludes non-contributing records",()=>{
     expect(projectReservationRevenue(source("one",{pickup_date:"2026-09-30",image_hints:[{image_url:"private-image"}]}))).toMatchObject({effective_month:"2026-09",source_id:"reservations:one",source_creation_time:1,net_to_owner_gbp:100});

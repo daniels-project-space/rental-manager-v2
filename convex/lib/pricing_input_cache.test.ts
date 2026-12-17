@@ -15,7 +15,7 @@ function fixture(input?: any[]) {
     { _id: "price-b", _creationTime: 2.5, item_id: "item-b", item_name_canonical: "Camera body", account_id: "owner-b", daily_price_min: 22.75, daily_price_max: 40, is_bundle: false, created_at: 2 },
     { _id: "price-short", _creationTime: 3, item_name_canonical: "Go", daily_price_min: 1, daily_price_max: 2, is_bundle: false, created_at: 3 },
   ];
-  const tables: Record<string, any[]> = { pricing_catalog: structuredClone(rows), pricing_input_cache_state: [], pricing_input_cache_blobs: [], recommendation_dismissals: [], recommendation_price_apply_jobs: [], listing_resolution_override: [], hygglo_products: [], hygglo_product_index: [
+  const tables: Record<string, any[]> = { pricing_catalog: structuredClone(rows), pricing_input_cache_state: [], pricing_input_cache_blobs: [], recommendation_dismissals: [], recommendation_price_apply_jobs: [], listing_resolution_override: [], hygglo_products: [], mv_widgets: [], hygglo_product_index: [
     { _id: "map-a", account_slug: "leo", item_id: "item-a", product_id: 9001 },
   ], accounts: [
     { _id: "owner-a", slug: "leo" }, { _id: "owner-b", slug: "daniel" },
@@ -72,7 +72,7 @@ describe("lossless pricing inputs", () => {
   it("coalesces concurrent writes, invalidates before source changes and clears a prior read memo", async () => {
     const f = fixture(); await ready(f); const ctx = f.context(); await loadPricingSnapshot(ctx); f.writes.length = 0;
     await Promise.all([patchPricingInput(ctx, "price-a" as any, { daily_price_min: 25 }), patchPricingInput(ctx, "price-b" as any, { daily_price_max: 45 })]);
-    expect(f.tables.pricing_input_cache_state[0].revision).toBe(2); expect(f.writes[0]).toBe("pricing_input_cache_state"); expect(f.scheduled).toHaveLength(1); expect(f.scheduled[0][0]).toBe(5000);
+    expect(f.tables.pricing_input_cache_state[0].revision).toBe(2); expect(f.writes[0]).toBe("pricing_input_cache_state"); expect(f.scheduled.map((job) => job[0])).toEqual([5000, 10 * 60 * 1000]);
     expect(await loadPricingRows(ctx)).toEqual(await sourcePricingRows(f.context()));
   });
   it("skips invalidation for identical values and rejects mismatched known records", async () => {
@@ -84,7 +84,7 @@ describe("lossless pricing inputs", () => {
       const f = fixture(); await ready(f);
       if (mode === "insert") await insertPricingInput(f.context(), { item_name_canonical: "Lens", daily_price_min: 12.5, daily_price_max: 25, is_bundle: false, created_at: 1 });
       else await deletePricingInput(f.context(), "price-a" as any, f.tables.pricing_catalog[0]);
-      expect(f.tables.pricing_input_cache_state[0].revision).toBe(2); expect(f.scheduled).toHaveLength(1);
+      expect(f.tables.pricing_input_cache_state[0].revision).toBe(2); expect(f.scheduled.map((job) => job[0])).toEqual([5000, 10 * 60 * 1000]);
       expect(await loadPricingRows(f.context())).toEqual(await sourcePricingRows(f.context()));
     }
   });
@@ -98,7 +98,7 @@ describe("lossless pricing inputs", () => {
     expect(f.tables.recommendation_price_apply_jobs[0]).toMatchObject({ account_slug: "leo", product_id: 9001, old_price: 30, new_price: 34.5, status: "queued" });
     expect(f.tables.pricing_catalog[0].daily_price_min).toBe(30);
     expect(f.tables.recommendation_dismissals).toHaveLength(0);
-    expect(f.tables.pricing_input_cache_state[0].revision).toBe(2); expect(f.scheduled).toHaveLength(2);
+    expect(f.tables.pricing_input_cache_state[0].revision).toBe(2); expect(f.scheduled.map((job) => job[0])).toEqual([5000, 10 * 60 * 1000, 0]);
     await expect((applyRecommendation as any)._handler(f.context(), { pricingRowId: "price-a", accountSlug: "daniel", itemNameCanonical: "Camera body", newDailyRate: 60, demandSignature: "r1,r2,r3" })).rejects.toThrow("different account");
   });
   it("does not queue a live price write when the exact account/listing mapping is missing or ambiguous", async () => {

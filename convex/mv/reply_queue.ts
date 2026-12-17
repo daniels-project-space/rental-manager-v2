@@ -177,7 +177,7 @@ export async function refreshAll(
   const partitions:Array<string|null>=await ctx.runQuery(anyApi.mv.reply_queue.partitionAccounts,{});
   const part=await ctx.runQuery(internal.replyInbox.__service_getReplyQueue, {
     limit:REPLY_MV_LIMIT,withinDays:REPLY_MV_WITHIN_DAYS,messagesWithinDays:REPLY_MV_MESSAGES_WITHIN_DAYS,
-    includeFinished:false,includeMessages:true,includePending:incPending,_bypassMv:true,_partitionSlugs:partitions,
+    includeFinished:false,includeMessages:true,includePending:incPending,_bypassMv:true,_stockCache:true,_partitionSlugs:partitions,
   });
   // Keep deterministic deduplication and global ordering on the returned rows.
   const tiles=mergeReplyPartitions([part],REPLY_MV_LIMIT);
