@@ -14,11 +14,13 @@ import { patchRevenueReservation } from "./lib/reservation_revenue";
  * in replyInbox.computeLocation against the order's OWN account hub.
  */
 import { action, internalAction, internalQuery, internalMutation, internalActionOf } from "./owner_functions";
+import { anyApi } from "convex/server";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
 import type { Id } from "./_generated/dataModel";
 import { classifyOrderWeight } from "./lib/delivery_weight";
 import { messageGateRead, messageGateWrite, watermarkForBatch } from "./lib/message_watermark";
+import { isLondonNight, scheduleLondonCatchUp } from "./lib/london_night";
 import {
   getAccountCredentials,
   getHyggloAccessToken,
@@ -198,10 +200,21 @@ export const noteMessageGate = internalMutation({
   handler: async (ctx, { at }) => { await messageGateWrite(ctx, "locations.resolveActive", at); },
 });
 
+const LOCATION_NIGHT_KEY = "locations.resolveActive.night";
+
+export const scheduleNightCatchUp = internalMutation({
+  args: {},
+  handler: async (ctx): Promise<{ coalesced: boolean; at: number }> => scheduleLondonCatchUp(ctx, LOCATION_NIGHT_KEY, (at) => ctx.scheduler.runAt(at, anyApi.locations.resolveActive, {})),
+});
+
 /** Cron: backfill locations for active threads, capped per run. */
 export const resolveActive = internalAction({
   args: { limit: v.optional(v.number()) },
   handler: async (ctx, { limit }): Promise<{ resolved: number }> => {
+    if (isLondonNight(new Date())) {
+      await ctx.runMutation(anyApi.locations.scheduleNightCatchUp, {});
+      return { resolved: 0 };
+    }
     const gate = await ctx.runQuery(internal.locations.messageGate, {});
     if (!gate.changed) return { resolved: 0 };
     const cap = limit ?? 30;

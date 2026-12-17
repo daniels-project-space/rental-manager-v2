@@ -2,6 +2,7 @@
  * Europe/London clock for owner-dashboard rollups. Copied from
  * src/lib/quiet-hours.ts because the Convex runtime cannot import src/.
  */
+import type { MutationCtx } from "../_generated/server";
 export function londonMinutesSinceMidnight(now: Date): number {
   const parts = new Intl.DateTimeFormat("en-GB", {
     timeZone: "Europe/London",
@@ -47,6 +48,22 @@ function utcOfLondonLocal(year: number, month: number, day: number, hour: number
     if (parts.year === year && parts.month === month && parts.day === day && parts.hour === hour && parts.minute === minute) return t;
   }
   throw new Error("London local time not found");
+}
+
+/** One 07:00 Europe/London catch-up for a quiet owner cron. A later night tick joins it. */
+export async function scheduleLondonCatchUp(
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
+  key: string,
+  start: (at: number) => Promise<unknown>,
+): Promise<{ coalesced: boolean; at: number }> {
+  const now = Date.now();
+  const at = nextLondonMorning(new Date(now));
+  const row = await ctx.db.query("cron_watermarks").withIndex("by_key", (q) => q.eq("key", key)).unique();
+  if (row && row.at > now) return { coalesced: true, at: row.at };
+  if (row) await ctx.db.patch(row._id, { at });
+  else await ctx.db.insert("cron_watermarks", { key, at });
+  await start(at);
+  return { coalesced: false, at };
 }
 
 /** Epoch ms of the upcoming 07:00 Europe/London, or the following one once 07:00 has passed. */

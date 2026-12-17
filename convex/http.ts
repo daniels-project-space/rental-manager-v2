@@ -124,8 +124,9 @@ export const storefrontRead = httpAction(async (ctx, request) => {
     input = JSON.parse(text);
   } catch { return reply(400, { status: "error", error: "invalid_request" }); }
   if (!input || typeof input !== "object" || Array.isArray(input) ||
-      Object.keys(input).some(k => !["path", "args"].includes(k)) ||
-      !input.args || typeof input.args !== "object" || Array.isArray(input.args))
+      Object.keys(input).some(k => !["path", "args", "fingerprint"].includes(k)) ||
+      !input.args || typeof input.args !== "object" || Array.isArray(input.args) ||
+      (input.fingerprint !== undefined && (typeof input.fingerprint !== "string" || input.fingerprint.length > 200)))
     return reply(400, { status: "error", error: "invalid_request" });
   const path = input.path;
   const args = input.args;
@@ -144,7 +145,14 @@ export const storefrontRead = httpAction(async (ctx, request) => {
     return reply(400, { status: "error", error: "unsupported_read" });
   const selected = calls[path as keyof typeof calls];
   if (!exactArgs(selected.key)) return reply(400, { status: "error", error: "invalid_account_or_arguments" });
+  const fingerprint = typeof input.fingerprint === "string" && input.fingerprint ? input.fingerprint : "";
   try {
+    let currentFingerprint: string | null = null;
+    if (fingerprint) {
+      currentFingerprint = await ctx.runQuery(internal.hygglo_products.storefrontCacheFingerprint, { path });
+      if (currentFingerprint && currentFingerprint === fingerprint)
+        return reply(200, { protocolVersion: 1, status: "success", path, unchanged: true });
+    }
     const rows = await ctx.runQuery(selected.ref, args);
     const pick = (row: any, fields: string[]) => Object.fromEntries(fields.filter(k => row[k] !== undefined).map(k => [k, row[k]]));
     const value = rows.map((row: any) => {
@@ -158,7 +166,10 @@ export const storefrontRead = httpAction(async (ctx, request) => {
         ...(Array.isArray(row.physical_items) ? {physical_items:row.physical_items.map((item:any) => pick(item,["item_id","qty"]))} : {}),
       };
     });
-    return reply(200, { protocolVersion: 1, status: "success", path, value });
+    return reply(200, {
+      protocolVersion: 1, status: "success", path, value,
+      ...(fingerprint && currentFingerprint ? { fingerprint: currentFingerprint } : {}),
+    });
   } catch { return reply(503, { status: "error", error: "source_read_failed" }); }
 });
 http.route({ path: "/dbcinema/storefront-read", method: "POST", handler: storefrontRead });

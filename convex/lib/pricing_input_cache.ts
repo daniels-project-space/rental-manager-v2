@@ -3,6 +3,7 @@ import type { WithoutSystemFields } from "convex/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { cacheByteDigest, canonicalCacheJson, cloneCacheValue, unpackCacheValue } from "./lossless_cache_codec";
+import { noteOwnerAnalyticsWrite } from "./owner_analytics";
 
 export const PRICING_INPUT_KEY = "all:v1" as const;
 export async function sourcePricingRows(ctx: Pick<QueryCtx, "db">) { return ctx.db.query("pricing_catalog").collect(); }
@@ -33,23 +34,32 @@ async function invalidate(ctx: MutationCtx, changes: () => boolean | Promise<boo
   });
   current.tail = next; return next;
 }
+function pricingPatchChanges(before: Doc<"pricing_catalog">, patch: Partial<WithoutSystemFields<Doc<"pricing_catalog">>>) {
+  return Object.entries(patch).some(([key, value]) => {
+    const previous = before[key as keyof typeof before];
+    return previous === undefined || value === undefined ? previous !== value : canonicalCacheJson(previous) !== canonicalCacheJson(value);
+  });
+}
 export async function patchPricingInput(ctx: MutationCtx, id: Id<"pricing_catalog">, patch: Partial<WithoutSystemFields<Doc<"pricing_catalog">>>, known?: Doc<"pricing_catalog">) {
   if (known && known._id !== id) throw Error("Known price row does not match the write");
-  await invalidate(ctx, async () => {
-    const before = known ?? await ctx.db.get(id);
-    return !!before && Object.entries(patch).some(([key, value]) => {
-      const previous = before[key as keyof typeof before];
-      return previous === undefined || value === undefined ? previous !== value : canonicalCacheJson(previous) !== canonicalCacheJson(value);
-    });
-  });
+  const before = known ?? await ctx.db.get(id);
+  const changed = !!before && pricingPatchChanges(before, patch);
+  await invalidate(ctx, async () => changed);
   await ctx.db.patch(id, patch);
+  if (changed) await noteOwnerAnalyticsWrite(ctx);
 }
 export async function insertPricingInput(ctx: MutationCtx, row: WithoutSystemFields<Doc<"pricing_catalog">>) {
-  await invalidate(ctx, () => true); return ctx.db.insert("pricing_catalog", row);
+  await invalidate(ctx, () => true);
+  const id = await ctx.db.insert("pricing_catalog", row);
+  await noteOwnerAnalyticsWrite(ctx);
+  return id;
 }
 export async function deletePricingInput(ctx: MutationCtx, id: Id<"pricing_catalog">, known?: Doc<"pricing_catalog">) {
   if (known && known._id !== id) throw Error("Known price row does not match the write");
-  await invalidate(ctx, async () => (known ?? await ctx.db.get(id)) !== null); await ctx.db.delete(id);
+  const exists = (known ?? await ctx.db.get(id)) !== null;
+  await invalidate(ctx, async () => exists);
+  await ctx.db.delete(id);
+  if (exists) await noteOwnerAnalyticsWrite(ctx);
 }
 
 const reads = new WeakMap<object, Promise<Doc<"pricing_catalog">[] | null>>(), prepared = new WeakSet<object>(), sourceOnly = new WeakSet<object>();

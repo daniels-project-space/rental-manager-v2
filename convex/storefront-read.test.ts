@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("./auth", () => ({authComponent:{registerRoutes:vi.fn(),safeGetAuthUser:vi.fn()},createAuth:vi.fn()}));
 import http, { storefrontRead } from "./http";
 import { __service_listForStorefront as itemsService, listForReconcile as itemsPublic } from "./items";
-import { upsertProductsBatch, __pushMarketingOverrides, __service_listForStorefront as productsService } from "./hygglo_products";
+import { upsertProductsBatch, __pushMarketingOverrides, __service_listForStorefront as productsService, storefrontCacheFingerprint } from "./hygglo_products";
+import { CATALOGUE_KEY, catalogueDigest, catalogueProduct, packCatalogue, packedCatalogueDigest } from "./lib/catalogue_read_cache";
 import { __service_listActiveForStorefront as activeService, __service_listDemandForStorefront as demandService } from "./reservations";
 import { getFunctionName } from "convex/server";
 const secret="fixture-read-service";
@@ -67,6 +68,38 @@ describe("registered private storefront read transport",()=>{
  });
 });
 
+
+describe("conditional catalogue reads", () => {
+  it("returns unchanged for the same fingerprint and full rows when the catalogue changes", async () => {
+    vi.stubEnv("DBCINEMA_WEBHOOK_SECRET", secret);
+    const product = { _id: "p1", _creationTime: 1, accountSlug: "dbcinema", productId: 10, name: "Fixture kit", isPublished: true, isMarketingOnly: false, prices: [{ days: 1, price: 12.5 }], images: [], unavailableDates: [], listings: [], private_note: "SECRET" };
+    const tables: Record<string, any[]> = { hygglo_products: [product, { _id: "p2", _creationTime: 2, accountSlug: "other", productId: 11, name: "Other account" }], catalogue_cache_state: [], catalogue_cache_blobs: [], product_read_gate: [] };
+    const reads: string[] = [];
+    const db = { query(table: string) { const filters: Array<[string, unknown]> = []; const q: any = { withIndex(_n: string, fn: any) { const selector: any = { eq(k: string, v: any) { filters.push([k, v]); return selector; } }; fn(selector); return q; }, async collect() { reads.push(table); return structuredClone((tables[table] ?? []).filter((row) => filters.every(([k, v]) => row[k] === v))); }, async take(n: number) { return (await q.collect()).slice(0, n); }, async first() { return (await q.take(1))[0] ?? null; }, async unique() { const rows = await q.take(2); if (rows.length > 1) throw Error("Duplicate"); return rows[0] ?? null; } }; return q; } };
+    const rows = [catalogueProduct(product as never)];
+    const data = packCatalogue(rows);
+    tables.catalogue_cache_state.push({ _id: "state", key: CATALOGUE_KEY, revision: 4, ready_revision: 4, enabled: true, queued: false, job_token: 0, attempts: 0, updated_at: 1 });
+    tables.catalogue_cache_blobs.push({ _id: "blob", key: CATALOGUE_KEY, version: 1, revision: 4, data, count: 1, sha256: await catalogueDigest(rows), packed_sha256: await packedCatalogueDigest(data) });
+    const ctx = { runQuery: async (ref: any, args: any) => { const name = getFunctionName(ref); if (name.endsWith(":storefrontCacheFingerprint")) return (storefrontCacheFingerprint as any)._handler({ db }, args); if (name.endsWith(":__service_listForStorefront")) return (productsService as any)._handler({ db }, args); throw Error(name); } };
+    const send = (body: unknown) => invoke(ctx, request(body));
+    const plain = await send({ path: "hygglo_products:list", args: { accountSlug: "dbcinema" } });
+    expect(plain.status).toBe(200);
+    const plainBody = await plain.json();
+    expect(plainBody).toEqual({ protocolVersion: 1, status: "success", path: "hygglo_products:list", value: [{ productId: 10, name: "Fixture kit", isPublished: true, isMarketingOnly: false, prices: [{ days: 1, price: 12.5 }], images: [], unavailableDates: [], listings: [] }] });
+    expect(JSON.stringify(plainBody)).not.toContain("SECRET");
+    reads.length = 0;
+    const same = await send({ path: "hygglo_products:list", args: { accountSlug: "dbcinema" }, fingerprint: "catalogue:4" });
+    expect(await same.json()).toEqual({ protocolVersion: 1, status: "success", path: "hygglo_products:list", unchanged: true });
+    expect(reads).toEqual(["catalogue_cache_state"]);
+    tables.catalogue_cache_state[0].revision = 5;
+    tables.hygglo_products[0].name = "Fresh kit";
+    const changed = await send({ path: "hygglo_products:list", args: { accountSlug: "dbcinema" }, fingerprint: "catalogue:4" });
+    const changedBody = await changed.json();
+    expect(changedBody.unchanged).toBeUndefined();
+    expect(changedBody.value[0].name).toBe("Fresh kit");
+    expect(changedBody.value).toHaveLength(1);
+  });
+});
 
 describe('owner-confirmed physical identities during later catalogue imports',()=>{
  it('preserves a reviewed link in both full and compact rows, and clears it when the offer title changes',async()=>{

@@ -426,6 +426,7 @@ import type * as mv_master from "../mv/master.js";
 import type * as mv_missed_denied_by_category from "../mv/missed_denied_by_category.js";
 import type * as mv_missed_denied_compute from "../mv/missed_denied_compute.js";
 import type * as mv_missed_revenue from "../mv/missed_revenue.js";
+import type * as mv_owner_analytics from "../mv/owner_analytics.js";
 import type * as mv_purchase_signals from "../mv/purchase_signals.js";
 import type * as mv_refresh_dispatch from "../mv/refresh_dispatch.js";
 import type * as mv_rental_volume_by_category from "../mv/rental_volume_by_category.js";
@@ -959,6 +960,7 @@ declare const fullApi: ApiFromModules<{
   "mv/missed_denied_by_category": typeof mv_missed_denied_by_category;
   "mv/missed_denied_compute": typeof mv_missed_denied_compute;
   "mv/missed_revenue": typeof mv_missed_revenue;
+  "mv/owner_analytics": typeof mv_owner_analytics;
   "mv/purchase_signals": typeof mv_purchase_signals;
   "mv/refresh_dispatch": typeof mv_refresh_dispatch;
   "mv/rental_volume_by_category": typeof mv_rental_volume_by_category;

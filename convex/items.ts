@@ -1,5 +1,6 @@
 
 import { startDateWindow, type ItemAnalyticsInputs, type PricingAnalyticsInputs } from "./lib/analytics_source_order";
+import { ownerAnalyticsCovers, priceAnalyticsKey, readOwnerAnalytics } from "./lib/owner_analytics";
 import { readFullInventory } from "./lib/inventory_read";
 import { loadPricingRows } from "./lib/pricing_input_cache";
 import { patchStockInput } from "./lib/stock_input_writes";
@@ -841,7 +842,11 @@ export const getPriceRecommendations = query({
     accountSlug: v.union(v.string(), v.null()),
     _bypassMv: v.optional(v.boolean()),
   },
-  handler: async (ctx, { accountSlug }) => {
+  handler: async (ctx, { accountSlug, _bypassMv }) => {
+    if (!_bypassMv && ownerAnalyticsCovers(accountSlug)) {
+      const cached = await readOwnerAnalytics<Array<PriceRecoRow & { listingTargetStatus: "ready" | "ambiguous" | "unmapped" }>>(ctx, priceAnalyticsKey(accountSlug));
+      if (cached) return cached;
+    }
     const now = Date.now();
     const cutoff = new Date(now); cutoff.setDate(cutoff.getDate() - 30);
     const start = cutoff.toISOString().slice(0, 10), end = new Date(now).toISOString().slice(0, 10);

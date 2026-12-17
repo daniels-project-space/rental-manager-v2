@@ -16,6 +16,7 @@ import { ACCOUNT_SLUGS } from "./lib/reservations/accounts";
 import { projectCurrentMonth, previousMonthKeys, trailingBaseline } from "./lib/month_projection";
 import { isPaid, isAwaitingPayment } from "./order_step_semantics";
 import { computeMissedRevenue, OWNER_SHARE } from "./lib/missed_revenue";
+import { missedAnalyticsKey, ownerAnalyticsCovers, readOwnerAnalytics } from "./lib/owner_analytics";
 import {
   tieredCreditTotals,
   type AiDecisionLite,
@@ -106,11 +107,17 @@ export const getMissedRevenue = query({
   args: {
     accountSlug: v.union(v.string(), v.null()),
     days: v.number(),
+    _bypassMv: v.optional(v.boolean()),
   },
-  handler: async (ctx, { accountSlug, days }) => {
+  handler: async (ctx, { accountSlug, days, _bypassMv }) => {
     // Turned-away DEMAND, classified live (2026-06-27 overhaul). The old
     // idle-capacity mv_missed_revenue is no longer read — idle days × price was
-    // not actually missed revenue.
+    // not actually missed revenue. A row built from the current revision is
+    // the same object; other windows and a stale revision stay live.
+    if (!_bypassMv && ownerAnalyticsCovers(accountSlug, days)) {
+      const cached = await readOwnerAnalytics<Awaited<ReturnType<typeof computeMissedRevenue>>>(ctx, missedAnalyticsKey(accountSlug, days));
+      if (cached) return cached;
+    }
     const result = await computeMissedRevenue(ctx, accountSlug, days);
     return {
       totalMissed: result.totalMissed,
@@ -123,6 +130,8 @@ export const getMissedRevenue = query({
     };
   },
 });
+
+export const __service_getMissedRevenue = internalQueryOf(getMissedRevenue);
 
 /**
  * W15 Investment Scorecard — ROI using items.acquisition_cost_gbp

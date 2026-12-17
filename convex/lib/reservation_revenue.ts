@@ -4,7 +4,8 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { internal } from "../_generated/api";
 import { effectiveDate, revenueDate } from "./reservations/predicates";
-import { beforeReservationStockPatch, beforeReservationStockDelete, invalidateStockWhen, stockReservationStatuses } from "./stock_input_cache";
+import { beforeReservationStockPatch, beforeReservationStockDelete, invalidateStockWhen, patchChangesStockRecord, stockReservationStatuses } from "./stock_input_cache";
+import { noteOwnerAnalyticsWrite } from "./owner_analytics";
 
 export type RevenueFactData = WithoutSystemFields<Doc<"reservation_revenue_facts">>;
 type CompleteMapping = RevenueFactData & Record<keyof RevenueFactData, unknown>;
@@ -46,6 +47,15 @@ const revenueFields = new Set([
   "site_stock_review", "site_financial_only",
   "hygglo_cancellation_revenue", "cancellation_revenue_date",
 ]);
+const analyticsFields = new Set([
+  "status", "order_step", "is_obsolete", "start_date", "end_date", "pickup_date", "return_date", "account_slug",
+  "items", "resolved_items", "hygglo_items", "net_to_owner_gbp", "gross_paid_gbp",
+]);
+function ownerAnalyticsChanged(before: Record<string, unknown> | null, patch: Record<string, unknown>) {
+  if (!before) return false;
+  const relevant = Object.fromEntries(Object.entries(patch).filter(([key]) => analyticsFields.has(key)));
+  return Object.keys(relevant).length > 0 && patchChangesStockRecord(before, relevant);
+}
 // Some real callers expose isolated Lab bookings through a reservation-shaped
 // type. Runtime ID validation keeps those out of production revenue facts.
 type ReservationId = Id<"reservations"> | Id<"renter_bot_lab_bookings">;
@@ -120,7 +130,7 @@ export async function patchRevenueReservation(
   await beforeReservationStockPatch(ctx, id, patch);
   if (!isProductionReservation(ctx, id)) { await ctx.db.patch(id, patch); return; }
   return serialize(ctx, id, () => maintain(ctx, async () => {
-    const previous = patch.status !== undefined ? await ctx.db.get(id) : null;
+    const previous = patch.status !== undefined || Object.keys(patch).some((key) => analyticsFields.has(key)) ? await ctx.db.get(id) : null;
     const safePatch = patch.status !== undefined && patch.status !== "cancelled" && previous?.hygglo_cancellation_revenue
       ? { ...patch, hygglo_cancellation_revenue: undefined, cancellation_revenue_date: undefined } : patch;
     await ctx.db.patch(id, safePatch);
@@ -129,6 +139,7 @@ export async function patchRevenueReservation(
       else await refresh(ctx, id);
     }
     await syncReservationReadRecord(ctx, id);
+    if (ownerAnalyticsChanged(previous, safePatch)) await noteOwnerAnalyticsWrite(ctx);
     if (!options?.skipCancellationRecheck && safePatch.status === "cancelled" && previous?.status !== "cancelled") {
       const current = await ctx.db.get(id);
       if (current) await scheduleCancellationInvoiceReview(ctx, current);
@@ -144,6 +155,7 @@ export async function insertRevenueReservation(ctx: MutationCtx, row: WithoutSys
     if (affectsStock) await invalidateStockWhen(ctx, () => true);
     if (row.status === "completed") await refresh(ctx, id);
     await syncReservationReadRecord(ctx, id);
+    await noteOwnerAnalyticsWrite(ctx);
     if (row.status === "cancelled") {
       const current = await ctx.db.get(id);
       if (current) await scheduleCancellationInvoiceReview(ctx, current);
@@ -160,6 +172,7 @@ export async function deleteRevenueReservation(ctx: MutationCtx, id: Reservation
       await ctx.db.delete(id);
       await remove(ctx, id);
       await syncReservationReadRecord(ctx, id);
+      await noteOwnerAnalyticsWrite(ctx);
     });
   });
 }

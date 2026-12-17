@@ -11,7 +11,7 @@ import { patchRevenueReservation, insertRevenueReservation } from "./reservation
 import { publish, failed, enable, reset, snapshot } from "../stock_input_cache_admin";
 
 function fixture(input?: StockInputSnapshot) {
-  const tables: Record<string, any[]> = Object.fromEntries([...stockStaticTables, "reservations", "renter_bot_lab_bookings", "stock_input_cache_state", "stock_input_cache_blobs", "reservation_revenue_facts", "reservation_revenue_ready", "hygglo_product_context", "hygglo_products", "online_listings", "storefront_checkout_stock"].map((key) => [key, []]));
+  const tables: Record<string, any[]> = Object.fromEntries([...stockStaticTables, "reservations", "renter_bot_lab_bookings", "stock_input_cache_state", "stock_input_cache_blobs", "reservation_revenue_facts", "reservation_revenue_ready", "hygglo_product_context", "hygglo_products", "online_listings", "storefront_checkout_stock", "mv_widgets"].map((key) => [key, []]));
   if (input) for (const [key, rows] of Object.entries(input)) tables[key] = structuredClone(rows);
   else {
     tables.items = [{ _id: "item", _creationTime: 1, name_canonical: "Camera", status: "active", is_marketing_only: false, qty: 2 }];

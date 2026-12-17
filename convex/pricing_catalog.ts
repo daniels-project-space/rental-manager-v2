@@ -1,4 +1,5 @@
 import { loadPricingRows, patchPricingInput, insertPricingInput } from "./lib/pricing_input_cache";
+import { noteOwnerAnalyticsWrite } from "./lib/owner_analytics";
 import { internalAction, internalMutation, internalQuery, mutation, query } from "./owner_functions";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
@@ -339,6 +340,7 @@ async function recordRecommendationDismissal(
   };
   if (existing) await ctx.db.patch(existing._id, value);
   else await ctx.db.insert("recommendation_dismissals", value);
+  await noteOwnerAnalyticsWrite(ctx);
 }
 
 /**

@@ -106,6 +106,13 @@ export async function withPreparedStockInputs<T>(ctx: QueryCtx, work: () => Prom
   await loadStockInputCache(ctx);
   return work();
 }
+/** Tile availability uses the published snapshot when it is current, and the
+ * original indexed reads when it is missing, disabled or stale. */
+export async function withCurrentStockInputs<T>(ctx: QueryCtx, work: () => Promise<T>): Promise<T> {
+  const snapshot = await loadStockInputCache(ctx);
+  if (!snapshot) return work();
+  return withCapturedStockInputs(ctx, snapshot, work);
+}
 export function loadStockInputCacheState(ctx: QueryCtx): Promise<Doc<"stock_input_cache_state"> | null> {
   const existing = states.get(ctx);
   if (existing) return existing;

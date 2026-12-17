@@ -1,5 +1,6 @@
 import { hasReservationByOrder, useReservationReadModel } from "./lib/reservation_read_queries";
 import { messageGateRead, messageGateWrite, watermarkForBatch } from "./lib/message_watermark";
+import { isLondonNight, scheduleLondonCatchUp } from "./lib/london_night";
 /**
  * Inquiry listing context (2026-06-27).
  *
@@ -12,6 +13,7 @@ import { messageGateRead, messageGateWrite, watermarkForBatch } from "./lib/mess
  * so getThreadContext can name + GROUND the listing (specs / price / owned).
  */
 import { action, internalAction, internalQuery, internalMutation, internalActionOf } from "./owner_functions";
+import { anyApi } from "convex/server";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
 import {
@@ -151,10 +153,21 @@ export const noteMessageGate = internalMutation({
   handler: async (ctx, { at }) => { await messageGateWrite(ctx, "inquiry_context.resolveActive", at); },
 });
 
+const INQUIRY_NIGHT_KEY = "inquiry_context.resolveActive.night";
+
+export const scheduleNightCatchUp = internalMutation({
+  args: {},
+  handler: async (ctx): Promise<{ coalesced: boolean; at: number }> => scheduleLondonCatchUp(ctx, INQUIRY_NIGHT_KEY, (at) => ctx.scheduler.runAt(at, anyApi.inquiry_context.resolveActive, {})),
+});
+
 /** Cron: backfill inquiry listings, capped per run. */
 export const resolveActive = internalAction({
   args: { limit: v.optional(v.number()) },
   handler: async (ctx, { limit }): Promise<{ resolved: number }> => {
+    if (isLondonNight(new Date())) {
+      await ctx.runMutation(anyApi.inquiry_context.scheduleNightCatchUp, {});
+      return { resolved: 0 };
+    }
     const gate = await ctx.runQuery(internal.inquiry_context.messageGate, {});
     if (!gate.changed) return { resolved: 0 };
     const cap = limit ?? 30;

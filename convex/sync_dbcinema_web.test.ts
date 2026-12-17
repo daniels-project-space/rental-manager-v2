@@ -809,8 +809,9 @@ it('stores a paid website booking month separately from its future hire month an
  await invoke(upsertSiteBookingsBatch,ctx,{bookings:[booking({start:Date.UTC(2026,11,12),end:Date.UTC(2026,11,13),checkoutPaidAt:paymentAt})],reconcile:false});
  const row=[...rows.values()].find(r=>r.table==='reservations');
  expect(row).toMatchObject({start_date:'2026-12-12',revenue_date:'2026-11-19',booking_status:'confirmed'});
- expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(2);
- expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(0,expect.anything(),{});
+  expect(ctx.scheduler.runAfter.mock.calls.filter((call) => call[0] === 0)).toHaveLength(2);
+  expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(0,expect.anything(),{});
+  expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(10 * 60 * 1000,expect.anything(),{});
 });
 
 

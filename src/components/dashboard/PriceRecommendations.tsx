@@ -16,7 +16,6 @@ export function PriceRecommendations() {
 
   const data = useStableQuery(api.items.getPriceRecommendations, {
     accountSlug: activeAccountSlug,
-    _bypassMv: true,
   });
   const jobs = useStableQuery(api.pricing_catalog.getRecommendationPriceApplyJobs, {
     accountSlug: activeAccountSlug,

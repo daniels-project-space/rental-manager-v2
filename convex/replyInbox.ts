@@ -72,6 +72,7 @@ import { loadReplyQueueRequestRows } from "./lib/reply_queue_requests";
 import { replyPartitionKey, compareReplyQueue } from "./lib/reply_queue_partitions";
 import type { ResolvableRes } from "./lib/reservations/itemUnits";
 import { loadReservationsForStockWindow, loadStockSources, resolveStockItem, stockForRentalItem, type StockDateWindow } from "./lib/renter_stock";
+import { withCurrentStockInputs, withSourceStockInputs } from "./lib/stock_input_cache";
 import { stockRequestForSeparateCheck, stockRequestForInquiryQuote, unsupportedStockClaims, type StockReceipt } from "./lib/stock_claims";
 import { reviewFlagValidator } from "./lib/draft_review_validator";
 import { inclusiveRentalDays } from "./lib/hygglo_pricing";
@@ -408,6 +409,16 @@ export type AvailCtx = {
 };
 
 export async function loadAvailCtx(
+  ctx: QueryCtx,
+  includePending: boolean,
+  window?: StockDateWindow,
+  cache = true,
+): Promise<AvailCtx> {
+  const build = () => loadAvailCtxFromReads(ctx, includePending, window);
+  return cache ? withCurrentStockInputs(ctx, build) : withSourceStockInputs(ctx, build);
+}
+
+async function loadAvailCtxFromReads(
   ctx: QueryCtx,
   includePending: boolean,
   window?: StockDateWindow,
@@ -938,6 +949,9 @@ export const getReplyQueue = query({
     // Set ONLY by mv/reply_queue.ts:refreshAll to run the live assembly below
     // instead of reading the cache (avoids a reader→MV→reader loop).
     _bypassMv: v.optional(v.boolean()),
+    // Rebuilds pass true so tile availability reads the stock snapshot when it
+    // is current. False keeps the original indexed reads for comparison.
+    _stockCache: v.optional(v.boolean()),
     // Internal MV producer cohort batch. Null keeps legacy/unassigned accounts.
     _partitionSlugs: v.optional(v.array(v.union(v.string(),v.null()))),
   },
@@ -952,6 +966,7 @@ export const getReplyQueue = query({
       messagesWithinDays = 30,
       includePending,
       _bypassMv,
+      _stockCache,
       _partitionSlugs,
     },
   ) => {
@@ -1142,7 +1157,7 @@ export const getReplyQueue = query({
     const priceIndex = createPriceIndexLoader(ctx);
     const [settingsRow,hub]=await Promise.all([ctx.db.query("settings").first(),loadHubBook(ctx)]);
     const incPending=includePending??settingsRow?.availability_include_pending??false;
-    const availCtx=await loadAvailCtx(ctx,incPending,stockWindow);
+    const availCtx=await loadAvailCtx(ctx,incPending,stockWindow,_stockCache!==false);
     const display = await listingDisplayCatalog(ctx, accountSlug, {
       items: availCtx.stockSources.items,
       mappings: availCtx.stockSources.rawOverrides,

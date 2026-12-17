@@ -1,4 +1,5 @@
 import { mutation, query, internalMutation, internalQuery } from "./owner_functions";
+import { noteOwnerAnalyticsWrite } from "./lib/owner_analytics";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
 
@@ -34,6 +35,7 @@ export const createDenial = mutation({
     // write isn't blocked by network latency. Mutations can't call actions
     // directly; scheduler.runAfter is the Convex-blessed pattern.
     await ctx.scheduler.runAfter(0, internal.denial_resolver.resolveItemFor, { id });
+    await noteOwnerAnalyticsWrite(ctx);
     return { ok: true, id };
   },
 });
@@ -72,6 +74,7 @@ export const update = mutation({
     if (fields.estimatedValue !== undefined) patch.estimated_value = fields.estimatedValue;
     if (fields.notes !== undefined) patch.notes = fields.notes;
     await ctx.db.patch(id, patch);
+    await noteOwnerAnalyticsWrite(ctx);
     return { ok: true };
   },
 });
@@ -81,6 +84,7 @@ export const remove = mutation({
   args: { id: v.id("denial_records") },
   handler: async (ctx, { id }) => {
     await ctx.db.delete(id);
+    await noteOwnerAnalyticsWrite(ctx);
     return { ok: true };
   },
 });
@@ -113,6 +117,7 @@ export const patchItemId = internalMutation({
       item_resolved_at: Date.now(),
       item_resolution_confidence: confidence,
     });
+    await noteOwnerAnalyticsWrite(ctx);
   },
 });
 
