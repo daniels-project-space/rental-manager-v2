@@ -52,30 +52,64 @@ export const finishRefresh = internalMutation({
   },
 });
 
+type AnalyticsScope =
+  | { kind: "missed"; accountSlug: string | null; days: 30 | 90 }
+  | { kind: "price"; accountSlug: string | null };
+
+/** One query per step. A 90-day missed-revenue read can spend the whole one-second limit on its own. */
+export function analyticsScopes(): AnalyticsScope[] {
+  const accounts: Array<string | null> = [null, ...ACCOUNTS];
+  return accounts.flatMap((accountSlug) => [
+    { kind: "missed" as const, accountSlug, days: 30 as const },
+    { kind: "missed" as const, accountSlug, days: 90 as const },
+    { kind: "price" as const, accountSlug },
+  ]);
+}
+
+function scopeKey(scope: AnalyticsScope) {
+  return scope.kind === "missed" ? missedAnalyticsKey(scope.accountSlug, scope.days) : priceAnalyticsKey(scope.accountSlug);
+}
+
+export const refreshScope = internalAction({
+  args: { revision: v.number(), generation: v.number(), index: v.number() },
+  handler: async (ctx, args): Promise<{ done?: true; stale?: true; ok?: true; failed?: true; index: number }> => {
+    const list = analyticsScopes();
+    if (args.index >= list.length) {
+      await ctx.runMutation(anyApi.mv.owner_analytics.finishRefresh, { generation: args.generation });
+      return { done: true, index: args.index };
+    }
+    const scope = list[args.index];
+    let failed = false;
+    try {
+      const value = scope.kind === "missed"
+        ? await ctx.runQuery(anyApi.revenue.__service_getMissedRevenue, { accountSlug: scope.accountSlug, days: scope.days, _bypassMv: true })
+        : await ctx.runQuery(anyApi.items.__service_getPriceRecommendations, { accountSlug: scope.accountSlug, _bypassMv: true });
+      const published: { stale?: boolean } = await ctx.runMutation(anyApi.mv.owner_analytics.publish, {
+        revision: args.revision, rows: [{ key: scopeKey(scope), value }],
+      });
+      if (published?.stale) {
+        await ctx.runMutation(anyApi.mv.owner_analytics.finishRefresh, { generation: args.generation });
+        return { stale: true, index: args.index };
+      }
+    } catch (error) {
+      failed = true;
+      console.warn("[mv/owner_analytics] scope failed", args.index, scope.kind, scope.accountSlug ?? "all", scope.kind === "missed" ? scope.days : "", String(error));
+    }
+    await ctx.scheduler.runAfter(0, anyApi.mv.owner_analytics.refreshScope, {
+      revision: args.revision, generation: args.generation, index: args.index + 1,
+    });
+    return failed ? { failed: true, index: args.index } : { ok: true, index: args.index };
+  },
+});
+
 export const refreshQueued = internalAction({
   args: {},
-  handler: async (ctx): Promise<{ ok: true; skipped: number; stale?: boolean; written?: number }> => {
+  handler: async (ctx): Promise<{ ok: true; skipped: number; scheduled?: number }> => {
     const ticket: { revision: number; generation: number } | null = await ctx.runMutation(anyApi.mv.owner_analytics.beginRefresh, {});
     if (!ticket) return { ok: true, skipped: 1 };
-    const accounts: Array<string | null> = [null, ...ACCOUNTS];
-    const rows: Array<{ key: string; value: unknown }> = [];
-    try {
-      for (const accountSlug of accounts) {
-        for (const days of [30, 90]) {
-          rows.push({
-            key: missedAnalyticsKey(accountSlug, days),
-            value: await ctx.runQuery(anyApi.revenue.__service_getMissedRevenue, { accountSlug, days, _bypassMv: true }),
-          });
-        }
-        rows.push({
-          key: priceAnalyticsKey(accountSlug),
-          value: await ctx.runQuery(anyApi.items.__service_getPriceRecommendations, { accountSlug, _bypassMv: true }),
-        });
-      }
-      const published: { stale: boolean } = await ctx.runMutation(anyApi.mv.owner_analytics.publish, { revision: ticket.revision, rows });
-      return { ok: true, skipped: 0, stale: published.stale, written: rows.length };
-    } finally {
-      await ctx.runMutation(anyApi.mv.owner_analytics.finishRefresh, { generation: ticket.generation });
-    }
+    await ctx.scheduler.runAfter(0, anyApi.mv.owner_analytics.refreshScope, {
+      revision: ticket.revision, generation: ticket.generation, index: 0,
+    });
+    return { ok: true, skipped: 0, scheduled: analyticsScopes().length };
   },
 });

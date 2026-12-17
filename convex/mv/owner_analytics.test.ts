@@ -3,7 +3,7 @@ import { getFunctionName } from "convex/server";
 import { getMissedRevenue } from "../revenue";
 import { getPriceRecommendations } from "../items";
 import { noteOwnerAnalyticsWrite, OWNER_ANALYTICS_LAG_MS, OWNER_ANALYTICS_REV_KEY } from "../lib/owner_analytics";
-import { beginRefresh, finishRefresh, publish, refreshQueued } from "./owner_analytics";
+import { beginRefresh, finishRefresh, publish, refreshQueued, refreshScope } from "./owner_analytics";
 import { patchRevenueReservation } from "../lib/reservation_revenue";
 import { patchPricingInput } from "../lib/pricing_input_cache";
 
@@ -61,6 +61,19 @@ function database(seed: Record<string, any[]> = {}) {
 const handler = (fn: unknown, ctx: unknown, args: Record<string, unknown> = {}) =>
   (fn as { _handler: (ctx: unknown, args: Record<string, unknown>) => Promise<any> })._handler(ctx, args);
 
+async function drainScopes(actionCtx: unknown, scheduled: unknown[][]) {
+  const queriesPerStep: number[] = [];
+  while (scheduled.length) {
+    const job = scheduled.shift() as [number, unknown, Record<string, unknown>];
+    const name = getFunctionName(job[1] as never);
+    if (!name.endsWith(":refreshScope")) throw Error(name);
+    const before = (actionCtx as { queries: number }).queries;
+    await handler(refreshScope, actionCtx, job[2]);
+    queriesPerStep.push((actionCtx as { queries: number }).queries - before);
+  }
+  return queriesPerStep;
+}
+
 function seed() {
   const now = Date.parse("2026-06-15T12:00:00Z");
   const day = "2026-06-10";
@@ -89,6 +102,7 @@ describe("owner analytics materialization", () => {
     expect(livePrices).toHaveLength(1);
     const ctx = {
       ...f.ctx,
+      queries: 0,
       runMutation: async (ref: unknown, args: any) => {
         const name = getFunctionName(ref as never);
         if (name.endsWith(":beginRefresh")) return handler(beginRefresh, f.ctx, args ?? {});
@@ -97,6 +111,7 @@ describe("owner analytics materialization", () => {
         throw Error(name);
       },
       runQuery: async (ref: unknown, args: any) => {
+        ctx.queries += 1;
         const name = getFunctionName(ref as never);
         if (name.endsWith(":__service_getMissedRevenue")) return handler(getMissedRevenue, { db: f.db }, args);
         if (name.endsWith(":__service_getPriceRecommendations")) return handler(getPriceRecommendations, { db: f.db }, args);
@@ -105,8 +120,12 @@ describe("owner analytics materialization", () => {
     };
     await noteOwnerAnalyticsWrite(f.ctx as never);
     expect(f.scheduled[0][0]).toBe(OWNER_ANALYTICS_LAG_MS);
+    f.scheduled.length = 0;
     vi.setSystemTime(new Date("2026-06-15T12:10:00Z"));
     await handler(refreshQueued, ctx);
+    const queriesPerStep = await drainScopes(ctx, f.scheduled);
+    expect(queriesPerStep.length).toBeGreaterThan(0);
+    expect(Math.max(...queriesPerStep)).toBe(1);
     f.reads.length = 0;
     expect(await handler(getMissedRevenue, f.ctx, { accountSlug: "leo", days: 30 })).toEqual(liveMissed);
     expect(await handler(getPriceRecommendations, f.ctx, { accountSlug: "leo" })).toEqual(livePrices);
@@ -114,6 +133,54 @@ describe("owner analytics materialization", () => {
     expect(f.reads).not.toContain("denial_records");
     expect(f.reads).not.toContain("pricing_catalog");
     expect(f.reads.filter((table) => table === "mv_widgets").length).toBeGreaterThan(0);
+  });
+
+  it("keeps scopes that succeed when one missed-revenue query times out", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-15T12:00:00Z"));
+    const f = seed();
+    const live30 = await handler(getMissedRevenue, f.ctx, { accountSlug: "leo", days: 30, _bypassMv: true });
+    const live90 = await handler(getMissedRevenue, f.ctx, { accountSlug: "leo", days: 90, _bypassMv: true });
+    const livePrices = await handler(getPriceRecommendations, f.ctx, { accountSlug: "leo", _bypassMv: true });
+    const ctx = {
+      ...f.ctx,
+      queries: 0,
+      runMutation: async (ref: unknown, args: any) => {
+        const name = getFunctionName(ref as never);
+        if (name.endsWith(":beginRefresh")) return handler(beginRefresh, f.ctx, args ?? {});
+        if (name.endsWith(":publish")) return handler(publish, f.ctx, args);
+        if (name.endsWith(":finishRefresh")) return handler(finishRefresh, f.ctx, args);
+        throw Error(name);
+      },
+      runQuery: async (ref: unknown, args: any) => {
+        ctx.queries += 1;
+        const name = getFunctionName(ref as never);
+        if (name.endsWith(":__service_getMissedRevenue")) {
+          if (args.days === 90) throw Error("Your request couldn't be completed in time");
+          return handler(getMissedRevenue, { db: f.db }, args);
+        }
+        if (name.endsWith(":__service_getPriceRecommendations")) return handler(getPriceRecommendations, { db: f.db }, args);
+        throw Error(name);
+      },
+    };
+    await noteOwnerAnalyticsWrite(f.ctx as never);
+    f.scheduled.length = 0;
+    await handler(refreshQueued, ctx);
+    const queriesPerStep = await drainScopes(ctx, f.scheduled);
+    expect(Math.max(...queriesPerStep)).toBe(1);
+    const keys = f.tables.mv_widgets.map((row) => row.key);
+    expect(keys.filter((key) => key.startsWith("owner-missed:") && key.endsWith(":30"))).toHaveLength(5);
+    expect(keys.filter((key) => key.startsWith("owner-missed:") && key.endsWith(":90"))).toEqual([]);
+    expect(keys.filter((key) => key.startsWith("owner-price:"))).toHaveLength(5);
+    f.reads.length = 0;
+    expect(await handler(getMissedRevenue, f.ctx, { accountSlug: "leo", days: 30 })).toEqual(live30);
+    expect(f.reads).not.toContain("denial_records");
+    f.reads.length = 0;
+    expect(await handler(getMissedRevenue, f.ctx, { accountSlug: "leo", days: 90 })).toEqual(live90);
+    expect(f.reads).toContain("denial_records");
+    f.reads.length = 0;
+    expect(await handler(getPriceRecommendations, f.ctx, { accountSlug: "leo" })).toEqual(livePrices);
+    expect(f.reads).not.toContain("pricing_catalog");
   });
 
   it("coalesces reservation and pricing writes for ten minutes and recomputes after the trailing refresh", async () => {
