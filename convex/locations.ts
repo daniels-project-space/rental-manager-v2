@@ -18,7 +18,7 @@ import { internal } from "./_generated/api";
 import { v } from "convex/values";
 import type { Id } from "./_generated/dataModel";
 import { classifyOrderWeight } from "./lib/delivery_weight";
-import { messageGateRead, messageGateWrite } from "./lib/message_watermark";
+import { messageGateRead, messageGateWrite, watermarkForBatch } from "./lib/message_watermark";
 import {
   getAccountCredentials,
   getHyggloAccessToken,
@@ -204,15 +204,15 @@ export const resolveActive = internalAction({
   handler: async (ctx, { limit }): Promise<{ resolved: number }> => {
     const gate = await ctx.runQuery(internal.locations.messageGate, {});
     if (!gate.changed) return { resolved: 0 };
-    const threads = await ctx.runQuery(internal.locations.unresolvedThreads, {
-      limit: limit ?? 30,
-    });
+    const cap = limit ?? 30;
+    const threads = await ctx.runQuery(internal.locations.unresolvedThreads, { limit: cap });
     let resolved = 0;
     for (const t of threads) {
       const r = await ctx.runAction(internal.locations.__service_resolveForThread, { thread_id: t });
       if (r.ok) resolved++;
     }
-    await ctx.runMutation(internal.locations.noteMessageGate, { at: gate.at });
+    const at = watermarkForBatch(gate.at, threads.length, cap);
+    if (at !== null) await ctx.runMutation(internal.locations.noteMessageGate, { at });
     return { resolved };
   },
 });

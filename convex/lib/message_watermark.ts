@@ -11,6 +11,11 @@ export async function messageGateRead(ctx: ReadCtx, key: string) {
   return { changed: !mark || at > mark.at, at };
 }
 
+/** A full batch may leave threads behind, so the newest message time stays unclaimed. */
+export function watermarkForBatch(latest: number, batchSize: number, limit: number): number | null {
+  return batchSize < limit ? latest : null;
+}
+
 export async function messageGateWrite(ctx: WriteCtx, key: string, at: number) {
   const mark = await ctx.db.query("cron_watermarks").withIndex("by_key", (q) => q.eq("key", key)).unique();
   if (mark) {

@@ -76,7 +76,7 @@ import { refreshAll as refreshDueReturns } from "./due_returns";
 import { refreshAll as refreshAiInsights } from "./ai_insights";
 import { ACCOUNTS, ACCOUNT_ALL } from "./constants";
 import { refreshFastWidgets, refreshSlowWidgets } from "./widgets";
-import { isLondonNight } from "../lib/london_night";
+import { isLondonNight, nextLondonMorning } from "../lib/london_night";
 
 // ──────────────────────────────────────────────────────────────
 // Shared collectors — one query per underlying table per refresh.
@@ -368,7 +368,10 @@ export const refreshFast = internalAction({
   // reservation and so wouldn't otherwise trip the dirty check.
   args: { force: v.optional(v.boolean()) },
   handler: async (ctx, { force }): Promise<{ batch: "fast"; results: StepResult[] }> => {
-    if (!force && isLondonNight(new Date())) return { batch: "fast", results: [] };
+    if (!force && isLondonNight(new Date())) {
+      await ctx.runMutation(internal.mv.master.scheduleFastCatchUp, {});
+      return { batch: "fast", results: [] };
+    }
     const stamp = await ctx.runQuery(internal.mv.master.fastWatermark, {});
     if (!force && !stamp.dirty) return { batch: "fast", results: [] };
     const startedAt = Date.now();
@@ -458,6 +461,22 @@ export const refreshFast = internalAction({
       await ctx.runMutation(internal.mv.master.noteFastWatermark, stamp.probe);
     }
     return { batch: "fast", results };
+  },
+});
+
+const FAST_CATCHUP_KEY = "mv.refreshFast:catchup";
+
+export const scheduleFastCatchUp = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const now = Date.now();
+    const at = nextLondonMorning(new Date(now));
+    const row = await ctx.db.query("cron_watermarks").withIndex("by_key", (q) => q.eq("key", FAST_CATCHUP_KEY)).unique();
+    if (row && row.at > now) return { coalesced: true, at: row.at };
+    if (row) await ctx.db.patch(row._id, { at });
+    else await ctx.db.insert("cron_watermarks", { key: FAST_CATCHUP_KEY, at });
+    await ctx.scheduler.runAt(at, internal.mv.master.refreshFast, {});
+    return { coalesced: false, at };
   },
 });
 

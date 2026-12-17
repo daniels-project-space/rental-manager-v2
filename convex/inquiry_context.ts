@@ -1,5 +1,5 @@
 import { hasReservationByOrder, useReservationReadModel } from "./lib/reservation_read_queries";
-import { messageGateRead, messageGateWrite } from "./lib/message_watermark";
+import { messageGateRead, messageGateWrite, watermarkForBatch } from "./lib/message_watermark";
 /**
  * Inquiry listing context (2026-06-27).
  *
@@ -157,9 +157,8 @@ export const resolveActive = internalAction({
   handler: async (ctx, { limit }): Promise<{ resolved: number }> => {
     const gate = await ctx.runQuery(internal.inquiry_context.messageGate, {});
     if (!gate.changed) return { resolved: 0 };
-    const threads = await ctx.runQuery(internal.inquiry_context.threadsNeedingListing, {
-      limit: limit ?? 30,
-    });
+    const cap = limit ?? 30;
+    const threads = await ctx.runQuery(internal.inquiry_context.threadsNeedingListing, { limit: cap });
     let resolved = 0;
     for (const t of threads) {
       const r = await ctx.runAction(internal.inquiry_context.__service_resolveForThread, {
@@ -167,7 +166,8 @@ export const resolveActive = internalAction({
       });
       if (r.ok && r.count) resolved++;
     }
-    await ctx.runMutation(internal.inquiry_context.noteMessageGate, { at: gate.at });
+    const at = watermarkForBatch(gate.at, threads.length, cap);
+    if (at !== null) await ctx.runMutation(internal.inquiry_context.noteMessageGate, { at });
     return { resolved };
   },
 });

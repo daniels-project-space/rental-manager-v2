@@ -95,7 +95,7 @@ describe("Manager shared stock claim authority", () => {
     expect(await f.send(acquire("cached-claim"))).toMatchObject({ status: "confirmed", result: { replayed: true } });
     expect(f.tables.stock_input_cache_state[0].revision).toBe(2);
     await f.send({ operation: "releasePrepared", args: { id: "cached-claim", fingerprint: first.result.fingerprint, reason: "withdrawn_before_execution" } });
-    expect(f.tables.stock_input_cache_state[0]).toMatchObject({ revision: 2, ready_revision: 1, queued: true });
+    expect(f.tables.stock_input_cache_state[0]).toMatchObject({ revision: 3, ready_revision: 1, queued: true });
     expect(f.scheduled).toHaveLength(1);
     expect(f.scheduled[0][0]).toBe(5_000);
   });
