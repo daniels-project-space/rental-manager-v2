@@ -43,7 +43,10 @@ import {
 // Even with no new message, rebuild at least this often so Hygglo-side status
 // changes (renter paid → confirmed, etc.) that arrive with no chat message still
 // reconcile. Bounds the worst-case staleness of the status badge.
-const REPLY_QUEUE_BACKSTOP_MS = 5 * 60 * 1000;
+const REPLY_QUEUE_BACKSTOP_MS = 15 * 60 * 1000;
+const REFRESH_REQUEST_KEY = "meta:refresh_request";
+const REFRESH_DEBOUNCE_MS = 45_000;
+const REFRESH_LEASE_MS = 10 * 60 * 1000;
 
 export const refresh = internalAction({
   // `force` bypasses skip-when-clean (used by the user-action kicks so a
@@ -54,6 +57,77 @@ export const refresh = internalAction({
     { force },
   ): Promise<{ ok: true; written: number; skipped: number; durationMs: number }> => {
     return await refreshAll(ctx, force ?? false);
+  },
+});
+
+type RefreshState = { generation?: number; scheduledAt?: number; runningAt?: number };
+
+export const requestRefresh = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const now = Date.now();
+    const queued = await ctx.db.query("mv_reply_queue")
+      .withIndex("by_account", (q) => q.eq("account", REFRESH_REQUEST_KEY)).first();
+    const state = (queued?.tiles ?? {}) as RefreshState;
+    const generation = (state.generation ?? 0) + 1;
+    const leaseAt = state.runningAt ?? state.scheduledAt;
+    const leaseIsActive = typeof leaseAt === "number" && now - leaseAt < REFRESH_LEASE_MS;
+    if (queued && leaseIsActive) {
+      await ctx.db.patch(queued._id, { tiles: { ...state, generation } });
+      return { queued: true, coalesced: true };
+    }
+    const tiles = { generation, scheduledAt: now };
+    if (queued) await ctx.db.patch(queued._id, { tiles, generatedAt: now });
+    else await ctx.db.insert("mv_reply_queue", { account: REFRESH_REQUEST_KEY, tiles, generatedAt: now });
+    await ctx.scheduler.runAfter(REFRESH_DEBOUNCE_MS, internal.mv.reply_queue.refreshQueued, {});
+    return { queued: true, coalesced: false };
+  },
+});
+
+export const beginRefreshRequest = internalMutation({
+  args: {},
+  handler: async (ctx): Promise<{ generation: number } | null> => {
+    const row = await ctx.db.query("mv_reply_queue")
+      .withIndex("by_account", (q) => q.eq("account", REFRESH_REQUEST_KEY)).first();
+    if (!row) return null;
+    const state = (row.tiles ?? {}) as RefreshState;
+    const now = Date.now();
+    if (typeof state.runningAt === "number" && now - state.runningAt < REFRESH_LEASE_MS) return null;
+    const generation = state.generation ?? 0;
+    await ctx.db.patch(row._id, { tiles: { ...state, generation, scheduledAt: now, runningAt: now }, generatedAt: now });
+    return { generation };
+  },
+});
+
+export const finishRefreshRequest = internalMutation({
+  args: { runGeneration: v.number() },
+  handler: async (ctx, { runGeneration }) => {
+    const row = await ctx.db.query("mv_reply_queue")
+      .withIndex("by_account", (q) => q.eq("account", REFRESH_REQUEST_KEY)).first();
+    if (!row) return { queued: false };
+    const state = (row.tiles ?? {}) as RefreshState;
+    const generation = state.generation ?? 0;
+    if (generation > runGeneration) {
+      const now = Date.now();
+      await ctx.db.patch(row._id, { tiles: { generation, scheduledAt: now }, generatedAt: now });
+      await ctx.scheduler.runAfter(REFRESH_DEBOUNCE_MS, internal.mv.reply_queue.refreshQueued, {});
+      return { queued: true };
+    }
+    await ctx.db.delete(row._id);
+    return { queued: false };
+  },
+});
+
+export const refreshQueued = internalAction({
+  args: {},
+  handler: async (ctx) => {
+    const ticket = await ctx.runMutation(anyApi.mv.reply_queue.beginRefreshRequest, {});
+    if (!ticket) return { ok: true, skipped: 1, reason: "already-running-or-cleared" };
+    try {
+      return await refreshAll(ctx, true);
+    } finally {
+      await ctx.runMutation(anyApi.mv.reply_queue.finishRefreshRequest, { runGeneration: ticket.generation });
+    }
   },
 });
 

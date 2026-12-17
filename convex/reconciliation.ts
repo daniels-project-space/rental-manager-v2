@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 import { mutation, query } from "./owner_functions";
 import type { Doc } from "./_generated/dataModel";
+import { useReservationReadModel } from "./lib/reservation_read_queries";
 import { DEAD_ORDER_STEPS } from "./order_step_semantics";
 
 function project(row: Doc<"reservations">) {
@@ -16,6 +17,8 @@ function project(row: Doc<"reservations">) {
 export const listBatch = query({
   args: { account_slugs: v.array(v.string()) },
   handler: async (ctx, { account_slugs }) => {
+    const withReservationReads = useReservationReadModel;
+    ctx = withReservationReads(ctx);
     const accounts = [...new Set(account_slugs)];
     if (accounts.length > 8) throw new Error("Reconciliation supports up to eight accounts per batch");
     if (!accounts.length) return { strategy: "reservation-index" as const, groups: [] };

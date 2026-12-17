@@ -269,7 +269,7 @@ export const upsertStockReviewFinancialBatch = internalMutation({
         await ctx.db.patch(alert._id, { revision: fact.revision, reservationId: mine._id, updatedAt: Date.now() });
       if (await syncWebsiteCashTiming(ctx, mine._id, fact.revision, timing)) updated++;
     }
-    if (updated) await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.refresh, {});
+    if (updated) await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, {});
     await applyReservationEarningsChanges(ctx, changes);
     return { updated };
   },
@@ -790,10 +790,10 @@ export const upsertSiteBookingsBatch = internalMutation({
     // can exceed the Convex read cap before reaching this account's MV row.
     if (upserted > 0 || cancelled > 0) {
       // Website stock and verification changes must invalidate the reply tiles immediately.
-      await ctx.scheduler.runAfter(0, internal.mv.reply_queue.refresh, { force: true });
+      await ctx.scheduler.runAfter(0, internal.mv.reply_queue.requestRefresh, {});
     }
     if (revenueProjectionChanged) {
-      await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.refresh, {});
+      await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, {});
     }
     await applyReservationEarningsChanges(ctx, earningsChanges);
     if (handoverMethodsChanged) {

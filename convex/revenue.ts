@@ -1,14 +1,16 @@
+import type { Doc } from "./_generated/dataModel";
+import type { QueryCtx } from "./_generated/server";
 import { startDateWindow, accountStatusRows, type ItemAnalyticsInputs } from "./lib/analytics_source_order";
 import { claimRevenuePayout } from "./lib/claimRevenue";
 import { loadPricingRows } from "./lib/pricing_input_cache";
-import { query, internalQueryOf } from "./owner_functions";
+import { internalQuery, query, internalQueryOf } from "./owner_functions";
 import { v } from "convex/values";
 import { SLOW_WIDGET_MAX_AGE_MS } from "./lib/widget_mv";
 import { dedupByLogicalRental, effectiveDate, isConfirmedWithDates, isLive, isPaidWebsiteRevenue, isPaidHyggloCancellation, isPendingVerification, netOf, revenueDate } from "./lib/reservations/predicates";
 import { realisedMonthRevenue, rentalMonthProjectionInputs, isRealisedMonthRow } from "./lib/reservations/monthRevenue";
 import { websiteCashBreakdown } from "./lib/websiteCashTiming";
 import { computeEarningsByPeriod, readCachedEarnings, readEarningsSource } from "./mv/earnings_by_period";
-import { ACCOUNT_ALL } from "./mv/constants";
+import { ACCOUNT_ALL, ACCOUNTS } from "./mv/constants";
 import { ACCOUNT_SLUGS } from "./lib/reservations/accounts";
 import { projectCurrentMonth, previousMonthKeys, trailingBaseline } from "./lib/month_projection";
 import { isPaid, isAwaitingPayment } from "./order_step_semantics";
@@ -271,69 +273,97 @@ export const getLifetimeByMonth = query({
           cached.payload.realisedHistoryVersion === 1 &&
           ((accountSlug && accountSlug !== "dbcinema_web") || cached.payload.websiteCashVersion === 1)) return cached.payload;
     }
-    // AI Boost parameters from settings (no hardcoded fallback — settings row is seeded)
-    const settings = await ctx.db.query("settings").first();
-    const AI_ACTIVE_FROM: string = (settings as unknown as Record<string, string>)?.ai_active_from ?? "2026-02";
-    // NOTE (AI-BE rework, 2026-05-22): `ai_boost_rate` is NO LONGER used in
-    // the £ math — aiBoost is now computed from real ai_decision rows via
-    // tieredCreditTotals(). The field is preserved on settings for
-    // backwards-compat and read here only to be echoed in the response.
-    const boostRate: number = (settings as unknown as Record<string, number>)?.ai_boost_rate ?? 0.24;
+    return computeLifetimeByMonth(await loadLifetimeInputs(ctx, accountSlug), accountSlug);
+  },
+});
 
-    // getLifetimeByMonth feeds the lifetime chart — by definition needs
-    // full history. The cost-watch ratchet allows this once flagged:
-    // a future PR should back this with an MV (one row per (month, account)
-    // refreshed nightly). // check-patterns:ok
-    const allReservations = accountSlug
-      ? await ctx.db
-          .query("reservations")
-          .withIndex("by_account_status", (q) => q.eq("account_slug", accountSlug))
-          .collect()
-      : await ctx.db.query("reservations").collect(); // check-patterns:ok — lifetime aggregate; TODO back with an MV
+type LifetimeInputs = {
+  aiActiveFrom: string;
+  boostRate: number;
+  allReservations: Doc<"reservations">[];
+  websiteCash: Awaited<ReturnType<typeof websiteCashBreakdown>>;
+  allAiDecisions: AiDecisionLite[];
+  allAiAudits: AiDecisionAuditLite[];
+  histByMonth: Map<string, {
+    total: number; damage: number; totalOverallMade: number;
+    dbcinema?: number; leo?: number; daniel?: number; vertus?: number;
+  }>;
+  allClaims: Doc<"insurance_claims">[];
+  firstGlobalReservation: { start_date?: string } | null;
+};
 
-    const websiteCash = await websiteCashBreakdown(ctx, accountSlug, allReservations);
+async function loadLifetimeInputs(ctx: QueryCtx, accountSlug: string | null): Promise<LifetimeInputs> {
+  const settings = await ctx.db.query("settings").first();
+  const aiActiveFrom: string = (settings as unknown as Record<string, string>)?.ai_active_from ?? "2026-02";
+  const boostRate: number = (settings as unknown as Record<string, number>)?.ai_boost_rate ?? 0.24;
+  const allReservations = accountSlug
+    ? await ctx.db
+        .query("reservations")
+        .withIndex("by_account_status", (q) => q.eq("account_slug", accountSlug))
+        .collect()
+    : await ctx.db.query("reservations").collect(); // check-patterns:ok — lifetime aggregate; TODO back with an MV
+  const websiteCash = await websiteCashBreakdown(ctx, accountSlug, allReservations);
+  const decisionRows = accountSlug
+    ? await ctx.db.query("ai_decision").withIndex("by_account_status", (q) => q.eq("account_slug", accountSlug)).collect()
+    : await ctx.db.query("ai_decision").collect();
+  const allAiDecisions = decisionRows as unknown as AiDecisionLite[];
+  const allAiAudits = (await ctx.db.query("ai_decision_audit").collect()) as unknown as AiDecisionAuditLite[];
+  const histRows = await ctx.db.query("historical_revenue").collect();
+  const histByMonth = new Map<string, {
+    total: number; damage: number; totalOverallMade: number;
+    dbcinema?: number; leo?: number; daniel?: number; vertus?: number;
+  }>();
+  for (const row of histRows) {
+    histByMonth.set(row.month, {
+      total: row.total_revenue_gbp,
+      damage: row.damage_costs_gbp,
+      totalOverallMade: row.total_overall_made_gbp ?? 0,
+      dbcinema: (row as unknown as Record<string, number>).dbcinema_revenue_gbp,
+      leo: (row as unknown as Record<string, number>).leo_revenue_gbp,
+      daniel: (row as unknown as Record<string, number>).daniel_revenue_gbp,
+      vertus: (row as unknown as Record<string, number>).vertus_revenue_gbp,
+    });
+  }
+  const allClaims = await ctx.db.query("insurance_claims").collect();
+  const firstGlobalReservation = accountSlug
+    ? await ctx.db.query("reservations").withIndex("by_start_date", (q) => q).first()
+    : null;
+  return { aiActiveFrom, boostRate, allReservations, websiteCash, allAiDecisions, allAiAudits, histByMonth, allClaims, firstGlobalReservation };
+}
 
-    // ── AI attribution source data (Wave AI-BE) ──────────────────
-    // Single fetch each (no N+1) — classification happens in-memory.
-    const allAiDecisions = (accountSlug
-      ? await ctx.db
-          .query("ai_decision")
-          .withIndex("by_account_status", (q) => q.eq("account_slug", accountSlug))
-          .collect()
-      : await ctx.db.query("ai_decision").collect()) as unknown as AiDecisionLite[];
-    const allAiAudits = (await ctx.db
-      .query("ai_decision_audit")
-      .collect()) as unknown as AiDecisionAuditLite[];
+function earliestStartRow(rows: Doc<"reservations">[]) {
+  let best: Doc<"reservations"> | null = null;
+  for (const row of rows) {
+    if (!best) { best = row; continue; }
+    const a = best.start_date as string | undefined;
+    const b = row.start_date as string | undefined;
+    if (a === b) { if (row._creationTime < best._creationTime) best = row; continue; }
+    if (b === undefined) { best = row; continue; }
+    if (a === undefined) continue;
+    if (b < a) best = row;
+  }
+  return best;
+}
 
-    // Load historical_revenue for pre-import months (retired accounts + v1 migration)
-    const histRows = await ctx.db.query("historical_revenue").collect();
-    const histByMonth = new Map<string, {
-      total: number; damage: number; totalOverallMade: number;
-      dbcinema?: number; leo?: number; daniel?: number; vertus?: number;
-    }>();
-    for (const row of histRows) {
-      histByMonth.set(row.month, {
-        total: row.total_revenue_gbp,
-        damage: row.damage_costs_gbp,
-        totalOverallMade: row.total_overall_made_gbp ?? 0,
-        dbcinema: (row as unknown as Record<string, number>).dbcinema_revenue_gbp,
-        leo: (row as unknown as Record<string, number>).leo_revenue_gbp,
-        daniel: (row as unknown as Record<string, number>).daniel_revenue_gbp,
-        vertus: (row as unknown as Record<string, number>).vertus_revenue_gbp,
-      });
-    }
+function scopeLifetimeInputs(full: LifetimeInputs, accountSlug: string): LifetimeInputs {
+  return {
+    ...full,
+    allReservations: full.allReservations.filter((row) => row.account_slug === accountSlug),
+    allAiDecisions: full.allAiDecisions.filter((row) => (row as { account_slug?: string }).account_slug === accountSlug),
+    websiteCash: accountSlug === "dbcinema_web" ? full.websiteCash : null,
+    firstGlobalReservation: earliestStartRow(full.allReservations),
+  };
+}
 
+function computeLifetimeByMonth(loaded: LifetimeInputs, accountSlug: string | null) {
+  const {
+    aiActiveFrom: AI_ACTIVE_FROM, boostRate, allReservations, websiteCash,
+    allAiDecisions, allAiAudits, histByMonth, allClaims, firstGlobalReservation,
+  } = loaded;
     const allDates = allReservations
       .filter((r) => r.start_date)
       .map((r) => r.start_date as string)
       .sort();
-
-    // Per-account chart rows still span the same global history as the
-    // all-account chart. Read only its earliest indexed date instead of
-    // collecting every other account's reservations to discover that bound.
-    const firstGlobalReservation = accountSlug
-      ? await ctx.db.query("reservations").withIndex("by_start_date", (q) => q).first()
-      : null;
 
     // Determine the earliest month across live reservations AND historical data
     const histMonths = [...histByMonth.keys()].sort();
@@ -393,7 +423,6 @@ export const getLifetimeByMonth = query({
     // owner (stage='added_to_revenue') contribute to the lifetime chart.
     // payout_amount_gbp is the recovered figure (may differ from amount_gbp).
     // Source: pipeline in InsuranceClaimsDrawer.tsx → creditToRevenue mutation.
-    const allClaims = await ctx.db.query("insurance_claims").collect();
     const claimsByMonth = new Map<string, number>();
     const excludedClaimMonths = new Set(allClaims.filter(c => c.revenue_excluded_at !== undefined && c.credited_to_month)
       .map(c => c.credited_to_month!));
@@ -883,8 +912,20 @@ export const getLifetimeByMonth = query({
       currentMonthTarget,
       currentMonth,
     };
+}
+
+export const __service_getLifetimeScopes = internalQuery({
+  args: {},
+  handler: async (ctx) => {
+    const full = await loadLifetimeInputs(ctx, null);
+    const scopes: Record<string, ReturnType<typeof computeLifetimeByMonth>> = {
+      all: computeLifetimeByMonth(full, null),
+    };
+    for (const slug of ACCOUNTS) scopes[slug] = computeLifetimeByMonth(scopeLifetimeInputs(full, slug), slug);
+    return scopes;
   },
 });
+
 
 // r2, MISSED_KIND_LABELS, MISSED_PALETTE, MISSED_OTHER_COLOR,
 // MISSED_UNMATCHED_COLOR, missedLabelFor, kindFromKeywords moved to

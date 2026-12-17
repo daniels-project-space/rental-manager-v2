@@ -33,12 +33,14 @@ export function invalidateCatalogue(ctx: MutationCtx, accounts: string[]): Promi
   const next = prior.then(async () => {
     const state = await ctx.db.query("catalogue_cache_state").withIndex("by_key", (q) => q.eq("key", CATALOGUE_KEY)).unique();
     const revision = (state?.revision ?? 0) + 1;
-    if (state) await ctx.db.patch(state._id, { revision, updated_at: Date.now() });
+    const moving = !!state && !state.enabled && !state.queued && state.ready_revision !== undefined
+      && typeof state.error === "string" && state.error.startsWith("Source kept changing");
+    if (state) await ctx.db.patch(state._id, { revision, updated_at: Date.now(), ...(moving ? { enabled: true } : {}) });
     else await ctx.db.insert("catalogue_cache_state", { key: CATALOGUE_KEY, revision, enabled: false, queued: false, job_token: 0, attempts: 0, updated_at: Date.now() });
-    if (state?.enabled && !state.queued) {
+    if ((state?.enabled && !state.queued) || moving) {
       const current = await ctx.db.query("catalogue_cache_state").withIndex("by_key", (q) => q.eq("key", CATALOGUE_KEY)).unique();
       const token = current!.job_token + 1;
-      await ctx.db.patch(current!._id, { queued: true, job_token: token, attempts: 0, error: undefined });
+      await ctx.db.patch(current!._id, { queued: true, job_token: token, attempts: 0, error: undefined, ...(moving ? { enabled: true } : {}) });
       await ctx.scheduler.runAfter(0, anyApi.catalogue_cache_admin.refresh, { token });
     }
   });

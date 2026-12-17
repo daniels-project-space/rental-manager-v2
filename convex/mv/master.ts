@@ -621,7 +621,7 @@ export const refreshSlow = internalAction({
       });
     } else {
       results.push(await safeStep(ctx, "missed_denied_by_category", async () => {
-        await refreshMissedDeniedByCategory(ctx);
+        await refreshMissedDeniedByCategory(ctx, { reservations: allReservations, items, pricing });
       }));
     }
 

@@ -34,7 +34,7 @@ const statusForStage = (s: Stage): string =>
   s === "closed" ? "closed" : s === "denied" ? "denied" : s === "added_to_revenue" ? "settled" : "open";
 
 async function refreshClaimRevenue(ctx: MutationCtx, accountSlug?: string) {
-  await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.refresh, {});
+  await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, {});
   const hasAccount = !!accountSlug && (ACCOUNT_SLUGS as readonly string[]).includes(accountSlug);
   await ctx.scheduler.runAfter(0, internal.mv.stats_drawer.refresh, hasAccount
     ? { force: true, scope: "all_and_account", accountSlug }

@@ -107,10 +107,25 @@ export const reservationReadIndexes = {
     "account_slug",
     "order_step"
   ],
+  "by_account_order_step_start": [
+    "account_slug",
+    "order_step",
+    "start_date"
+  ],
   "by_account_obsolete_start": [
     "account_slug",
     "is_obsolete",
     "start_date"
+  ],
+  "by_account_obsolete_end": [
+    "account_slug",
+    "is_obsolete",
+    "end_date"
+  ],
+  "by_account_obsolete_return": [
+    "account_slug",
+    "is_obsolete",
+    "return_date"
   ]
 } as const;
 export const reservationReadFields = ["account_id","status","account_slug","start_date","pickup_date","hygglo_order_id","order_step","awaiting_owner_action","created_at","is_obsolete","end_date","return_date"] as const;

@@ -1547,7 +1547,7 @@ export const upsertOrdersAsReservationsBatch = mutation({
           await ctx.scheduler.runAfter(0, internal.mv.due_returns.refresh, {});
         }
         if (anyRevenueRealized) {
-          await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.refresh, {});
+          await ctx.scheduler.runAfter(0, internal.mv.lifetime_revenue.requestRefresh, {});
           await ctx.scheduler.runAfter(0, internal.mv.investment_scorecard.refresh, {});
         }
       } catch (err) {

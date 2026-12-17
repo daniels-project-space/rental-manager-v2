@@ -40,6 +40,8 @@ const revisionUpdates = new WeakMap<object, Promise<void>>();
 async function bumpRevision(ctx: MutationCtx) {
   const existing = revisionUpdates.get(ctx); if (existing) return existing;
   const work = (async () => {
+    const gate = await reservationReadGate(ctx);
+    if (gate?.enabled) return;
     const progress = await reservationReadProgress(ctx);
     if (progress) await ctx.db.patch(progress._id, { revision: progress.revision + 1 });
   })();
@@ -75,7 +77,6 @@ export async function syncReservationReadRecord(ctx: MutationCtx, id: Id<"reserv
   const source_sha256 = await cacheValueDigest(source);
   if (prior && prior.source_sha256 === source_sha256 && reservationReadMetadataMatches(prior, source)
       && (!prior.valid || prior.data && await cacheByteDigest(prior.data) === prior.packed_sha256)) {
-    if (presenceChanged && sourceChange) await bumpRevision(ctx);
     return;
   }
   let payload: { valid: boolean; data?: ArrayBuffer; packed_sha256?: string };

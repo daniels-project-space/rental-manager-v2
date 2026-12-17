@@ -298,7 +298,7 @@ describe("full lossless reservation read model", () => {
   it("keeps the runtime gate stable on normal writes and coalesces revision bumps", async () => {
     const f = fixture(); await prepare(f); const gate = structuredClone(f.tables.reservation_read_gate[0]); const ctx = f.context();
     await Promise.all([patchRevenueReservation(ctx, "r1" as any, { last_polled_at: 8 }), patchRevenueReservation(ctx, "r2" as any, { last_polled_at: 9 })]);
-    expect(f.tables.reservation_read_gate[0]).toEqual(gate); expect(f.tables.reservation_read_progress[0].revision).toBe(1);
+    expect(f.tables.reservation_read_gate[0]).toEqual(gate); expect(f.tables.reservation_read_progress[0].revision).toBe(0);
   });
   it("does not invalidate or rewrite unchanged records", async () => {
     const f = fixture(); await prepare(f); f.writes.length = 0; await patchRevenueReservation(f.context(), "r1" as any, { v1_updated_at: 1 });
