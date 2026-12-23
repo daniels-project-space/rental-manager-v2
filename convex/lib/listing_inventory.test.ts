@@ -198,8 +198,9 @@ describe("counted supplied battery pool", () => {
     expect(result.components.find(c=>c.item_name===pool.name_canonical)).toMatchObject({free_units:4,requested_units:5,available:false});
   });
   it("does not count the requesting booking against itself",()=>{
-    const hire={hygglo_order_id:"same",status:"confirmed",start_date:request.start_date,end_date:request.end_date,expanded_items:[{item_id:"Pro",qty:1}]} as unknown as Doc<"reservations">;
-    expect(listingStock({...sources(),items:native,reservations:[hire]},listing([{item_id:"Pro",qty:1}]),{...request,thread_id:"same"}).available).toBe(true);
+    const hire={account_slug:"fixture",hygglo_order_id:"same",status:"confirmed",start_date:request.start_date,end_date:request.end_date,expanded_items:[{item_id:"Pro",qty:1}]} as unknown as Doc<"reservations">;
+    expect(listingStock({...sources(),items:native,reservations:[hire]},listing([{item_id:"Pro",qty:1}]),{...request,thread_id:"same",account_slug:"fixture"}).available).toBe(true);
+    expect(listingStock({...sources(),items:native,reservations:[hire]},listing([{item_id:"Pro",qty:1}]),{...request,thread_id:"same"}).available).toBe(false);
   });
   it("cannot prove a missing, uncounted, pack-sized or fractional supplied pool",()=>{
     for (const bad of [undefined,{...pool,track_independent_stock:false},{...pool,unit_kind:"kit"}]) {

@@ -233,6 +233,33 @@ describe("Manager shared stock claim authority", () => {
     expect(paid).toMatchObject({ status: "confirmed", result: { outcome: "execution_started", holdsStock: true } });
   });
 
+  it("rechecks an existing paid claim after its exact reservation is mirrored", async () => {
+    const f = fixture(), bookingId = "mirror-recheck";
+    const paid = await f.send({ operation: "acquirePaidBooking", args: {
+      requestId: `booking_${bookingId}`, bookingId, bookingRevision: 1, verificationState: "pending",
+      paymentEvidence: { status: "succeeded", paymentIntentId: "pi_mirror_recheck_test", paidAt: start - 1000 }, items: lines,
+    } });
+    f.tables.reservations.push({ _id: "mirror-recheck-row", _creationTime: 50, status: "pending_review", account_slug: "dbcinema_web", hygglo_order_id: bookingId,
+      start_date: "2035-01-01", end_date: "2035-01-01", order_step: "VERIFIED",
+      site_item_windows: [{ item_id: "camera", start, end: returnAt + 3600000, qty: 1, endExclusive: true, stockWindowVersion: 2, turnaroundBufferMinutes: 60 }] });
+    expect(await f.send({operation:"checkExecution",args:{id:`booking_${bookingId}`,fingerprint:paid.result.fingerprint,executionKey:`booking_execution_${bookingId}`}})).toMatchObject({status:"confirmed"});
+    f.tables.reservations.push({ _id: "other-booking", _creationTime: 51, status: "confirmed", account_slug: "other-provider", hygglo_order_id: bookingId,
+      start_date: "2035-01-01", end_date: "2035-01-01", resolved_items: [{ item_id: "camera", qty: 1 }] });
+    expect(await f.send({operation:"checkExecution",args:{id:`booking_${bookingId}`,fingerprint:paid.result.fingerprint,executionKey:`booking_execution_${bookingId}`}})).toMatchObject({status:"capacity_conflict"});
+  });
+
+  it("retains extra mirrored reservation units during a paid claim recheck", async () => {
+    const f = fixture(), bookingId = "mirror-extra";
+    const paid = await f.send({ operation: "acquirePaidBooking", args: {
+      requestId: `booking_${bookingId}`, bookingId, bookingRevision: 1, verificationState: "pending",
+      paymentEvidence: { status: "succeeded", paymentIntentId: "pi_mirror_extra_test", paidAt: start - 1000 }, items: lines,
+    } });
+    f.tables.reservations.push({ _id: "mirror-extra-row", _creationTime: 50, status: "pending_review", account_slug: "dbcinema_web", hygglo_order_id: bookingId,
+      start_date: "2035-01-01", end_date: "2035-01-01", order_step: "VERIFIED",
+      site_item_windows: [{ item_id: "camera", start, end: returnAt + 3600000, qty: 2, endExclusive: true, stockWindowVersion: 2, turnaroundBufferMinutes: 60 }] });
+    expect(await f.send({operation:"checkExecution",args:{id:`booking_${bookingId}`,fingerprint:paid.result.fingerprint,executionKey:`booking_execution_${bookingId}`}})).toMatchObject({status:"capacity_conflict"});
+  });
+
   it("validates every claim revision before releasing any booking claim", async () => {
     const f = fixture();
     const later = [{ ...lines[0], start: start + 5 * 86400000, returnAt: returnAt + 5 * 86400000 }];

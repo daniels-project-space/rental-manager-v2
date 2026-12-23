@@ -129,7 +129,7 @@ export type Occupancy = {
   renter_name?: string | null;
   order_id?: string;
   stock_source?:
-    | { kind: "reservation"; account?: string; order?: string }
+    | { kind: "reservation"; account?: string; order?: string; mirrored_claim_requests?: string[] }
     | { kind: "checkout"; booking: string }
     | { kind: "claim"; request: string; booking?: string };
   /** Account + renter identity + complete physical basket, never name alone. */
@@ -312,7 +312,8 @@ function isRequestOccupancy(row: Occupancy, request: StockRequest): boolean {
   if (!source) return false;
   if (source.kind === "reservation") return (!!request.account_slug && !!request.thread_id &&
     source.account === request.account_slug && source.order === request.thread_id) ||
-    (!!request.website_booking_id && source.account === "dbcinema_web" && source.order === request.website_booking_id);
+    (!!request.website_booking_id && source.account === "dbcinema_web" && source.order === request.website_booking_id) ||
+    (!!request.shared_claim_request_id && !!source.mirrored_claim_requests?.includes(request.shared_claim_request_id));
   if (source.kind === "checkout") return !!request.website_booking_id && source.booking === request.website_booking_id;
   return (!!request.shared_claim_request_id && source.request === request.shared_claim_request_id) ||
     (!!request.website_booking_id && source.booking === request.website_booking_id);
@@ -322,12 +323,36 @@ function isRequestOccupancy(row: Occupancy, request: StockRequest): boolean {
  * agreed return windows. Callers project it without exposing renter identities. */
 export function stockOccupancyForItem(sources: Awaited<ReturnType<typeof loadStockSources>>, item: Doc<"items">, request: StockRequest) {
   const occupancy: Occupancy[] = [];
+  const claimsByBooking = new Map<string, NonNullable<typeof sources.sharedStockClaims>>();
+  for (const claim of sources.sharedStockClaims ?? []) if (claim.holds_stock && claim.booking_id) {
+    const claims = claimsByBooking.get(claim.booking_id) ?? [];
+    claims.push(claim);
+    claimsByBooking.set(claim.booking_id, claims);
+  }
   for (const r of sources.reservations) {
     // RETURNED is Hygglo's next-to-do step: the kit is still with its renter.
     // REVIEWED means return is complete, including while a review is pending.
     if (r.is_obsolete || r.order_step === "REVIEWED" || r.status === "completed") continue;
     if (!r.start_date || !r.end_date) continue;
     if (r.account_slug === "dbcinema_web" && r.site_item_windows !== undefined) {
+      // Exclude a mirrored reservation on claim replay only when its entire
+      // physical allocation exactly matches that claim. Extra/different lines
+      // must remain occupied and cannot be dropped by a matching booking ID.
+      const quantities = (rows: { item_id: unknown; start: number; end: number; qty: number }[]) => {
+        const out = new Map<string, number>();
+        for (const row of rows) {
+          const key = JSON.stringify([String(row.item_id), row.start, row.end]);
+          out.set(key, (out.get(key) ?? 0) + row.qty);
+        }
+        return out;
+      };
+      const saved = quantities(r.site_item_windows);
+      const mirrored_claim_requests = (claimsByBooking.get(r.hygglo_order_id ?? "") ?? []).filter(claim => {
+        const held = quantities(claim.items);
+        return r.site_item_windows!.every(w => w.endExclusive === true && w.stockWindowVersion === 2 && w.turnaroundBufferMinutes === TURNAROUND_BUFFER_MINUTES) &&
+          saved.size > 0 && saved.size === held.size && [...saved].every(([key, qty]) => held.get(key) === qty);
+      }).map(claim => claim.request_id);
+      const stock_source = {kind:"reservation" as const,account:r.account_slug,order:r.hygglo_order_id,mirrored_claim_requests};
       const windows = r.site_item_windows.filter(w => String(w.item_id) === String(item._id));
       for (const w of windows) {
         if(w.endExclusive===true && w.stockWindowVersion===2){
@@ -336,7 +361,7 @@ export function stockOccupancyForItem(sources: Awaited<ReturnType<typeof loadSto
           // A repeated DST clock cannot describe a positive interval in a
           // civil-label quote; keep its boundary day conservatively occupied.
           if(end<=start){start=start.slice(0,10)+"T00:00";end=shiftStockDate(end.slice(0,10),1)+"T00:00";}
-          occupancy.push({start,end,startInstant:w.start,endInstant,qty:w.qty,renter_name:r.renter_name,order_id:r.hygglo_order_id,stock_source:{kind:"reservation",account:r.account_slug,order:r.hygglo_order_id}});continue;
+          occupancy.push({start,end,startInstant:w.start,endInstant,qty:w.qty,renter_name:r.renter_name,order_id:r.hygglo_order_id,stock_source});continue;
         }
         const pickup = new Date(w.start).toISOString().slice(0,10);
         const agreedReturn = new Date(w.end).toISOString().slice(0,10);
@@ -346,7 +371,7 @@ export function stockOccupancyForItem(sources: Awaited<ReturnType<typeof loadSto
         const end = returnTime && /^([01]\d|2[0-3]):[0-5]\d$/.test(returnTime)
           ? `${ret}T${returnTime}`
           : `${shiftStockDate(ret,1)}T00:00`;
-        occupancy.push({start:`${pickup}T${pickupTime ?? "00:00"}`,startInstant:londonStockInstant(`${pickup}T${pickupTime ?? "00:00"}`,"start"),...bufferedStockEnd(end),qty:w.qty,renter_name:r.renter_name,order_id:r.hygglo_order_id,stock_source:{kind:"reservation",account:r.account_slug,order:r.hygglo_order_id}});
+        occupancy.push({start:`${pickup}T${pickupTime ?? "00:00"}`,startInstant:londonStockInstant(`${pickup}T${pickupTime ?? "00:00"}`,"start"),...bufferedStockEnd(end),qty:w.qty,renter_name:r.renter_name,order_id:r.hygglo_order_id,stock_source});
       }
       continue;
     }
