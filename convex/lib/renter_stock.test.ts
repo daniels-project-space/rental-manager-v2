@@ -389,12 +389,10 @@ describe('query-local physical occupancy reuse',()=>{
   expect(stockForItem(sources,item,{...request,thread_id:'other'}).free_units).toBe(1);
   expect(stockForItem(sources,item,{...request,thread_id:'checkout-fixture'}).free_units).toBe(3);
  });
- it('does not exclude another provider account with the same order ID',()=>{
+ it.each([true,false])('does not exclude another provider account with the same order ID (cached=%s)',(cached)=>{
   const sources=source();
   sources.reservations=[booking('shared'),{...booking('shared'),_id:'other',account_slug:'other'}];
   const scoped={...request,thread_id:'shared',account_slug:'fixture'};
-  for(const cache of [sources.occupancyCache,undefined]){
-   expect(stockForItem({...sources,occupancyCache:cache},item,scoped).free_units).toBe(2);
-  }
+  expect(stockForItem({...sources,occupancyCache:cached?sources.occupancyCache:undefined},item,scoped).free_units).toBe(2);
  });
 });
