@@ -37,6 +37,13 @@ const booking = {
 } as any;
 const line = (name: string, qty = 1) => ({ name, qty, image_url: null });
 describe("Quick Reply full-basket shared stock checks", () => {
+  it("keeps another account's reservation when the provider order ID matches the current booking", () => {
+    const item = { ...gear("camera", "Sony FX3"), is_marketing_only: false };
+    const own = { ...booking, _id: "own", status: "confirmed", resolved_items: [{ item_id: "camera", qty: 1 }] };
+    const other = { ...own, _id: "other", account_slug: "other" };
+    const result = computeAvailability(booking, context([item], { reservations: [own, other] }), [line("Sony FX3")]);
+    expect(result.status).toBe("conflict");
+  });
   it("never certifies a partially mapped kit from its available body alone", async () => {
     const items = [{ ...gear("camera", "Sony FX3"), is_marketing_only: false }],
       av = context(items);

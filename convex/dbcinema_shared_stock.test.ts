@@ -256,6 +256,17 @@ describe("Manager shared stock claim authority", () => {
     expect(await f.send({ operation: "beginExecution", args: { ...execution, executionKey: "different-execution" } })).toMatchObject({ status: "request_conflict" });
   });
 
+  it.each(["beginExecution", "checkExecution"])("keeps unrelated provider reservations in %s capacity checks even when their ID matches the claim", async operation => {
+    const f = fixture();
+    const acquired = await f.send(acquire("collision-claim"));
+    const execution = { id: "collision-claim", fingerprint: acquired.result.fingerprint, executionKey: "provider-execution-1" };
+    if (operation === "checkExecution") expect(await f.send({ operation: "beginExecution", args: execution })).toMatchObject({ status: "confirmed" });
+    f.tables.reservations.push({ _id: "provider-order", _creationTime: 50, status: "confirmed", account_slug: "other-provider", hygglo_order_id: "collision-claim",
+      start_date: "2035-01-01", end_date: "2035-01-01", resolved_items: [{ item_id: "camera", qty: 1 }] });
+    expect(await f.send({ operation, args: execution })).toMatchObject({ status: "capacity_conflict" });
+    expect(f.tables.dbcinema_shared_stock_claims[0].status).toBe(operation === "checkExecution" ? "execution_started" : "prepared");
+  });
+
   it("keeps the authority disabled by default and authenticates before calling its internal mutation", async () => {
     const route = http.lookup("/dbcinema/shared-stock", "POST")?.[0] as any;
     expect(route).toBeTruthy();

@@ -230,7 +230,7 @@ describe("website physical allocation dates in real quoting",()=>{
   const sources={items:[item],productIndex:new Map(),overrides:new Map(),claims:[],blackouts:[],vacations:[],reservations:[{account_slug:"dbcinema_web",hygglo_order_id:"web",status:"confirmed",start_date:"2035-01-01",end_date:"2035-01-05",site_item_windows:[{item_id:"camera",qty:3,start:day(1),end:day(2)},{item_id:"camera",qty:3,start:day(4),end:day(5)}]}]};
   const quote=(date:string)=>stockForItem(sources as any,item as any,{item_name:"FX3",start_date:date,end_date:date,pickup_time:"01:00"});
   expect(quote("2035-01-01").free_units).toBe(0);expect(quote("2035-01-03").free_units).toBe(3);expect(quote("2035-01-04").free_units).toBe(0);
-  expect(stockForItem(sources as any,item as any,{item_name:"FX3",start_date:"2035-01-01",end_date:"2035-01-05",thread_id:"web"}).free_units).toBe(3);
+  expect(stockForItem(sources as any,item as any,{item_name:"FX3",start_date:"2035-01-01",end_date:"2035-01-05",thread_id:"web",account_slug:"dbcinema_web"}).free_units).toBe(3);
  });
 });
 
@@ -355,7 +355,7 @@ describe('query-local physical occupancy reuse',()=>{
  it('matches uncached stock for different requester exclusions and date windows while reusing one physical timeline',()=>{
   const sources=source();
   for(const thread_id of [undefined,'one','two','outside'])for(const start_date of ['2026-10-02','2026-10-08']){
-   const input={...request,thread_id,start_date,end_date:start_date};
+   const input={...request,thread_id,account_slug:'fixture',start_date,end_date:start_date};
    const actual=stockForItem(sources,item,input),expected=stockForItem({...sources,occupancyCache:undefined},item,input);
    expect({...actual,checked_at:0}).toEqual({...expected,checked_at:0});
   }
@@ -370,6 +370,28 @@ describe('query-local physical occupancy reuse',()=>{
  it('excludes only the requesting checkout hold and retains other holds',()=>{
   const sources=source();sources.reservations=[];sources.checkoutHolds=[{bookingId:'checkout-fixture',item_id:'camera',start:Date.parse('2026-10-02T00:00Z'),end:Date.parse('2026-10-04T23:00Z'),endExclusive:true,bufferMinutes:60,qty:2,expiresAt:Date.now()+60000}];
   expect(stockForItem(sources,item,{...request,thread_id:'other'}).free_units).toBe(1);
-  expect(stockForItem(sources,item,{...request,thread_id:'checkout-fixture'}).free_units).toBe(3);
+  expect(stockForItem(sources,item,{...request,website_booking_id:'checkout-fixture'}).free_units).toBe(3);
+ });
+ it.each([true,false])('does not exclude another provider account with the same order ID (cached=%s)',(cached)=>{
+  const sources=source();
+  sources.reservations=[booking('shared'),{...booking('shared'),_id:'other',account_slug:'other'}];
+  const scoped={...request,thread_id:'shared',account_slug:'fixture'};
+  expect(stockForItem({...sources,occupancyCache:cached?sources.occupancyCache:undefined},item,scoped).free_units).toBe(2);
+  expect(stockForItem({...sources,occupancyCache:cached?sources.occupancyCache:undefined},item,{...request,thread_id:'shared'}).free_units).toBe(1);
+ });
+ it.each([true,false])('handles shared claim self-exclusion consistently (cached=%s)',(cached)=>{
+  const sources=source();sources.reservations=[];
+  sources.sharedStockClaims=[{holds_stock:true,request_id:'claim-fixture',items:[{item_id:'camera',qty:1,start:Date.parse('2026-10-02T00:00Z'),end:Date.parse('2026-10-04T23:00Z')}]}];
+  expect(stockForItem({...sources,occupancyCache:cached?sources.occupancyCache:undefined},item,{...request,shared_claim_request_id:'claim-fixture'}).free_units).toBe(3);
+  expect(stockForItem({...sources,occupancyCache:cached?sources.occupancyCache:undefined},item,{...request,thread_id:'claim-fixture',account_slug:'fixture'}).free_units).toBe(2);
+ });
+ it.each([true,false])('scopes website booking exclusions to website allocations (cached=%s)',(cached)=>{
+  const sources=source();
+  const start=Date.parse('2026-10-02T00:00Z'),end=Date.parse('2026-10-04T23:00Z');
+  sources.reservations=[{...booking('same'),account_slug:'other'},{...booking('same'),_id:'web',account_slug:'dbcinema_web',site_item_windows:[{item_id:'camera',qty:1,start,end,endExclusive:true,stockWindowVersion:2,turnaroundBufferMinutes:60}]}];
+  sources.sharedStockClaims=[{holds_stock:true,request_id:'site-claim',booking_id:'same',items:[{item_id:'camera',qty:1,start,end}]}];
+  const checked={...sources,occupancyCache:cached?sources.occupancyCache:undefined};
+  expect(stockForItem(checked,item,{...request,website_booking_id:'same'}).free_units).toBe(2);
+  expect(stockForItem(checked,item,{...request,account_slug:'other',thread_id:'same'}).free_units).toBe(2);
  });
 });

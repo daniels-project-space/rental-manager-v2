@@ -44,7 +44,7 @@ export async function checkOrderRentalStock(ctx: QueryCtx, account: string, line
   if(!resolved.items.length)return {available:resolved.available,reason:resolved.reason,receipts:[],physical_identity_key:null};
   const receipts = resolved.items.map(({item_id,quantity}) => {
     const item = sources.items.find(i => String(i._id) === item_id)!;
-    return { ...stockForItem(sources, item, { item_name: item.name_canonical, start_date: start, end_date: end, quantity, thread_id: thread, ...times }), start_date: start, end_date: end };
+    return { ...stockForItem(sources, item, { item_name: item.name_canonical, start_date: start, end_date: end, quantity, thread_id: thread, account_slug: account, ...times }), start_date: start, end_date: end };
   });
   const available = receipts.some(r => r.available === false) ? false : receipts.every(r => r.available === true) ? true : null;
   return { available, reason: available === true ? "available" : available === false ? "component_unavailable" : "stock_unknown", receipts,physical_identity_key:orderPhysicalIdentityKey(resolved.items),offerings:"offerings" in resolved ? resolved.offerings : undefined };
