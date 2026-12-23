@@ -5,7 +5,7 @@ import type { Doc } from "../_generated/dataModel";
 import { bestMatch } from "./item_name_match";
 import { claimHoldsStock } from "./availability";
 import { effStart } from "./double_booking";
-import { dedupByLogicalRental } from "./reservations/predicates";
+import { dedupStockReservations, stockReservationIdentity } from "./stock_reservation_dedup";
 import { buildProductIndexMap, reservationItemUnits, type OverrideMap } from "./reservations/itemUnits";
 import { createDefaultAdapterIndex, defaultAdapterUnits, type DefaultAdapterIndex } from "./default_adapter_units";
 import type { ProductContextCache } from "./product_context";
@@ -125,7 +125,7 @@ export type Occupancy = {
   endInstant?:number;
   renter_name?: string | null;
   order_id?: string;
-  /** Account + renter identity + complete physical basket, never name alone. */
+  /** Copies of the same provider order; never inferred from renter or kit. */
   extension_key?: string;
 };
 type DateBlock = { start_date: string; end_date: string };
@@ -266,7 +266,7 @@ export async function loadStockSources(ctx: QueryCtx, window?: StockDateWindow):
   ]);
   if(sharedStockClaims.length>2000)throw Error("Shared stock claim limit exceeded; authoritative inventory cannot be confirmed.");
   if(process.env.REQUIRE_WEBSITE_STOCK_HOLDS_SYNC==="true" && (!checkoutStock || Date.now()-checkoutStock.receivedAt>180000))throw Error("Website checkout stock snapshot needs refresh; availability cannot be confirmed.");
-  const reservations=dedupByLogicalRental([...confirmed,...ongoing,...websitePending.filter(r=>r.order_step==="VERIFIED")].filter(r=>!r.is_obsolete&&!r.hygglo_order_id?.startsWith("__probe__")));
+  const reservations=dedupStockReservations([...confirmed,...ongoing,...websitePending.filter(r=>r.order_step==="VERIFIED")].filter(r=>!r.is_obsolete&&!r.hygglo_order_id?.startsWith("__probe__")));
   const productContextCache: ProductContextCache=new Map();
   const productIndex=buildProductIndexMap(index),allocation=await loadCanonicalListingAllocation(ctx,items,overrides,reservations,productContextCache);
   const defaultAdapterIndex=createDefaultAdapterIndex(items);
@@ -342,12 +342,10 @@ export function stockOccupancyForItem(sources: Awaited<ReturnType<typeof loadSto
       start = `${r.start_date}T00:00`;
       end = `${shiftStockDate(r.end_date, 1)}T00:00`;
     }
-    const name = r.renter_name?.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
-    const renter = r.renter_id ? `id:${r.renter_id}` : name && !["unknown", "unknown renter", "?", "—"].includes(name) ? `name:${name}` : undefined;
-    // Preserve same-kit extensions; sharing a battery or adapter does not make
-    // two different kits one rental. Quantity is part of the complete basket.
-    const extension_key = renter && r.account_slug ? JSON.stringify([r.account_slug, renter, [...units].sort(([a], [b]) => a.localeCompare(b))]) : undefined;
-    occupancy.push({ start, startInstant:londonStockInstant(start,"start"), ...bufferedStockEnd(end), qty, renter_name: r.renter_name, order_id: r.hygglo_order_id, extension_key });
+    // A matching renter and basket do not prove that separate orders share
+    // physical custody. Until a source-bound link is available, count each
+    // distinct order independently at every stock boundary.
+    occupancy.push({ start, startInstant:londonStockInstant(start,"start"), ...bufferedStockEnd(end), qty, renter_name: r.renter_name, order_id: r.hygglo_order_id, extension_key: stockReservationIdentity(r) });
   }
   for(const h of sources.checkoutHolds??[]) {
     if(h.item_id!==item._id||h.expiresAt<=Date.now()||request.thread_id===h.bookingId)continue;

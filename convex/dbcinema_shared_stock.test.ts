@@ -82,6 +82,26 @@ describe("Manager shared stock claim authority", () => {
     });
     expect((await f.send(acquire("two-units", [{ ...lines[0], quantity: 2 }]))).status).toBe("capacity_conflict");
   });
+  it("uses the larger overlapping quantity when copies of one provider order disagree", async () => {
+    const f = fixture();
+    f.tables.items[0].qty = 3;
+    for (const [index, qty] of [1, 2].entries()) f.tables.reservations.push({
+      _id: `copy-${index}`, _creationTime: index + 10, account_slug: "provider-account", hygglo_order_id: "same-order",
+      renter_id: "fixture-renter", status: "confirmed", start_date: "2035-01-01", end_date: "2035-01-01",
+      resolved_items: [{ item_id: "camera", qty }],
+    });
+    expect((await f.send(acquire("two-units", [{ ...lines[0], quantity: 2 }]))).status).toBe("capacity_conflict");
+  });
+  it("does not merge matching order IDs across provider accounts", async () => {
+    const f = fixture();
+    f.tables.items[0].qty = 3;
+    for (const [index, account] of ["account-a", "account-b"].entries()) f.tables.reservations.push({
+      _id: `order-${index}`, _creationTime: index + 10, account_slug: account, hygglo_order_id: "same-order",
+      renter_id: "fixture-renter", status: "confirmed", start_date: "2035-01-01", end_date: "2035-01-01",
+      resolved_items: [{ item_id: "camera", qty: 1 }],
+    });
+    expect((await f.send(acquire("two-units", [{ ...lines[0], quantity: 2 }]))).status).toBe("capacity_conflict");
+  });
   it("acquires idempotently, rejects a changed replay, and releases only before execution including renter decline", async () => {
     const f = fixture();
     const first = await f.send(acquire("claim-one"));

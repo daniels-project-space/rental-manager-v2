@@ -253,20 +253,23 @@ describe("extension occupancy", () => {
   it("counts same-name orders independently without custody evidence", () => {
     expect(extensionOccupancyQty([{ renter_name: "Fixture Renter", qty: 1 }, { renter_name: "Fixture Renter", qty: 1 }])).toBe(2);
   });
-  it("counts the live extension pair once with normalized names", () => {
-    expect(extensionOccupancyQty([{ renter_name: "Gwilym Lewis-Brooke", qty: 1 }, { renter_name: "  GWILYM   Lewis-Brooke ", qty: 1 }])).toBe(1);
+  it("keeps the largest overlapping quantity for copies of the same identified order", () => {
+    expect(extensionOccupancyQty([{ order_key: "order:one", qty: 1 }, { order_key: "order:one", qty: 2 }])).toBe(2);
   });
-  it("still detects an independent renter colliding with the extension", () => {
-    expect(extensionOccupancyQty([{ renter_name: "A", qty: 1 }, { renter_name: "A", qty: 1 }, { renter_name: "B", qty: 1 }])).toBe(2);
+  it("does not infer custody from normalized matching names", () => {
+    expect(extensionOccupancyQty([{ renter_name: "Fixture Renter", qty: 1 }, { renter_name: "  FIXTURE   Renter ", qty: 1 }])).toBe(2);
   });
-  it("keeps the largest requested quantity for an extension", () => {
-    expect(extensionOccupancyQty([{ renter_name: "A", qty: 1 }, { renter_name: "A", qty: 2 }])).toBe(2);
+  it("counts a third independent order alongside same-name orders", () => {
+    expect(extensionOccupancyQty([{ renter_name: "A", qty: 1 }, { renter_name: "A", qty: 1 }, { renter_name: "B", qty: 1 }])).toBe(3);
+  });
+  it("adds quantities for same-name orders without custody evidence", () => {
+    expect(extensionOccupancyQty([{ renter_name: "A", qty: 1 }, { renter_name: "A", qty: 2 }])).toBe(3);
   });
   it("never merges missing or placeholder names", () => {
     expect(extensionOccupancyQty([{ qty: 1 }, { renter_name: "", qty: 1 }, { renter_name: "Unknown", qty: 1 }, { renter_name: "unknown", qty: 1 }])).toBe(4);
   });
-  it("applies the extension rule during the date sweep", () => {
+  it("counts overlapping unlinked orders during the date sweep", () => {
     const rows = [{ start_date: "2026-10-01", end_date: "2026-10-02", renter_name: "A", qty: 1 }, { start_date: "2026-10-02", end_date: "2026-10-03", renter_name: "A", qty: 1 }];
-    expect(computeWorstOverlap(rows, "2026-10-01", "2026-10-04").worstCount).toBe(1);
+    expect(computeWorstOverlap(rows, "2026-10-01", "2026-10-04").worstCount).toBe(2);
   });
 });

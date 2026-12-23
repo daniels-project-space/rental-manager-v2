@@ -1,9 +1,21 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { evaluateStockWindow, reservationOverlapsStockDateWindow, stockForItem, stockWindowPeak, validIsoDate, type Occupancy } from "./renter_stock";
+import { dedupStockReservations } from "./stock_reservation_dedup";
 
 const request = { item_name: "Sony FX3", start_date: "2026-10-02", end_date: "2026-10-04" };
 const evaluate = (overrides: Partial<Parameters<typeof evaluateStockWindow>[0]> = {}) => evaluateStockWindow({ request, owned: true, total: 4, repair: 0, occupancy: [], blackouts: [], vacations: [], ...overrides });
 const hire = (qty: number, renter_name = "A") => ({ start: "2026-10-02T00:00", end: "2026-10-05T00:00", qty, renter_name });
+
+describe("stock reservation identity", () => {
+  it("keeps distinct id-less rows but deduplicates the same database row", () => {
+    const row = { _id: "one", _creationTime: 1, status: "confirmed", renter_name: "Fixture", start_date: "2026-10-01", end_date: "2026-10-02" };
+    expect(dedupStockReservations([row, { ...row, _id: "two" }, { ...row }])).toHaveLength(2);
+  });
+  it("retains different database copies until their stock quantities can be compared", () => {
+    const row = { _id: "one", _creationTime: 1, status: "confirmed", hygglo_order_id: "fixture-order", net_to_owner_gbp: 10 };
+    expect(dedupStockReservations([row, { ...row, _id: "two", status: "pending_review", net_to_owner_gbp: 0 }])).toHaveLength(2);
+  });
+});
 
 describe("renter stock verdicts", () => {
   it("never rents marketing or inactive stock even with no competing bookings", () => {
@@ -154,8 +166,8 @@ describe("shared kit stock across separate reservations", () => {
     expect(result.available).toBe(false);
     expect(result.per_day.map(d=>d.booked)).toEqual([10,10]);
   });
-  it("preserves matching kit extensions with normalized names",()=>{
-    expect(check([reservation("original",1),reservation("extension",1,{renter_name:" SAME   RENTER "})]).free_units).toBe(7);
+  it("does not infer continuous custody from a matching normalized name",()=>{
+    expect(check([reservation("original",1),reservation("extension",1,{renter_name:" SAME   RENTER "})]).free_units).toBe(2);
   });
   it("counts distinct matching orders independently without custody evidence",()=>{
     const result=check([reservation("first-order",1),reservation("second-order",1)]);
@@ -376,5 +388,13 @@ describe('query-local physical occupancy reuse',()=>{
   const sources=source();sources.reservations=[];sources.checkoutHolds=[{bookingId:'checkout-fixture',item_id:'camera',start:Date.parse('2026-10-02T00:00Z'),end:Date.parse('2026-10-04T23:00Z'),endExclusive:true,bufferMinutes:60,qty:2,expiresAt:Date.now()+60000}];
   expect(stockForItem(sources,item,{...request,thread_id:'other'}).free_units).toBe(1);
   expect(stockForItem(sources,item,{...request,thread_id:'checkout-fixture'}).free_units).toBe(3);
+ });
+ it('does not exclude another provider account with the same order ID',()=>{
+  const sources=source();
+  sources.reservations=[booking('shared'),{...booking('shared'),_id:'other',account_slug:'other'}];
+  const scoped={...request,thread_id:'shared',account_slug:'fixture'};
+  for(const cache of [sources.occupancyCache,undefined]){
+   expect(stockForItem({...sources,occupancyCache:cache},item,scoped).free_units).toBe(2);
+  }
  });
 });

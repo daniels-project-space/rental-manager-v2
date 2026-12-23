@@ -48,6 +48,7 @@ import {
   type ImageHint,
 } from "./lib/imageResolution";
 import { effEnd as effEndImpl, effStart as effStartImpl, extensionOccupancyQty } from "./lib/double_booking";
+import { dedupStockReservations, stockReservationIdentity } from "./lib/stock_reservation_dedup";
 import { claimHoldsStock } from "./lib/availability";
 // Attribution engine (was gated by `use_new_attribution_engine` — Phase 6 cutover).
 // The rental-volume queries now reach it through ./lib/rental_volume.
@@ -1220,7 +1221,7 @@ export const getStatsDrawerData = query({
     const ongoingCross = (allResCrossAccount as ResRow[]).filter((r) => isOngoing(r as ResRow, activeToday));
     const upcomingCross = (allResCrossAccount as ResRow[]).filter((r) => isUpcoming(r as ResRow, activeToday));
     const pendingCross = (allResCrossAccount as ResRow[]).filter((r) => (r as { status?: string }).status === "pending_review" && (r as { order_step?: string }).order_step === "VERIFIED" && !(r as { is_obsolete?: boolean }).is_obsolete && !!r.start_date);
-    const dedupCross = <T extends ResRow>(arr: T[]): T[] => dedupByLogicalRental(arr);
+    const dedupCross = <T extends ResRow>(arr: T[]): T[] => dedupStockReservations(arr);
     const ongoingCrossUniq = dedupCross(ongoingCross);
     const upcomingCrossUniq = dedupCross(upcomingCross);
     const pendingCrossUniq = dedupCross(pendingCross);
@@ -1307,7 +1308,7 @@ export const getStatsDrawerData = query({
       // Concurrent qty SUM is what matters. A reservation holding 2× of the item
       // counts as 2 toward overlap.
       const sumQty = (rows: typeof matchingRes): number => extensionOccupancyQty(
-        rows.map(({ r, qty }) => ({ renter_name: r.renter_name, qty })),
+        rows.map(({ r, qty }) => ({ renter_name: r.renter_name, qty, order_key: stockReservationIdentity(r) })),
       );
       if (sumQty(matchingRes) <= effQty) continue;
 

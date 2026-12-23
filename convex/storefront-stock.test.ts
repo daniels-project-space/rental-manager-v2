@@ -27,6 +27,27 @@ describe("actual private shared-stock snapshot",()=>{
   const result=await f.run();
   expect(result.units[0].windows[0].qty).toBe(2);
  });
+ it("does not collapse separate legacy rows solely because renter and dates match",async()=>{
+  vi.stubEnv("REQUIRE_WEBSITE_STOCK_HOLDS_SYNC","false");
+  const f=fixture();
+  f.tables.reservations=[f.rental({_id:"legacy-a",renter_name:"Fixture Renter"}),f.rental({_id:"legacy-b",renter_name:"Fixture Renter"})];
+  const result=await f.run();
+  expect(result.units[0].windows[0].qty).toBe(2);
+ });
+ it("retains the larger occupancy when copies of one order disagree",async()=>{
+  vi.stubEnv("REQUIRE_WEBSITE_STOCK_HOLDS_SYNC","false");
+  const f=fixture();
+  f.tables.reservations=[f.rental({_id:"copy-a",hygglo_order_id:"same-order",resolved_items:[{item_id:"body",qty:1}]}),f.rental({_id:"copy-b",hygglo_order_id:"same-order",resolved_items:[{item_id:"body",qty:2}]})];
+  const result=await f.run();
+  expect(result.units[0].windows[0].qty).toBe(2);
+ });
+ it("does not merge matching order IDs from different provider accounts",async()=>{
+  vi.stubEnv("REQUIRE_WEBSITE_STOCK_HOLDS_SYNC","false");
+  const f=fixture();
+  f.tables.reservations=[f.rental({_id:"copy-a",account_slug:"account-a",hygglo_order_id:"same-order"}),f.rental({_id:"copy-b",account_slug:"account-b",hygglo_order_id:"same-order"})];
+  const result=await f.run();
+  expect(result.units[0].windows[0].qty).toBe(2);
+ });
  it("serves the revision-matched materialized stock view without loading source tables",async()=>{
   vi.stubEnv("REQUIRE_WEBSITE_STOCK_HOLDS_SYNC","false");
   const f=fixture();const checkedAt=1;
@@ -67,9 +88,9 @@ describe("actual private shared-stock snapshot",()=>{
   const f=fixture();f.tables.reservations=[f.rental({renter_name:"PRIVATE CUSTOMER",notes:"PRIVATE NOTE"}),f.rental({_id:"web",hygglo_order_id:"web",account_slug:"dbcinema_web"}),f.rental({_id:"returned",hygglo_order_id:"returned",order_step:"REVIEWED"}),f.rental({_id:"cancelled",hygglo_order_id:"cancelled",status:"cancelled"}),f.rental({_id:"obsolete",hygglo_order_id:"obsolete",is_obsolete:true})];
   const result=await f.run();expect(f.reads).toEqual(["stock_input_cache_state","items","reservations","hygglo_product_index","listing_resolution_override","insurance_claims","owner_unavailability","vacation_periods","storefront_checkout_stock","dbcinema_shared_stock_claims","reservations","reservations"]);expect(result.units[0].windows).toEqual([{start:ms("2027-01-01T00:00"),end:ms("2027-01-03T00:00")+3600000,qty:1}]);expect(JSON.stringify(result)).not.toMatch(/PRIVATE|other-owned-account|booking|web|returned/);
  });
- it("matches real quoting for kit extensions and independently booked shared equipment",async()=>{
+ it("matches real quoting for overlapping unlinked orders and independent equipment",async()=>{
   const f=fixture();f.tables.reservations=[f.rental({hygglo_order_id:"first",renter_id:"renter"}),f.rental({_id:"extension",hygglo_order_id:"second",renter_id:"renter",start_date:"2027-01-02",end_date:"2027-01-03"}),f.rental({_id:"independent",hygglo_order_id:"third",renter_id:"different",start_date:"2027-01-02",end_date:"2027-01-02"})];
-  const result=await f.run();expect(result.units[0].windows.map((w:any)=>w.qty)).toEqual([1,2,1]);const sources=await loadStockSources({db:f.db} as any),quote=stockForItem(sources,sources.items[0],{item_name:"Sony FX3",start_date:"2027-01-02",end_date:"2027-01-02"});expect(quote.free_units).toBe(1);expect(result.units[0].quantityOwned-Math.max(...result.units[0].windows.map((w:any)=>w.qty))).toBe(quote.free_units);
+  const result=await f.run();expect(result.units[0].windows.map((w:any)=>w.qty)).toEqual([1,3,1]);const sources=await loadStockSources({db:f.db} as any),quote=stockForItem(sources,sources.items[0],{item_name:"Sony FX3",start_date:"2027-01-02",end_date:"2027-01-02"});expect(quote.free_units).toBe(0);expect(result.units[0].quantityOwned-Math.max(...result.units[0].windows.map((w:any)=>w.qty))).toBe(quote.free_units);
  });
  it("ends forecast occupancy at the booked return without clearing custody",async()=>{
   vi.useFakeTimers();vi.setSystemTime(new Date("2026-10-08"));const f=fixture();f.tables.reservations=[f.rental({status:"ongoing",order_step:"DELIVERED",start_date:"2026-08-01",end_date:"2026-08-02"})];let result=await f.run();expect(result.units[0].windows[0].end).toBe(ms("2026-08-03T00:00")+3600000);expect(f.tables.reservations[0].status).toBe("ongoing");f.tables.reservations[0].order_step="REVIEWED";result=await f.run();expect(result.units[0].windows).toEqual([]);

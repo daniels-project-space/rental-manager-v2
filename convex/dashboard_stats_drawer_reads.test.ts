@@ -9,7 +9,7 @@ import { confirmedForDemandWindow } from "./lib/missed_revenue";
 
 type FilterSet = Record<string, Array<{ op: string; value: unknown }>>;
 
-function makeEmptyContext(reservationRows: any[] = [], insuranceClaimRows: any[] = [], stockReviews: any[] = []) {
+function makeEmptyContext(reservationRows: any[] = [], insuranceClaimRows: any[] = [], stockReviews: any[] = [], inventoryRows: any[] = []) {
   const reservationReads: Array<{ index: string; filters: FilterSet }> = [];
   const collectedReads: Array<{ table: string; index: string; filters: FilterSet }> = [];
   const db = {
@@ -56,6 +56,7 @@ function makeEmptyContext(reservationRows: any[] = [], insuranceClaimRows: any[]
           if (table === "reservations") reservationReads.push({ index, filters: structuredClone(filters) });
           if (table === "insurance_claims") return insuranceClaimRows;
           if (table === "website_stock_review_alerts") return stockReviews;
+          if (table === "items") return inventoryRows;
           if (table !== "reservations") return [];
           const matches = reservationRows.filter((row) => Object.entries(filters).every(([field, entries]) =>
             entries.every(({ op, value }) => op === "eq" ? row[field] === value
@@ -223,6 +224,24 @@ describe("owner Active Rentals Website booking groups", () => {
 });
 
 describe("getStatsDrawerData reservation read sharing", () => {
+  it("keeps distinct id-less orders separate while deduplicating the same provider order across statuses", async () => {
+    const date = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+    const inventory = [{ _id: "camera", _creationTime: 1, name_canonical: "Fixture Camera", kind: "camera_body", status: "active", is_marketing_only: false, qty: 1 }];
+    const base = { _creationTime: 1, account_slug: "fixture", renter_name: "Fixture Renter", start_date: date, end_date: date, resolved_items: [{ item_id: "camera", qty: 1 }] };
+    const unique = makeEmptyContext([{ ...base, _id: "one", status: "confirmed" }, { ...base, _id: "two", status: "confirmed" }], [], [], inventory);
+    const distinct = await (getStatsDrawerData as any)._handler(unique.ctx, { accountSlug: null, _bypassMv: true });
+    expect(distinct.conflicts).toHaveLength(1);
+    expect(distinct.conflicts[0].overlap_count).toBe(2);
+
+    const same = makeEmptyContext([{ ...base, _id: "confirmed", status: "confirmed", hygglo_order_id: "fixture-order" }, { ...base, _id: "pending", status: "pending_review", order_step: "VERIFIED", hygglo_order_id: "fixture-order" }], [], [], inventory);
+    const duplicate = await (getStatsDrawerData as any)._handler(same.ctx, { accountSlug: null, _bypassMv: true });
+    expect(duplicate.conflicts).toHaveLength(0);
+
+    const changed = makeEmptyContext([{ ...base, _id: "confirmed", status: "confirmed", hygglo_order_id: "fixture-order" }, { ...base, _id: "pending", status: "pending_review", order_step: "VERIFIED", hygglo_order_id: "fixture-order", resolved_items: [{ item_id: "camera", qty: 2 }] }], [], [], inventory);
+    const largerCopy = await (getStatsDrawerData as any)._handler(changed.ctx, { accountSlug: null, _bypassMv: true });
+    expect(largerCopy.conflicts).toHaveLength(1);
+    expect(largerCopy.conflicts[0].overlap_count).toBe(2);
+  });
   it.each([null, "dbcinema"] as const)("reads each %s reservation once by its effective date", async (accountSlug) => {
     const { ctx, reservationReads } = makeEmptyContext();
 

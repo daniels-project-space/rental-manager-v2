@@ -5,6 +5,7 @@ import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { claimHoldsStock } from "./lib/availability";
 import { bufferedStockEnd, londonStockInstant, londonStockLabel, TURNAROUND_BUFFER_MS } from "./lib/confirmed_schedule";
 import { loadStockSources, shiftStockDate, stockOccupancyForItem } from "./lib/renter_stock";
+import { stockWindows } from "./lib/storefront_stock";
 import { invalidateStockWhen, withSourceStockInputs } from "./lib/stock_input_cache";
 import { cacheByteDigest } from "./lib/lossless_cache_codec";
 import { positiveStockOccupancyDelta, type StockOccupancyWindow } from "./lib/stockOccupancyDelta";
@@ -145,13 +146,9 @@ async function capacityFor(ctx: MutationCtx, proposed: ClaimItem[], options: {
     if (!item || item.status !== "active" || item.is_marketing_only || !Number.isSafeInteger(item.qty) || item.qty < 1) return false;
     const first = lines.reduce((min, row) => Math.min(min, row.start), Number.MAX_SAFE_INTEGER);
     const request = { item_name: item.name_canonical, start_date: londonStockLabel(first).slice(0, 10), end_date: londonStockLabel(Math.max(...lines.map(row => row.end))).slice(0, 10), quantity: 1, thread_id: options.excludeRequestId };
-    const occupancy = stockOccupancyForItem(sources, item, request)
-      .filter(row => row.order_id !== `shared_claim:${options.excludeRequestId}`)
-      .map(row => ({
-        start: row.startInstant ?? londonStockInstant(row.start, "start"),
-        end: row.endInstant ?? londonStockInstant(row.end, "end"),
-        quantity: row.qty,
-      }));
+    const occupancy = stockWindows(stockOccupancyForItem(sources, item, request)
+      .filter(row => row.order_id !== `shared_claim:${options.excludeRequestId}`))
+      .map(row => ({ start: row.start, end: row.end, quantity: row.qty }));
     const repairUnits = sources.claims.filter(claimHoldsStock).reduce((sum, claim) => sum + (claim.repair_item_ids ?? []).filter(id => String(id) === itemId).length, 0);
     if (!peakFits(occupancy, lines, item.qty - repairUnits)) return false;
     const relevantBlocks = [
