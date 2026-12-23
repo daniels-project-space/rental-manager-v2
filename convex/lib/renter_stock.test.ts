@@ -395,4 +395,9 @@ describe('query-local physical occupancy reuse',()=>{
   const scoped={...request,thread_id:'shared',account_slug:'fixture'};
   expect(stockForItem({...sources,occupancyCache:cached?sources.occupancyCache:undefined},item,scoped).free_units).toBe(2);
  });
+ it.each([true,false])('handles shared claim self-exclusion consistently (cached=%s)',(cached)=>{
+  const sources=source();sources.reservations=[];
+  sources.sharedStockClaims=[{holds_stock:true,request_id:'claim-fixture',items:[{item_id:'camera',qty:1,start:Date.parse('2026-10-02T00:00Z'),end:Date.parse('2026-10-04T23:00Z')}]}];
+  expect(stockForItem({...sources,occupancyCache:cached?sources.occupancyCache:undefined},item,{...request,thread_id:'claim-fixture'}).free_units).toBe(3);
+ });
 });
