@@ -3,6 +3,7 @@ import { getFunctionName } from "convex/server";
 vi.mock("./hygglo", () => ({ computePollHash: (s: string) => s }));
 vi.mock("./notifications", () => ({ queueNotificationEvents: vi.fn(async () => 1) }));
 import { loadStockSources, stockForItem, stockOccupancyForItem } from "./lib/renter_stock";
+import { computeAvailability, loadAvailCtx } from "./replyInbox";
 import { dispatch as sharedStockDispatch } from "./dbcinema_shared_stock";
 import { realisedMonthRevenue } from "./lib/reservations/monthRevenue";
 import { getEarningsByPeriod } from "./revenue";
@@ -635,6 +636,12 @@ it('keeps verification pending and stock held while counting payment-confirmed w
  expect(queueNotificationEvents).not.toHaveBeenCalled();
  const sources=await loadStockSources(ctx as any);
  expect(stockForItem(sources,rows.get(itemId),{item_name:'Sony FX3',start_date:'2035-01-01',end_date:'2035-01-01',pickup_time:'10:00',return_time:'11:00'} as any).free_units).toBe(1);
+ for (const includePending of [false, true]) {
+  const inbox = await loadAvailCtx(ctx as any, includePending, undefined, false);
+  const request = { account_slug:'leo', hygglo_order_id:'another-rental', start_date:'2035-01-01', end_date:'2035-01-01' };
+  const result = computeAvailability(request as any, inbox, [{ name:'Sony FX3', qty:2, image_url:null }] as any);
+  expect(result.items[0]).toMatchObject({ available:false, free:1 });
+ }
  const docs=verification({status:'verified',archiveReady:true,documentsApproved:true,securityReady:false,approved:false});
  await invoke(upsertSiteBookingsBatch,ctx,{bookings:[{...pending,revision:2,verification:docs}],reconcile:false});
  expect(row()).toMatchObject({status:'confirmed',order_step:'BOOKED_AFTER_VERIFIED',site_verification:{documentsApproved:true,securityReady:false,approved:false}});
