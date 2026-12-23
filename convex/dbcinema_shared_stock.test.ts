@@ -72,6 +72,16 @@ function fixture() {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("Manager shared stock claim authority", () => {
+  it("rejects a claim that exceeds capacity after two distinct same-renter orders", async () => {
+    const f = fixture();
+    f.tables.items[0].qty = 3;
+    for (const [index, order] of ["first", "second"].entries()) f.tables.reservations.push({
+      _id: `order-${index}`, _creationTime: index + 10, account_slug: "provider-account", hygglo_order_id: order,
+      renter_id: "fixture-renter", status: "confirmed", start_date: "2035-01-01", end_date: "2035-01-01",
+      resolved_items: [{ item_id: "camera", qty: 1 }],
+    });
+    expect((await f.send(acquire("two-units", [{ ...lines[0], quantity: 2 }]))).status).toBe("capacity_conflict");
+  });
   it("acquires idempotently, rejects a changed replay, and releases only before execution including renter decline", async () => {
     const f = fixture();
     const first = await f.send(acquire("claim-one"));

@@ -157,6 +157,11 @@ describe("shared kit stock across separate reservations", () => {
   it("preserves matching kit extensions with normalized names",()=>{
     expect(check([reservation("original",1),reservation("extension",1,{renter_name:" SAME   RENTER "})]).free_units).toBe(7);
   });
+  it("counts distinct matching orders independently without custody evidence",()=>{
+    const result=check([reservation("first-order",1),reservation("second-order",1)]);
+    expect(result.free_units).toBe(2);
+    expect(result.available).toBe(false);
+  });
   it("counts different renter IDs separately even when names match",()=>{
     expect(check([reservation("a",1,{renter_id:"person-a"}),reservation("b",1,{renter_id:"person-b"})]).free_units).toBe(2);
   });

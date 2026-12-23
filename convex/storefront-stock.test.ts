@@ -20,6 +20,13 @@ function fixture(){
 }
 afterEach(()=>{vi.unstubAllEnvs();vi.useRealTimers()});
 describe("actual private shared-stock snapshot",()=>{
+ it("counts distinct same-renter orders independently without custody evidence",async()=>{
+  vi.stubEnv("REQUIRE_WEBSITE_STOCK_HOLDS_SYNC","false");
+  const f=fixture();
+  f.tables.reservations=[f.rental({hygglo_order_id:"first",renter_id:"fixture-renter"}),f.rental({_id:"second",hygglo_order_id:"second",renter_id:"fixture-renter"})];
+  const result=await f.run();
+  expect(result.units[0].windows[0].qty).toBe(2);
+ });
  it("serves the revision-matched materialized stock view without loading source tables",async()=>{
   vi.stubEnv("REQUIRE_WEBSITE_STOCK_HOLDS_SYNC","false");
   const f=fixture();const checkedAt=1;
