@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GET, labGenerationStatusFromProbe, renterBotLabStatusFromEnv } from "./route";
 import { renterBotLabBackendSourceRevision } from "@/lib/renter-bot-lab-source";
+import { ensureLabBackendGenerationReady } from "@/lib/renter-bot-lab-readiness";
 import { RENTER_BOT_LAB_API_CONTRACT_VERSION } from "../../../../../convex/lib/renter_bot_lab_contract";
 
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
 const validEnv = {
   RENTER_BOT_LAB_DEPLOYMENT: "hosted",
@@ -17,6 +18,28 @@ const validEnv = {
 };
 
 describe("Renter Bot Lab status", () => {
+  it("only permits the specifically pinned predecessor for one production bridge commit", () => {
+    const current = renterBotLabBackendSourceRevision(validEnv);
+    const previous = "b".repeat(64);
+    const bridge = { ...validEnv, VERCEL_ENV: "production", RENTER_BOT_LAB_BRIDGE_COMMIT: validEnv.VERCEL_GIT_COMMIT_SHA, RENTER_BOT_LAB_BRIDGE_TARGET: current, RENTER_BOT_LAB_BRIDGE_PREVIOUS: previous };
+    const probe = { status: "success", value: { ready: true, chat_action_registered: true, api_contract_version: RENTER_BOT_LAB_API_CONTRACT_VERSION, backend_source_revision: previous, draft_api_contract_version: RENTER_BOT_LAB_API_CONTRACT_VERSION, draft_api_source_revision: validEnv.VERCEL_GIT_COMMIT_SHA } };
+    expect(labGenerationStatusFromProbe(probe, bridge)).toMatchObject({ generation_ready: true, backend_source_matches: true });
+    for (const change of [{ VERCEL_GIT_COMMIT_SHA: "c".repeat(40) }, { RENTER_BOT_LAB_BRIDGE_COMMIT: "c".repeat(40) }, { RENTER_BOT_LAB_BRIDGE_TARGET: "d".repeat(64) }, { RENTER_BOT_LAB_BRIDGE_PREVIOUS: "e".repeat(64) }, { VERCEL_ENV: "preview" }, { RENTER_BOT_LAB_BRIDGE_COMMIT: undefined }]) {
+      expect(labGenerationStatusFromProbe(probe, { ...bridge, ...change }).generation_ready).toBe(false);
+    }
+    expect(labGenerationStatusFromProbe({ ...probe, value: { ...probe.value, backend_source_revision: "f".repeat(64) } }, bridge).generation_ready).toBe(false);
+    expect(labGenerationStatusFromProbe({ ...probe, value: { ...probe.value, api_contract_version: "old" } }, bridge).generation_ready).toBe(false);
+  });
+  it("does not reuse readiness across a bridge or secret change", async () => {
+    const previous = "b".repeat(64), commit = "9".repeat(40);
+    const env = { ...validEnv, VERCEL_ENV: "production", VERCEL_GIT_COMMIT_SHA: commit, RENTER_BOT_LAB_BRIDGE_COMMIT: commit, RENTER_BOT_LAB_BRIDGE_TARGET: renterBotLabBackendSourceRevision(validEnv), RENTER_BOT_LAB_BRIDGE_PREVIOUS: previous };
+    const fetch = vi.fn(async () => Response.json({ status: "success", value: { ready: true, chat_action_registered: true, api_contract_version: RENTER_BOT_LAB_API_CONTRACT_VERSION, backend_source_revision: previous, draft_api_contract_version: RENTER_BOT_LAB_API_CONTRACT_VERSION, draft_api_source_revision: commit } }));
+    vi.stubGlobal("fetch", fetch);
+    expect((await ensureLabBackendGenerationReady(env)).generation_ready).toBe(true);
+    expect((await ensureLabBackendGenerationReady({ ...env, RENTER_BOT_LAB_BRIDGE_COMMIT: "8".repeat(40) })).generation_ready).toBe(false);
+    await ensureLabBackendGenerationReady({ ...env, RENTER_BOT_LAB_API_SECRET: "different-fixture-secret" });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
   it("requires the backend and the actual draft API to match the current contract and source", () => {
     expect(labGenerationStatusFromProbe({ status: "success", value: { ready: true } })).toMatchObject({
       generation_ready: false,

@@ -1,5 +1,6 @@
 import { renterBotLabBackendSourceFingerprint } from "../src/lib/renter-bot-lab-backend-revision.mjs";
 import { hostedRenterBotLabRuntimeConfig } from "./renter-bot-lab-api-base.mjs";
+import { labBackendVersionMatches } from "./renter-bot-lab-rollout.mjs";
 
 /** Verify the existing isolated Lab without deploying functions or changing owner policies. */
 export async function verifyExistingLabBackend(env, { fingerprint = renterBotLabBackendSourceFingerprint, request = fetch } = {}) {
@@ -25,7 +26,7 @@ export async function verifyExistingLabBackend(env, { fingerprint = renterBotLab
   } catch { throw Error("Cannot verify the existing isolated Lab backend"); }
   const value = response?.value;
   if (response?.status !== "success" || value?.ready !== true || value.chat_action_registered !== true ||
-      value.backend_source_revision !== revision || typeof value.api_contract_version !== "string" || !value.api_contract_version ||
+      !labBackendVersionMatches(value.backend_source_revision, revision, env) || typeof value.api_contract_version !== "string" || !value.api_contract_version ||
       value.draft_api_contract_version !== value.api_contract_version || typeof value.draft_api_source_revision !== "string" || !value.draft_api_source_revision) {
     throw Error("Existing Lab backend does not match the candidate; coordinate a backend rollout before releasing this website");
   }

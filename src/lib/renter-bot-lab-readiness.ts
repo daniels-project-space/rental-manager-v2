@@ -3,6 +3,7 @@ import { MAIN_RENTAL_CONVEX_URL } from "@/lib/convex-url";
 import { RENTER_BOT_MODEL_ID } from "@/lib/llm-client";
 import { renterBotLabBackendSourceRevision, renterBotLabSourceFingerprint, renterBotLabSourceRevision } from "@/lib/renter-bot-lab-source";
 import { RENTER_BOT_LAB_API_CONTRACT_VERSION } from "../../convex/lib/renter_bot_lab_contract";
+import { labBackendVersionMatches } from "../../scripts/renter-bot-lab-rollout.mjs";
 
 export type LabStatusEnvironment = Record<string, string | undefined>;
 type LabGenerationProbeResponse = { status?: string; value?: {
@@ -56,7 +57,7 @@ export function labGenerationStatusFromProbe(
     ? value.backend_source_revision
     : null;
   const expectedBackendSourceRevision = renterBotLabBackendSourceRevision(env);
-  const backendSourceMatches = backendSourceRevision === expectedBackendSourceRevision;
+  const backendSourceMatches = labBackendVersionMatches(backendSourceRevision, expectedBackendSourceRevision, env);
   const draftApiContractVersion = typeof value?.draft_api_contract_version === "string"
     ? value.draft_api_contract_version
     : null;
@@ -176,8 +177,10 @@ export async function ensureLabBackendGenerationReady(env: LabStatusEnvironment 
   if (!labUrl || !validBackend || !labApiSecret) {
     return labGenerationStatusFromProbe({ status: "unavailable" }, env);
   }
-  const cacheKey = `${labUrl}|${renterBotLabSourceRevision(env)}|${renterBotLabBackendSourceRevision(env)}|${RENTER_BOT_LAB_API_CONTRACT_VERSION}`;
   const secretHash = createHash("sha256").update(labApiSecret).digest("hex");
+  const cacheKey = JSON.stringify([labUrl, renterBotLabSourceRevision(env), renterBotLabBackendSourceRevision(env), RENTER_BOT_LAB_API_CONTRACT_VERSION,
+    secretHash, env.VERCEL_ENV, env.RENTER_BOT_LAB_DEPLOYMENT, env.RENTER_BOT_LAB_BRIDGE_COMMIT,
+    env.RENTER_BOT_LAB_BRIDGE_TARGET, env.RENTER_BOT_LAB_BRIDGE_PREVIOUS]);
   const expectedMarker = "lab-auth-v1:" + secretHash;
 
   const now = Date.now();

@@ -119,6 +119,7 @@
       "scripts/installed-tool.mjs",
       "scripts/renter-bot-lab-api-base.mjs",
       "scripts/renter-bot-lab-existing-backend.mjs",
+      "scripts/renter-bot-lab-rollout.mjs",
       "src/app/api/auth/[...all]/route.ts",
       "src/app/api/brand-control/route.ts",
       "src/app/api/chat/route.ts",
