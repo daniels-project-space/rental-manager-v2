@@ -187,6 +187,7 @@ export default defineConfig({
       "convex/lib/hm_inbox_draft.test.ts",
       "convex/storefront-marketing-write.test.ts",
       "convex/hygglo_products.marketing-overrides.test.ts",
+      "src/lib/marketingBatchRecovery.test.ts",
       "convex/hygglo_products.noop-sync.test.ts",
       "convex/storefront-canonical-kits.test.ts",
       "convex/storefront-stock.test.ts",

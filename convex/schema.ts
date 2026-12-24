@@ -24,6 +24,16 @@ const operationalSchema = defineSchema({
     requestId: v.string(), requestBody: v.string(), createdAt: v.number(),
     results: v.array(v.object({ productId: v.number(), marketingOnly: v.boolean(), mode: v.union(v.literal("automatic"), v.literal("manual")), updatedAt: v.number() })),
   }).index("by_request", ["requestId"]),
+  owner_marketing_batches: defineTable({
+    requestId: v.string(), requestBody: v.string(), createdAt: v.number(),
+    changes: v.array(v.object({ productId: v.number(), marketingOnly: v.union(v.boolean(), v.null()), expectedUpdatedAt: v.optional(v.number()) })),
+    results: v.array(v.object({ productId: v.number(), marketingOnly: v.boolean(), mode: v.union(v.literal("automatic"), v.literal("manual")), updatedAt: v.number() })),
+    status: v.union(v.literal("pending"), v.literal("running"), v.literal("synced"), v.literal("needs_review"), v.literal("superseded")),
+    reviewState: v.union(v.literal("unreviewed"), v.literal("reviewed")),
+    cursor: v.number(), attempts: v.number(), generation: v.number(), supersededCount: v.number(),
+    leaseUntil: v.optional(v.number()), nextAttemptAt: v.optional(v.number()), error: v.optional(v.string()),
+    errorKind: v.optional(v.union(v.literal("conflict"), v.literal("delivery"))),
+  }).index("by_request", ["requestId"]).index("by_status_review_created", ["status", "reviewState", "createdAt"]),
   // One reusable deployment lease. No customer records or per-build history.
   deployment_leases: defineTable({
     resource: v.string(), owner: v.string(), sourceCommit: v.string(), expiresAt: v.number(),

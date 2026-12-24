@@ -327,6 +327,7 @@
       "src/lib/item-resolution.ts",
       "src/lib/langfuse.ts",
       "src/lib/llm-client.ts",
+      "src/lib/marketingBatchRecovery.ts",
       "src/lib/message-history-search.ts",
       "src/lib/model-version.ts",
       "src/lib/order_step_semantics.ts",

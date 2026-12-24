@@ -584,15 +584,24 @@ export const adminMarketingListings = query({
 /** Atomic, conflict-checked edit of per-listing marketing-only tags.
  * Every Hygglo seller account can be corrected here. The public catalogue
  * action stays DB Cinema-only because it also pushes the customer-site webhook. */
+type MarketingChange = { productId: number; marketingOnly: boolean | null; expectedUpdatedAt?: number };
+function assertMarketingChanges(changes: MarketingChange[], limit: number) {
+  if (!changes.length || changes.length > limit || new Set(changes.map(change => change.productId)).size !== changes.length)
+    throw new Error(`Save between 1 and ${limit} distinct listings at a time.`);
+  if (changes.some(change => !Number.isSafeInteger(change.productId) || change.productId < 1 ||
+      (change.expectedUpdatedAt !== undefined && (!Number.isSafeInteger(change.expectedUpdatedAt) || change.expectedUpdatedAt < 0))))
+    throw new Error("Invalid listing ID or revision.");
+}
+function assertMarketingRequestId(requestId: string | undefined): asserts requestId is string {
+  if (!requestId || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId))
+    throw Error("A valid request identifier is required for customer-site updates.");
+}
 async function saveMarketingOverrides(ctx: MutationCtx, accountSlug: HyggloMarketingAccount, changes: Array<{productId:number;marketingOnly:boolean|null;expectedUpdatedAt?:number}>, limit: number) {
     if (!(HYGGLO_MARKETING_ACCOUNTS as readonly string[]).includes(accountSlug)) {
       throw new Error("Marketing tags can only be saved for a Hygglo account.");
     }
-    if (!changes.length || changes.length > limit || new Set(changes.map((change) => change.productId)).size !== changes.length) {
-      throw new Error(`Save between 1 and ${limit} distinct listings at a time.`);
-    }
+    assertMarketingChanges(changes, limit);
     const rows = await Promise.all(changes.map(async (change) => {
-      if (!Number.isSafeInteger(change.productId) || change.productId < 1) throw new Error("Invalid listing ID.");
       const product = await ctx.db.query("hygglo_products")
         .withIndex("by_account_product", (q) => q.eq("accountSlug", accountSlug).eq("productId", change.productId))
         .first();
@@ -623,8 +632,44 @@ async function saveMarketingOverrides(ctx: MutationCtx, accountSlug: HyggloMarke
 }
 
 export const __saveMarketingOverrides = internalMutation({
-  args: { accountSlug: marketingAccount, changes: v.array(marketingChange) },
-  handler: async (ctx, { accountSlug, changes }) => saveMarketingOverrides(ctx, accountSlug, changes, 50),
+  args: { accountSlug: marketingAccount, changes: v.array(marketingChange), requestId: v.optional(v.string()) },
+  handler: async (ctx, { accountSlug, changes, requestId }) => {
+    if (accountSlug !== "dbcinema") return saveMarketingOverrides(ctx, accountSlug, changes, 50);
+    assertMarketingRequestId(requestId);
+    const requestBody = JSON.stringify(changes);
+    const existing = await ctx.db.query("owner_marketing_batches").withIndex("by_request", q => q.eq("requestId", requestId)).unique();
+    if (existing) {
+      if (existing.requestBody !== requestBody) throw Error("Request identifier was already used with different changes.");
+      for (const result of existing.results) {
+        const current = await ctx.db.query("hygglo_products").withIndex("by_account_product", q => q.eq("accountSlug", "dbcinema").eq("productId", result.productId)).first();
+        if (!current || current.marketingOnlyUpdatedAt !== result.updatedAt || (current.isMarketingOnlyOverride ?? current.isMarketingOnly) !== result.marketingOnly || (current.isMarketingOnlyOverride === undefined ? "automatic" : "manual") !== result.mode)
+          throw Error("A listing changed after this save. Review its current manager state.");
+      }
+      return existing.results;
+    }
+    const results = await saveMarketingOverrides(ctx, accountSlug, changes, 50);
+    const batchId = await ctx.db.insert("owner_marketing_batches", { requestId, requestBody, changes, results, createdAt: Date.now(), status: "pending", reviewState: "unreviewed", cursor: 0, attempts: 0, generation: 0, supersededCount: 0 });
+    await ctx.scheduler.runAfter(0, (internal as any).hygglo_products.__deliverOwnerMarketingBatch, { batchId });
+    return results;
+  },
+});
+
+/** Record the exact owner request before saving any of its bounded groups. */
+export const __startOwnerMarketingBatch = internalMutation({
+  args: { requestId: v.string(), changes: v.array(marketingChange) },
+  handler: async (ctx, { requestId, changes }) => {
+    assertMarketingRequestId(requestId);
+    assertMarketingChanges(changes, 500);
+    const requestBody = JSON.stringify(changes);
+    const existing = await ctx.db.query("owner_marketing_batches").withIndex("by_request", q => q.eq("requestId", requestId)).unique();
+    if (existing) {
+      if (existing.requestBody !== requestBody) throw Error("Request identifier was already used with different changes.");
+      return existing._id;
+    }
+    const batchId = await ctx.db.insert("owner_marketing_batches", { requestId, requestBody, changes, results: [], createdAt: Date.now(), status: "pending", reviewState: "unreviewed", cursor: 0, attempts: 0, generation: 0, supersededCount: 0 });
+    await ctx.scheduler.runAfter(0, (internal as any).hygglo_products.__deliverOwnerMarketingBatch, { batchId });
+    return batchId;
+  },
 });
 
 export const __saveStorefrontMarketing = internalMutation({
@@ -657,61 +702,285 @@ export const __expireStorefrontMarketingReceipt = internalMutation({
   },
 });
 
-/** Pushes a saved owner change to the customer site's reactive listing records. */
-export const __pushMarketingOverrides = internalAction({
-  args: { changes: v.array(v.object({ productId: v.number(), marketingOnly: v.boolean(), mode: v.union(v.literal("automatic"), v.literal("manual")), updatedAt: v.number() })) },
-  handler: async (_ctx, { changes }) => {
-    if (!changes.length) return { updated: 0, missing: 0 };
+const OWNER_MARKETING_CHUNK_SIZE = 50;
+const OWNER_MARKETING_MAX_ATTEMPTS = 5;
+const OWNER_MARKETING_LEASE_MS = 55_000;
+const OWNER_MARKETING_NEXT_CHUNK_DELAY_MS = 1_000;
+const OWNER_MARKETING_RECEIPT_RETENTION_MS = 30 * 86_400_000;
+type OwnerMarketingResult = { productId: number; marketingOnly: boolean; mode: "automatic" | "manual"; updatedAt: number };
+
+async function ownerMarketingResultIsCurrent(ctx: MutationCtx, result: OwnerMarketingResult): Promise<boolean> {
+  const row = await ctx.db.query("hygglo_products").withIndex("by_account_product", q => q.eq("accountSlug", "dbcinema").eq("productId", result.productId)).first();
+  return !!row && row.marketingOnlyUpdatedAt === result.updatedAt &&
+    (row.isMarketingOnlyOverride ?? row.isMarketingOnly) === result.marketingOnly &&
+    (row.isMarketingOnlyOverride === undefined ? "automatic" : "manual") === result.mode;
+}
+
+/** A claim and its watchdog are committed together before any network request. */
+export const __claimOwnerMarketingBatch = internalMutation({
+  args: { batchId: v.id("owner_marketing_batches") },
+  handler: async (ctx, { batchId }) => {
+    const batch = await ctx.db.get(batchId);
+    if (!batch || ["synced", "needs_review", "superseded"].includes(batch.status)) return null;
+    const now = Date.now();
+    if (batch.status === "running" && (batch.leaseUntil ?? 0) > now) return null;
+    if (batch.status === "pending" && (batch.nextAttemptAt ?? 0) > now) return null;
+    if (batch.attempts >= OWNER_MARKETING_MAX_ATTEMPTS) {
+      await ctx.db.patch(batchId, { status: "needs_review", leaseUntil: undefined, nextAttemptAt: undefined, errorKind: "delivery", error: "This batch could not be completed. Review before retrying." });
+      return null;
+    }
+    if (batch.cursor >= batch.changes.length || batch.results.length < batch.cursor || batch.results.length > batch.cursor + OWNER_MARKETING_CHUNK_SIZE)
+      throw Error("Marketing batch cursor is invalid.");
+    const generation = batch.generation + 1;
+    await ctx.db.patch(batchId, { status: "running", generation, attempts: batch.attempts + 1, leaseUntil: now + OWNER_MARKETING_LEASE_MS, nextAttemptAt: undefined, error: undefined, errorKind: undefined });
+    await ctx.scheduler.runAfter(OWNER_MARKETING_LEASE_MS + 5_000, (internal as any).hygglo_products.__deliverOwnerMarketingBatch, { batchId });
+    return { generation };
+  },
+});
+
+/** Save one group transactionally, or reuse its prior saved values after a lost response. */
+export const __prepareOwnerMarketingChunk = internalMutation({
+  args: { batchId: v.id("owner_marketing_batches"), generation: v.number() },
+  handler: async (ctx, { batchId, generation }) => {
+    const batch = await ctx.db.get(batchId);
+    if (!batch || batch.status !== "running" || batch.generation !== generation) return null;
+    if (batch.results.length < batch.cursor || batch.results.length > batch.cursor + OWNER_MARKETING_CHUNK_SIZE || batch.cursor >= batch.changes.length)
+      throw Error("Marketing batch cursor is invalid.");
+    let chunk = batch.results.slice(batch.cursor, batch.cursor + OWNER_MARKETING_CHUNK_SIZE);
+    if (!chunk.length) {
+      const next = batch.changes.slice(batch.cursor, batch.cursor + OWNER_MARKETING_CHUNK_SIZE);
+      const rows = await Promise.all(next.map(change => ctx.db.query("hygglo_products").withIndex("by_account_product", q => q.eq("accountSlug", "dbcinema").eq("productId", change.productId)).first()));
+      if (rows.some((row, index) => !row || (row.marketingOnlyUpdatedAt ?? 0) !== (next[index].expectedUpdatedAt ?? 0))) {
+        await ctx.db.patch(batchId, { status: "needs_review", leaseUntil: undefined, errorKind: "conflict", error: "A listing changed or disappeared. Review the remaining changes." });
+        return null;
+      }
+      chunk = await saveMarketingOverrides(ctx, "dbcinema", next, OWNER_MARKETING_CHUNK_SIZE);
+      await ctx.db.patch(batchId, { results: [...batch.results, ...chunk] });
+    }
+    const expected = batch.changes.slice(batch.cursor, batch.cursor + OWNER_MARKETING_CHUNK_SIZE);
+    if (chunk.length !== expected.length || chunk.some((result, index) => result.productId !== expected[index].productId))
+      throw Error("Marketing batch contents are inconsistent.");
+    const current = await Promise.all(chunk.map(result => ownerMarketingResultIsCurrent(ctx, result)));
+    return { changes: chunk.filter((_result, index) => current[index]) };
+  },
+});
+
+/** Completion rechecks each local row; a later edit is never reported as this batch's success. */
+export const __finishOwnerMarketingChunk = internalMutation({
+  args: { batchId: v.id("owner_marketing_batches"), generation: v.number() },
+  handler: async (ctx, { batchId, generation }) => {
+    const batch = await ctx.db.get(batchId);
+    if (!batch || batch.status !== "running" || batch.generation !== generation) return false;
+    const chunk = batch.results.slice(batch.cursor, batch.cursor + OWNER_MARKETING_CHUNK_SIZE);
+    const expected = batch.changes.slice(batch.cursor, batch.cursor + OWNER_MARKETING_CHUNK_SIZE);
+    if (!chunk.length || chunk.length !== expected.length || chunk.some((result, index) => result.productId !== expected[index].productId))
+      throw Error("Marketing batch contents are inconsistent.");
+    const current = await Promise.all(chunk.map(result => ownerMarketingResultIsCurrent(ctx, result)));
+    const supersededCount = batch.supersededCount + current.filter(value => !value).length;
+    const cursor = batch.cursor + chunk.length;
+    const done = cursor === batch.changes.length;
+    await ctx.db.patch(batchId, { status: done ? (supersededCount ? "superseded" : "synced") : "pending", cursor, supersededCount, attempts: 0, leaseUntil: undefined, nextAttemptAt: done ? undefined : Date.now() + OWNER_MARKETING_NEXT_CHUNK_DELAY_MS, error: undefined, errorKind: undefined });
+    if (done) await ctx.scheduler.runAfter(OWNER_MARKETING_RECEIPT_RETENTION_MS, (internal as any).hygglo_products.__expireOwnerMarketingBatch, { batchId });
+    else await ctx.scheduler.runAfter(OWNER_MARKETING_NEXT_CHUNK_DELAY_MS, (internal as any).hygglo_products.__deliverOwnerMarketingBatch, { batchId });
+    return true;
+  },
+});
+
+export const __failOwnerMarketingChunk = internalMutation({
+  args: { batchId: v.id("owner_marketing_batches"), generation: v.number(), retryable: v.boolean() },
+  handler: async (ctx, { batchId, generation, retryable }) => {
+    const batch = await ctx.db.get(batchId);
+    if (!batch || batch.status !== "running" || batch.generation !== generation) return false;
+    if (!retryable || batch.attempts >= OWNER_MARKETING_MAX_ATTEMPTS) {
+      await ctx.db.patch(batchId, { status: "needs_review", leaseUntil: undefined, nextAttemptAt: undefined, errorKind: "delivery", error: "This batch could not be completed. Review before retrying." });
+      return true;
+    }
+    const delay = Math.min(2_000 * 2 ** (batch.attempts - 1), 30_000);
+    await ctx.db.patch(batchId, { status: "pending", leaseUntil: undefined, nextAttemptAt: Date.now() + delay, error: "Waiting to retry the customer-site update." });
+    await ctx.scheduler.runAfter(delay, (internal as any).hygglo_products.__deliverOwnerMarketingBatch, { batchId });
+    return true;
+  },
+});
+
+export const __expireOwnerMarketingBatch = internalMutation({
+  args: { batchId: v.id("owner_marketing_batches") },
+  handler: async (ctx, { batchId }) => {
+    const batch = await ctx.db.get(batchId);
+    if (batch && (batch.status === "synced" || batch.status === "superseded") && batch.createdAt <= Date.now() - OWNER_MARKETING_RECEIPT_RETENTION_MS)
+      await ctx.db.delete(batchId);
+  },
+});
+
+type MarketingPushOutcome = { ok: true; updated: number } | { ok: false; retryable: boolean; message: string };
+async function pushMarketingOverrides(changes: OwnerMarketingResult[]): Promise<MarketingPushOutcome> {
+    if (!changes.length) return { ok: true, updated: 0 };
+    if (changes.length > OWNER_MARKETING_CHUNK_SIZE || new Set(changes.map(change => change.productId)).size !== changes.length)
+      return { ok: false, retryable: false, message: "Live DB Cinema tag sync batch is invalid." };
     const secret = process.env.DBCINEMA_WEBHOOK_SECRET;
     const endpoint = process.env.DBCINEMA_MARKETING_SYNC_URL;
-    if (!secret || !endpoint) throw new Error("Live DB Cinema tag sync is not configured.");
+    if (!secret || !endpoint) return { ok: false, retryable: false, message: "Live DB Cinema tag sync is not configured." };
     let url: URL;
-    try { url = new URL(endpoint); } catch { throw new Error("Live DB Cinema tag sync URL is invalid."); }
+    try { url = new URL(endpoint); } catch { return { ok: false, retryable: false, message: "Live DB Cinema tag sync URL is invalid." }; }
     if (url.protocol !== "https:" || !/^[a-z0-9-]+\.convex\.site$/.test(url.hostname) ||
         url.username || url.password || url.port || url.search || url.hash ||
         url.pathname !== "/dbcinema/manager-marketing-tags") {
-      throw new Error("Live DB Cinema tag sync URL is invalid.");
+      return { ok: false, retryable: false, message: "Live DB Cinema tag sync URL is invalid." };
     }
-    const response = await fetch(url, {
+    let response: Response;
+    try { response = await fetch(url, {
       method: "POST",
       redirect: "error",
       signal: AbortSignal.timeout(12000),
       headers: { "content-type": "application/json", "x-dbcinema-sync-token": secret },
       body: JSON.stringify({ protocolVersion: 1, changes }),
-    });
-    if (!response.ok) throw new Error(`Live DB Cinema tag sync failed (HTTP ${response.status}).`);
-    const receipt = await response.json() as { protocolVersion?: number; acknowledged?: number; missing?: number; stale?: number };
-    if (receipt.protocolVersion !== 1 || receipt.acknowledged !== changes.length ||
+    }); } catch { return { ok: false, retryable: true, message: "Live DB Cinema tag sync could not be confirmed." }; }
+    if (!response.ok) return { ok: false, retryable: response.status === 408 || response.status === 425 || response.status === 429 || response.status >= 500, message: "Live DB Cinema tag sync could not be confirmed." };
+    let receipt: { protocolVersion?: number; acknowledged?: number; missing?: number; stale?: number };
+    try { receipt = await response.json(); } catch { return { ok: false, retryable: true, message: "Live DB Cinema tag sync could not be confirmed." }; }
+    if (!receipt || typeof receipt !== "object" || receipt.protocolVersion !== 1 || receipt.acknowledged !== changes.length ||
         receipt.missing !== 0 || receipt.stale !== 0) {
-      throw new Error("Live DB Cinema tag sync returned an incomplete receipt.");
+      return { ok: false, retryable: false, message: "Live DB Cinema tag sync returned an incomplete receipt." };
     }
-    return { updated: receipt.acknowledged, missing: receipt.missing };
+    return { ok: true, updated: receipt.acknowledged };
+}
+
+const ownerMarketingResultValidator = v.object({ productId: v.number(), marketingOnly: v.boolean(), mode: v.union(v.literal("automatic"), v.literal("manual")), updatedAt: v.number() });
+
+/** Pushes a saved owner change to the customer site's reactive listing records. */
+export const __pushMarketingOverrides = internalAction({
+  args: { changes: v.array(ownerMarketingResultValidator) },
+  handler: async (_ctx, { changes }) => {
+    const outcome = await pushMarketingOverrides(changes);
+    if (!outcome.ok) throw new Error(outcome.message);
+    return { updated: outcome.updated, missing: 0 };
   },
 });
 
-/** Save locally first, then wait for the customer site to confirm its update. */
+export const __pushOwnerMarketingChunk = internalAction({
+  args: { changes: v.array(ownerMarketingResultValidator) },
+  handler: async (_ctx, { changes }) => pushMarketingOverrides(changes),
+});
+
+/** A watchdog scheduled by the claim recovers a worker lost at any await. */
+export const __deliverOwnerMarketingBatch = internalAction({
+  args: { batchId: v.id("owner_marketing_batches") },
+  handler: async (ctx, { batchId }) => {
+    const claim: { generation: number } | null = await ctx.runMutation((internal as any).hygglo_products.__claimOwnerMarketingBatch, { batchId });
+    if (!claim) return;
+    let prepared: { changes: OwnerMarketingResult[] } | null;
+    try { prepared = await ctx.runMutation((internal as any).hygglo_products.__prepareOwnerMarketingChunk, { batchId, generation: claim.generation }); }
+    catch {
+      await ctx.runMutation((internal as any).hygglo_products.__failOwnerMarketingChunk, { batchId, generation: claim.generation, retryable: true });
+      return;
+    }
+    if (!prepared) return;
+    let outcome: MarketingPushOutcome;
+    try {
+      outcome = prepared.changes.length
+        ? await ctx.runAction((internal as any).hygglo_products.__pushOwnerMarketingChunk, { changes: prepared.changes })
+        : { ok: true, updated: 0 };
+    } catch { outcome = { ok: false, retryable: true, message: "Live DB Cinema tag sync could not be confirmed." }; }
+    if (outcome.ok) await ctx.runMutation((internal as any).hygglo_products.__finishOwnerMarketingChunk, { batchId, generation: claim.generation });
+    else await ctx.runMutation((internal as any).hygglo_products.__failOwnerMarketingChunk, { batchId, generation: claim.generation, retryable: outcome.retryable });
+  },
+});
+
+export const __ownerMarketingBatch = internalQuery({
+  args: { requestId: v.string() },
+  handler: async (ctx, { requestId }) => ctx.db.query("owner_marketing_batches").withIndex("by_request", q => q.eq("requestId", requestId)).unique(),
+});
+
+/** Only owner sessions may inspect progress or request a bounded retry. */
+export const ownerMarketingBatchStatus = query({
+  args: { requestId: v.string() },
+  handler: async (ctx, { requestId }) => {
+    await requireOwner(ctx, true);
+    const batch = await ctx.db.query("owner_marketing_batches").withIndex("by_request", q => q.eq("requestId", requestId)).unique();
+    return batch ? { requestId: batch.requestId, status: batch.status, total: batch.changes.length, saved: batch.results.length, processed: batch.cursor, superseded: batch.supersededCount, error: batch.error ?? null, errorKind: batch.errorKind ?? null } : null;
+  },
+});
+
+/** Recover outstanding requests after a browser session is lost. */
+export const outstandingOwnerMarketingBatches = query({
+  args: { status: v.union(v.literal("pending"), v.literal("running"), v.literal("needs_review"), v.literal("superseded")), paginationOpts: paginationOptsValidator },
+  handler: async (ctx, { status, paginationOpts }) => {
+    await requireOwner(ctx, true);
+    if (paginationOpts.numItems < 1 || paginationOpts.numItems > 20) throw Error("Choose between 1 and 20 requests per page.");
+    const results = await ctx.db.query("owner_marketing_batches")
+      .withIndex("by_status_review_created", q => q.eq("status", status).eq("reviewState", "unreviewed"))
+      .order("desc").paginate(paginationOpts);
+    return { ...results, page: results.page.map(batch => ({
+      requestId: batch.requestId, changes: batch.changes, status: batch.status, createdAt: batch.createdAt,
+      total: batch.changes.length, saved: batch.results.length,
+    })) };
+  },
+});
+
+export const acknowledgeOwnerMarketingReview = mutation({
+  args: { requestId: v.string() },
+  handler: async (ctx, { requestId }) => {
+    await requireOwner(ctx, true);
+    const batch = await ctx.db.query("owner_marketing_batches").withIndex("by_request", q => q.eq("requestId", requestId)).unique();
+    if (!batch || !(batch.status === "superseded" || (batch.status === "needs_review" && batch.errorKind === "conflict"))) return false;
+    await ctx.db.patch(batch._id, { reviewState: "reviewed" });
+    return true;
+  },
+});
+
+export const __retryOwnerMarketingBatch = internalMutation({
+  args: { requestId: v.string() },
+  handler: async (ctx, { requestId }) => {
+    const batch = await ctx.db.query("owner_marketing_batches").withIndex("by_request", q => q.eq("requestId", requestId)).unique();
+    if (!batch) throw Error("Marketing batch was not found. Review the current listings before saving again.");
+    if (batch.status !== "needs_review" || batch.errorKind !== "delivery") return false;
+    await ctx.db.patch(batch._id, { status: "pending", attempts: 0, leaseUntil: undefined, nextAttemptAt: undefined, error: undefined, errorKind: undefined });
+    await ctx.scheduler.runAfter(0, (internal as any).hygglo_products.__deliverOwnerMarketingBatch, { batchId: batch._id });
+    return true;
+  },
+});
+
+/** New clients can queue up to 500 changes without a single oversized transaction. */
+export const startOwnerMarketingBatch = action({
+  args: { requestId: v.string(), changes: v.array(marketingChange) },
+  handler: async (ctx, { requestId, changes }): Promise<{ requestId: string }> => {
+    await requireOwner(ctx, true);
+    await ctx.runMutation((internal as any).hygglo_products.__startOwnerMarketingBatch, { requestId, changes });
+    return { requestId };
+  },
+});
+
+export const retryOwnerMarketingBatch = action({
+  args: { requestId: v.string() },
+  handler: async (ctx, { requestId }): Promise<boolean> => {
+    await requireOwner(ctx, true);
+    return ctx.runMutation((internal as any).hygglo_products.__retryOwnerMarketingBatch, { requestId });
+  },
+});
+
+/** Save and queue atomically; old clients may omit the new request identifier. */
 export const adminSaveMarketingTags = action({
-  args: { changes: v.array(marketingChange) },
-  handler: async (ctx, { changes }): Promise<
-    { saved: number; storefrontSynced: true; storefrontUpdated: number } |
-    { saved: number; storefrontSynced: false; message: string }
+  args: { changes: v.array(marketingChange), requestId: v.optional(v.string()) },
+  handler: async (ctx, { changes, requestId: suppliedRequestId }): Promise<
+    { saved: number; requestId: string; storefrontSynced: true; storefrontUpdated: number } |
+    { saved: number; requestId: string; storefrontSynced: false; message: string }
   > => {
     await requireOwner(ctx, true);
+    const requestId = suppliedRequestId ?? crypto.randomUUID();
     const saved: Array<{ productId: number; marketingOnly: boolean; mode: "automatic" | "manual"; updatedAt: number }> = await ctx.runMutation(internal.hygglo_products.__saveMarketingOverrides, {
       accountSlug: "dbcinema",
       changes,
+      requestId,
     });
+    const batch = await ctx.runQuery((internal as any).hygglo_products.__ownerMarketingBatch, { requestId });
+    if (!batch) throw Error("Saved marketing batch could not be found. Review the current listings before retrying.");
     try {
-      const receipt: { updated: number; missing: number } = await ctx.runAction(internal.hygglo_products.__pushMarketingOverrides, {
-        changes: saved,
-      });
-      return { saved: saved.length, storefrontSynced: true, storefrontUpdated: receipt.updated };
-    } catch (error) {
-      return {
-        saved: saved.length,
-        storefrontSynced: false,
-        message: error instanceof Error ? error.message : "The website did not confirm the tag update.",
-      };
-    }
+      await ctx.runAction((internal as any).hygglo_products.__deliverOwnerMarketingBatch, { batchId: batch._id });
+    } catch { /* The atomically scheduled delivery/watchdog retains recovery ownership. */ }
+    const current = await ctx.runQuery((internal as any).hygglo_products.__ownerMarketingBatch, { requestId });
+    if (current?.status === "synced") return { saved: saved.length, requestId, storefrontSynced: true, storefrontUpdated: saved.length };
+    return { saved: saved.length, requestId, storefrontSynced: false,
+      message: current?.status === "superseded" ? "Some listings changed again; review their current state." :
+        current?.status === "needs_review" ? "The customer site did not confirm the update; review and retry the saved batch." :
+          "Customer-site synchronization is queued; check its status before relying on the change." };
   },
 });

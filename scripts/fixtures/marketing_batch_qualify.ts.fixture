@@ -1,0 +1,38 @@
+import { v } from "convex/values";
+import { action, internalAction, mutation, query } from "./_generated/server";
+import { internal } from "./_generated/api";
+import { outstandingOwnerMarketingBatches } from "./hygglo_products";
+
+export const setup = mutation({ args: {}, handler: async (ctx) => {
+  await ctx.db.insert("product_read_gate", { key: "full:v1", version: 1, enabled: true, ready: true, accounts: [{ accountSlug: "dbcinema", count: 0 }] });
+} });
+export const seed = mutation({ args: { start: v.number(), count: v.number(), descriptionBytes: v.number() }, handler: async (ctx, { start, count, descriptionBytes }) => {
+  if (count < 1 || count > 50 || descriptionBytes < 0 || descriptionBytes > 10_000) throw Error("Invalid fixture size");
+  for (let index = start; index < start + count; index++) await ctx.db.insert("hygglo_products", {
+    accountSlug: "dbcinema", productId: index, name: `Fixture listing ${index}`, description: "x".repeat(descriptionBytes),
+    isMarketingOnly: false, isMarketingOnlyOverride: true, marketingOnlyUpdatedAt: 40, lastSyncedAt: 40,
+  });
+} });
+export const noop = internalAction({ args: { batchId: v.id("owner_marketing_batches") }, handler: async () => {} });
+// Test-only service identity: the production query and actual database index remain unchanged.
+export const outstanding = query({ args: {}, handler: async (ctx): Promise<unknown> =>
+  (outstandingOwnerMarketingBatches as any)._handler({ ...ctx, auth: { getUserIdentity: async () => ({ issuer: "urn:rental-manager:deployment-service", subject: "rental-manager-service" }) } }, { status: "pending", paginationOpts: { cursor: null, numItems: 5 } }),
+});
+export const start = action({ args: { requestId: v.string(), start: v.number(), count: v.number() }, handler: async (ctx, { requestId, start, count }): Promise<unknown> => {
+  const changes = Array.from({ length: count }, (_, index) => ({ productId: start + index, marketingOnly: false, expectedUpdatedAt: 40 }));
+  return await ctx.runMutation((internal as any).hygglo_products.__startOwnerMarketingBatch, { requestId, changes });
+} });
+export const process = action({ args: { batchId: v.id("owner_marketing_batches") }, handler: async (ctx, { batchId }): Promise<void> => {
+  const claim = await ctx.runMutation((internal as any).hygglo_products.__claimOwnerMarketingBatch, { batchId });
+  if (!claim) throw Error("No claim available");
+  const prepared = await ctx.runMutation((internal as any).hygglo_products.__prepareOwnerMarketingChunk, { batchId, generation: claim.generation });
+  if (!prepared) throw Error("Chunk could not be prepared");
+  const finished = await ctx.runMutation((internal as any).hygglo_products.__finishOwnerMarketingChunk, { batchId, generation: claim.generation });
+  if (!finished) throw Error("Chunk could not be finished");
+} });
+export const inspect = query({ args: { requestId: v.string() }, handler: async (ctx, { requestId }) => {
+  const rows = await ctx.db.query("hygglo_products").withIndex("by_account", q => q.eq("accountSlug", "dbcinema")).collect();
+  const batch = await ctx.db.query("owner_marketing_batches").withIndex("by_request", q => q.eq("requestId", requestId)).unique();
+  return { count: rows.length, changed: rows.filter(row => row.isMarketingOnlyOverride === false && row.marketingOnlyUpdatedAt !== 40).length,
+    batch: batch ? { status: batch.status, cursor: batch.cursor, total: batch.changes.length, saved: batch.results.length } : null };
+} });
