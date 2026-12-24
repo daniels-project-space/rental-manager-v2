@@ -1,5 +1,5 @@
 export const MARKETING_BATCH_RECOVERY_KEY = "rmv2:marketing-batch:v1";
-export type MarketingBatchChange = { productId: number; marketingOnly: boolean; expectedUpdatedAt: number };
+export type MarketingBatchChange = { productId: number; marketingOnly: boolean | null; expectedUpdatedAt?: number };
 export type MarketingBatchRequest = { requestId: string; changes: MarketingBatchChange[] };
 
 /** Treat browser storage as untrusted; never execute an incomplete recovered request. */
@@ -17,9 +17,10 @@ export function parseMarketingBatchRecovery(raw: string): MarketingBatchRequest 
     const change = item as Record<string, unknown>;
     if (Object.keys(change).some(key => !["productId", "marketingOnly", "expectedUpdatedAt"].includes(key)) ||
         !Number.isSafeInteger(change.productId) || (change.productId as number) < 1 ||
-        typeof change.marketingOnly !== "boolean" || !Number.isSafeInteger(change.expectedUpdatedAt) || (change.expectedUpdatedAt as number) < 0)
+        !(typeof change.marketingOnly === "boolean" || change.marketingOnly === null) ||
+        (change.expectedUpdatedAt !== undefined && (!Number.isSafeInteger(change.expectedUpdatedAt) || (change.expectedUpdatedAt as number) < 0)))
       throw Error("Saved marketing request is invalid.");
-    return { productId: change.productId as number, marketingOnly: change.marketingOnly, expectedUpdatedAt: change.expectedUpdatedAt as number };
+    return { productId: change.productId as number, marketingOnly: change.marketingOnly, ...(change.expectedUpdatedAt === undefined ? {} : { expectedUpdatedAt: change.expectedUpdatedAt as number }) };
   });
   if (new Set(changes.map(change => change.productId)).size !== changes.length) throw Error("Saved marketing request repeats a listing.");
   return { requestId: value.requestId, changes };

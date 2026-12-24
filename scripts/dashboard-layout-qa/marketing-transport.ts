@@ -14,6 +14,10 @@ export function useQuery(ref: Parameters<typeof getFunctionName>[0], args?: "ski
   if (args === "skip") return undefined;
   const name = getFunctionName(ref);
   if (name === "auth:state") return { authenticated: true, isOwner: true };
+  if (name.endsWith(":outstandingOwnerMarketingBatches")) {
+    const batch = read(BATCH);
+    return batch && batch.status !== "synced" && !batch.reviewed ? [batch] : [];
+  }
   if (name.endsWith(":ownerMarketingBatchStatus")) {
     const batch = read(BATCH);
     return batch?.requestId === args?.requestId ? batch : null;
@@ -36,7 +40,7 @@ export function useAction(ref: Parameters<typeof getFunctionName>[0]) {
     if (name.endsWith(":startOwnerMarketingBatch")) {
       if (calls.length === 1 && sessionStorage.getItem("fixture:lose-first") === "yes") throw Error("fixture response lost");
       const changes = args.changes as unknown[];
-      sessionStorage.setItem(BATCH, JSON.stringify({ requestId: args.requestId, status: "pending", total: changes.length, saved: 0, processed: 0, superseded: 0, error: null, errorKind: null }));
+      sessionStorage.setItem(BATCH, JSON.stringify({ requestId: args.requestId, changes, createdAt: Date.now(), status: "pending", total: changes.length, saved: 0, processed: 0, superseded: 0, error: null, errorKind: null }));
       publish();
       return { requestId: args.requestId, saved: changes.length, storefrontSynced: false, message: "fixture pending" };
     }
@@ -48,7 +52,13 @@ export function useAction(ref: Parameters<typeof getFunctionName>[0]) {
     throw Error("Unexpected fixture action");
   };
 }
-export function useMutation() { return async () => { throw Error("Unexpected fixture mutation"); }; }
+export function useMutation(ref: Parameters<typeof getFunctionName>[0]) {
+  return async (args: Record<string, unknown>) => {
+    const batch = read(BATCH);
+    if (!getFunctionName(ref).endsWith(":acknowledgeOwnerMarketingReview") || batch?.requestId !== args.requestId || !["superseded", "needs_review"].includes(batch.status)) throw Error("Unexpected fixture mutation");
+    batch.reviewed = true; sessionStorage.setItem(BATCH, JSON.stringify(batch)); publish(); return true;
+  };
+}
 
 Object.assign(window, { __marketingQa: {
   calls: () => read(CALLS) ?? [],

@@ -648,7 +648,7 @@ export const __saveMarketingOverrides = internalMutation({
       return existing.results;
     }
     const results = await saveMarketingOverrides(ctx, accountSlug, changes, 50);
-    const batchId = await ctx.db.insert("owner_marketing_batches", { requestId, requestBody, changes, results, createdAt: Date.now(), status: "pending", cursor: 0, attempts: 0, generation: 0, supersededCount: 0 });
+    const batchId = await ctx.db.insert("owner_marketing_batches", { requestId, requestBody, changes, results, createdAt: Date.now(), status: "pending", reviewState: "unreviewed", cursor: 0, attempts: 0, generation: 0, supersededCount: 0 });
     await ctx.scheduler.runAfter(0, (internal as any).hygglo_products.__deliverOwnerMarketingBatch, { batchId });
     return results;
   },
@@ -666,7 +666,7 @@ export const __startOwnerMarketingBatch = internalMutation({
       if (existing.requestBody !== requestBody) throw Error("Request identifier was already used with different changes.");
       return existing._id;
     }
-    const batchId = await ctx.db.insert("owner_marketing_batches", { requestId, requestBody, changes, results: [], createdAt: Date.now(), status: "pending", cursor: 0, attempts: 0, generation: 0, supersededCount: 0 });
+    const batchId = await ctx.db.insert("owner_marketing_batches", { requestId, requestBody, changes, results: [], createdAt: Date.now(), status: "pending", reviewState: "unreviewed", cursor: 0, attempts: 0, generation: 0, supersededCount: 0 });
     await ctx.scheduler.runAfter(0, (internal as any).hygglo_products.__deliverOwnerMarketingBatch, { batchId });
     return batchId;
   },
@@ -897,6 +897,33 @@ export const ownerMarketingBatchStatus = query({
     await requireOwner(ctx, true);
     const batch = await ctx.db.query("owner_marketing_batches").withIndex("by_request", q => q.eq("requestId", requestId)).unique();
     return batch ? { requestId: batch.requestId, status: batch.status, total: batch.changes.length, saved: batch.results.length, processed: batch.cursor, superseded: batch.supersededCount, error: batch.error ?? null, errorKind: batch.errorKind ?? null } : null;
+  },
+});
+
+/** Recover outstanding requests after a browser session is lost. */
+export const outstandingOwnerMarketingBatches = query({
+  args: {},
+  handler: async (ctx) => {
+    await requireOwner(ctx, true);
+    const statuses = ["pending", "running", "needs_review", "superseded"] as const;
+    const groups = await Promise.all(statuses.map(status => ctx.db.query("owner_marketing_batches")
+      .withIndex("by_status_review_created", q => q.eq("status", status).eq("reviewState", "unreviewed"))
+      .order("desc").take(10)));
+    return groups.flat().sort((a, b) => b.createdAt - a.createdAt).slice(0, 10).map(batch => ({
+      requestId: batch.requestId, changes: batch.changes, status: batch.status, createdAt: batch.createdAt,
+      total: batch.changes.length, saved: batch.results.length,
+    }));
+  },
+});
+
+export const acknowledgeOwnerMarketingReview = mutation({
+  args: { requestId: v.string() },
+  handler: async (ctx, { requestId }) => {
+    await requireOwner(ctx, true);
+    const batch = await ctx.db.query("owner_marketing_batches").withIndex("by_request", q => q.eq("requestId", requestId)).unique();
+    if (!batch || !(batch.status === "superseded" || (batch.status === "needs_review" && batch.errorKind === "conflict"))) return false;
+    await ctx.db.patch(batch._id, { reviewState: "reviewed" });
+    return true;
   },
 });
 

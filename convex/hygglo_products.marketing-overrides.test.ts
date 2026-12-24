@@ -6,7 +6,7 @@ import { CATALOGUE_KEY } from "./lib/catalogue_read_cache";
 import { projectProduct } from "./lib/product_context";
 import { PRODUCT_READ_KEY, decodeProductRead } from "./lib/product_read_model";
 import { STOCK_INPUT_KEY } from "./lib/stock_input_cache";
-import { __saveMarketingOverrides, __saveStorefrontMarketing, __startOwnerMarketingBatch, __claimOwnerMarketingBatch, __prepareOwnerMarketingChunk, __finishOwnerMarketingChunk, __failOwnerMarketingChunk, __expireOwnerMarketingBatch, __deliverOwnerMarketingBatch, __pushOwnerMarketingChunk, __ownerMarketingBatch, __retryOwnerMarketingBatch, ownerMarketingBatchStatus, retryOwnerMarketingBatch, startOwnerMarketingBatch, adminMarketingListings, adminSaveMarketingTags } from "./hygglo_products";
+import { __saveMarketingOverrides, __saveStorefrontMarketing, __startOwnerMarketingBatch, __claimOwnerMarketingBatch, __prepareOwnerMarketingChunk, __finishOwnerMarketingChunk, __failOwnerMarketingChunk, __expireOwnerMarketingBatch, __deliverOwnerMarketingBatch, __pushOwnerMarketingChunk, __ownerMarketingBatch, __retryOwnerMarketingBatch, ownerMarketingBatchStatus, outstandingOwnerMarketingBatches, acknowledgeOwnerMarketingReview, retryOwnerMarketingBatch, startOwnerMarketingBatch, adminMarketingListings, adminSaveMarketingTags } from "./hygglo_products";
 
 const requestId = "78b1f7e0-6e74-4a2c-b463-6ec0110a76df";
 
@@ -48,6 +48,7 @@ function fixture(products = [listing("diogo", 1173859), listing("leo", 880001, {
           build(range);
           return q;
         },
+        order(_direction: string) { return q; },
         async collect() { return structuredClone(rows()); },
         async take(count: number) { return structuredClone(rows().slice(0, count)); },
         async first() { return structuredClone(rows()[0] ?? null); },
@@ -425,8 +426,24 @@ describe("Hygglo marketing-only overrides", () => {
     await expect((ownerMarketingBatchStatus as any)._handler(unauthorized, { requestId })).rejects.toThrow(/OWNER_AUTH_REQUIRED/);
     await expect((retryOwnerMarketingBatch as any)._handler(unauthorized, { requestId })).rejects.toThrow(/OWNER_AUTH_REQUIRED/);
     expect(unauthorized.runMutation).not.toHaveBeenCalled();
+    await expect((outstandingOwnerMarketingBatches as any)._handler(unauthorized, {})).rejects.toThrow(/OWNER_AUTH_REQUIRED/);
+    await expect((acknowledgeOwnerMarketingReview as any)._handler(unauthorized, { requestId })).rejects.toThrow(/OWNER_AUTH_REQUIRED/);
     const owner = { ...f.ctx, auth: { getUserIdentity: async () => ({ issuer: "urn:rental-manager:deployment-service", subject: "rental-manager-service" }) } };
     expect(await (ownerMarketingBatchStatus as any)._handler(owner, { requestId })).toEqual({ requestId, status: "pending", total: 1, saved: 1, processed: 0, superseded: 0, error: null, errorKind: null });
+  });
+  it("recovers outstanding requests and only acknowledges a terminal review", async () => {
+    const f = fixture([listing("dbcinema", 10)]);
+    await f.start({ requestId, changes: [{ productId: 10, marketingOnly: false, expectedUpdatedAt: 40 }] });
+    const owner = { ...f.ctx, auth: { getUserIdentity: async () => ({ issuer: "urn:rental-manager:deployment-service", subject: "rental-manager-service" }) } };
+    expect(await (outstandingOwnerMarketingBatches as any)._handler(owner, {})).toMatchObject([{ requestId, status: "pending", total: 1, saved: 0 }]);
+    expect(await (acknowledgeOwnerMarketingReview as any)._handler(owner, { requestId })).toBe(false);
+    const batch = f.tables.owner_marketing_batches[0];
+    batch.status = "needs_review"; batch.errorKind = "delivery";
+    expect(await (acknowledgeOwnerMarketingReview as any)._handler(owner, { requestId })).toBe(false);
+    batch.errorKind = "conflict";
+    expect(await (acknowledgeOwnerMarketingReview as any)._handler(owner, { requestId })).toBe(true);
+    expect(await (outstandingOwnerMarketingBatches as any)._handler(owner, {})).toEqual([]);
+    expect(batch.changes).toHaveLength(1);
   });
   it("accepts dbcinema, diogo and leo on the internal mutation only", () => {
     const field = (fn: unknown, name: string) => exportedArgs(fn).value[name].fieldType;

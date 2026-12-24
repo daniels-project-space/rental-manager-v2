@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { useAction, useConvexAuth, usePaginatedQuery, useQuery } from "convex/react";
+import { useAction, useConvexAuth, useMutation, usePaginatedQuery, useQuery } from "convex/react";
 import { api } from "../../../convex/_generated/api";
 import { StorefrontSubstitutionReview } from "./StorefrontSubstitutionReview";
 import { MARKETING_BATCH_RECOVERY_KEY, parseMarketingBatchRecovery, type MarketingBatchRequest } from "@/lib/marketingBatchRecovery";
@@ -63,6 +63,8 @@ function OwnerMarketingListingsPanel() {
   );
   const saveTags = useAction(api.hygglo_products.startOwnerMarketingBatch);
   const retryBatch = useAction(api.hygglo_products.retryOwnerMarketingBatch);
+  const acknowledgeReview = useMutation(api.hygglo_products.acknowledgeOwnerMarketingReview);
+  const outstanding = useQuery(api.hygglo_products.outstandingOwnerMarketingBatches, {});
   const batch = useQuery(api.hygglo_products.ownerMarketingBatchStatus, pending ? { requestId: pending.requestId } : "skip");
   const dirty = Object.keys(drafts).length;
   const visible = results.filter((item) =>
@@ -101,7 +103,7 @@ function OwnerMarketingListingsPanel() {
       marketingOnly: draft.marketingOnly,
       expectedUpdatedAt: draft.expectedUpdatedAt,
     }));
-    if (!changes.length || pending || pendingRef.current || savingRef.current || !recoveryReady || recoveryError) return;
+    if (!changes.length || pending || pendingRef.current || savingRef.current || !recoveryReady || outstanding === undefined || recoveryError) return;
     if (changes.length > 500) { setError("Save no more than 500 listings in one request."); return; }
     savingRef.current = true;
     try {
@@ -114,6 +116,29 @@ function OwnerMarketingListingsPanel() {
       await submit(request);
     } catch { setStorageIssue("The request could not be saved for recovery. Enable browser session storage before trying again."); }
     finally { savingRef.current = false; }
+  }
+
+  function recoverOutstanding(request: MarketingBatchRequest) {
+    if (pending || busy || recoveryError || !recoveryReady) return;
+    try {
+      const validated = parseMarketingBatchRecovery(JSON.stringify(request));
+      const serialized = JSON.stringify(validated);
+      sessionStorage.setItem(MARKETING_BATCH_RECOVERY_KEY, serialized);
+      if (sessionStorage.getItem(MARKETING_BATCH_RECOVERY_KEY) !== serialized) throw Error("Could not retain saved request.");
+      pendingRef.current = validated;
+      window.dispatchEvent(new Event(RECOVERY_EVENT));
+      setDrafts({});
+    } catch { setStorageIssue("The request could not be saved for recovery. Enable browser session storage before trying again."); }
+  }
+
+  async function finishReview(requestId: string) {
+    setBusy(true);
+    try {
+      if (!await acknowledgeReview({ requestId })) throw Error("The batch status changed.");
+      clearRecovery(requestId);
+      setMessage("Review the current listings and customer site before making another change.");
+    } catch { setError("The review could not be recorded. Check the current batch status and try again."); }
+    finally { setBusy(false); }
   }
 
   function toggle(productId: number, current: boolean, updatedAt: number) {
@@ -169,7 +194,7 @@ function OwnerMarketingListingsPanel() {
         <button
           data-testid="save-marketing-listing-tags"
           type="button"
-          disabled={!dirty || busy || !!pending || !recoveryReady || !!recoveryError}
+          disabled={!dirty || busy || !!pending || !recoveryReady || outstanding === undefined || !!recoveryError}
           onClick={save}
           className="rounded-lg bg-amber-200 px-4 py-2 text-sm font-semibold text-[#161412] transition hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-40"
         >
@@ -183,6 +208,12 @@ function OwnerMarketingListingsPanel() {
       {recoveryError && <div role="alert" className="rounded-lg border border-rose-400/20 bg-rose-400/[0.06] p-3 text-sm text-rose-200">
         <p>{recoveryError}</p><button type="button" disabled={busy} className="mt-2 underline" onClick={() => { try { clearRecovery(); } catch { setStorageIssue("Browser session storage is unavailable. Enable it before saving."); } }}>Clear unreadable recovery</button>
       </div>}
+      {!pending && outstanding && outstanding.length > 0 && <div className="rounded-lg border border-amber-300/20 bg-amber-300/[0.06] p-3 text-sm text-amber-100">
+        <p>Recent marketing requests still processing or needing review:</p>
+        {outstanding.map(item => <button key={item.requestId} type="button" disabled={busy || !recoveryReady || !!recoveryError} className="mt-2 block text-left underline" onClick={() => recoverOutstanding({ requestId: item.requestId, changes: item.changes })}>
+          {item.saved} of {item.total} saved · {item.status.replaceAll("_", " ")} · {new Date(item.createdAt).toLocaleString()}
+        </button>)}
+      </div>}
       {pending && <div data-testid="marketing-batch-recovery" role="status" className="rounded-lg border border-amber-300/20 bg-amber-300/[0.06] p-3 text-sm text-amber-100">
         {batch === undefined ? <p>Checking the saved request…</p> : batch === null ? <>
           <p>The save was not confirmed. Retrying uses the same request; it may already be processing.</p>
@@ -194,13 +225,15 @@ function OwnerMarketingListingsPanel() {
         </> : batch.status === "needs_review" && batch.errorKind === "conflict" ? <>
           <p>{batch.saved} of {batch.total} listings were saved; {batch.total - batch.saved} remain unsaved because a listing changed or disappeared. Review and reselect the remaining listings.</p>
           <details className="mt-2"><summary>View remaining listing IDs</summary><p className="mt-1 break-words">{pending.changes.slice(batch.saved).map(change => change.productId).join(", ")}</p></details>
-          <button type="button" disabled={busy} className="mt-2 underline" onClick={() => { try { clearRecovery(pending.requestId); setMessage("Review and reselect the remaining listings before saving again."); } catch { setError("Saved recovery information could not be cleared."); } }}>Review current listings</button>
+          <button type="button" disabled={busy} className="mt-2 underline" onClick={() => { try { clearRecovery(pending.requestId); setMessage("Review the current listings; this request remains available until marked reviewed."); } catch { setError("Saved recovery information could not be cleared."); } }}>Review current listings</button>
+          <button type="button" disabled={busy} className="ml-4 mt-2 underline" onClick={() => void finishReview(pending.requestId)}>Mark reviewed and close</button>
         </> : batch.status === "needs_review" ? <>
           <p>{batch.saved} of {batch.total} listings were saved; {batch.processed} were confirmed or reviewed. The batch could not be completed. Review the customer site before retrying.</p>
           <button type="button" disabled={busy} className="mt-2 underline" onClick={async () => { setBusy(true); try { const queued = await retryBatch({ requestId: pending.requestId }); setMessage(queued ? "Customer-site retry queued." : "The batch status changed; review its current status."); } catch { setError("The retry could not be queued. Review the customer site."); } finally { setBusy(false); } }}>Retry customer-site update</button>
         </> : batch.status === "superseded" ? <>
           <p>Some listings changed after this request. Review their current state before relying on the customer site.</p>
-          <button type="button" disabled={busy} className="mt-2 underline" onClick={() => { try { clearRecovery(pending.requestId); setMessage("Review the current listings and customer site."); } catch { setError("Saved recovery information could not be cleared."); } }}>Review current listings</button>
+          <button type="button" disabled={busy} className="mt-2 underline" onClick={() => { try { clearRecovery(pending.requestId); setMessage("Review the current listings; this request remains available until marked reviewed."); } catch { setError("Saved recovery information could not be cleared."); } }}>Review current listings</button>
+          <button type="button" disabled={busy} className="ml-4 mt-2 underline" onClick={() => void finishReview(pending.requestId)}>Mark reviewed and close</button>
         </> : <p>Saving {batch.saved} of {batch.total} listings; {batch.processed} confirmed or reviewed on the customer site.</p>}
       </div>}
       {status === "LoadingFirstPage" && <p className="py-8 text-center text-sm text-white/45">Loading imported listings…</p>}

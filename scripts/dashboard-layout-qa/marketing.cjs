@@ -47,6 +47,11 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     await browser.evaluate(`document.querySelector('[data-marketing-listing="10"]').click()`);
     await clickText("Save 1 change");
     await until(`document.body.textContent.includes('confirmed or reviewed on the customer site')`);
+    await browser.evaluate(`sessionStorage.removeItem('rmv2:marketing-batch:v1')`);
+    await browser.cmd("Page.reload");
+    await until(`document.body.textContent.includes('Recent marketing requests still processing or needing review')`);
+    await browser.evaluate(`([...document.querySelectorAll('button')].find(item => item.textContent.trim().startsWith('0 of 1 saved'))).click()`);
+    await until(`document.body.textContent.includes('confirmed or reviewed on the customer site')`);
     await browser.evaluate(`window.__marketingQa.setStatus('needs_review')`);
     await until(`document.body.textContent.includes('Retry customer-site update')`);
     for (const width of [320, 390, 1280]) {
@@ -65,6 +70,11 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     await until(`document.body.textContent.includes('Some listings changed after this request')`);
     await clickText("Review current listings");
     await until(`!document.querySelector('[data-testid="marketing-batch-recovery"]')`);
+    await until(`document.body.textContent.includes('Recent marketing requests still processing or needing review')`);
+    await browser.evaluate(`([...document.querySelectorAll('button')].find(item => item.textContent.trim().startsWith('0 of 1 saved'))).click()`);
+    await until(`document.body.textContent.includes('Mark reviewed and close')`);
+    await clickText("Mark reviewed and close");
+    await until(`!document.querySelector('[data-testid="marketing-batch-recovery"]') && !document.body.textContent.includes('Recent marketing requests still processing or needing review')`);
 
     await browser.evaluate(`sessionStorage.clear()`);
     await browser.cmd("Page.reload");

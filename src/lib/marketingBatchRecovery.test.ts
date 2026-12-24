@@ -8,6 +8,10 @@ describe("marketing batch recovery", () => {
   it("round-trips an exact approved request", () => {
     expect(parseMarketingBatchRecovery(JSON.stringify({ requestId, changes: [change] }))).toEqual({ requestId, changes: [change] });
   });
+  it("recovers an older automatic-mode request without inventing a version", () => {
+    const automatic = { productId: 10, marketingOnly: null };
+    expect(parseMarketingBatchRecovery(JSON.stringify({ requestId, changes: [automatic] }))).toEqual({ requestId, changes: [automatic] });
+  });
   it.each([
     "not json", JSON.stringify({ requestId: "bad", changes: [change] }),
     JSON.stringify({ requestId, changes: [change, change] }),
