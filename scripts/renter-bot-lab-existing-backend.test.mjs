@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import { verifyExistingLabBackend } from "./renter-bot-lab-existing-backend.mjs";
+
+const revision = "a".repeat(64);
+const secret = "fixture-lab-secret";
+const config = {
+  RENTER_BOT_LAB_DEPLOYMENT: "hosted", RENTER_BOT_LAB_LIVE_CHAT_AUTHORIZED: "false",
+  RENTER_BOT_LAB_CONVEX_URL: "https://clean-bulldog-494.convex.cloud",
+  NEXT_PUBLIC_RENTER_BOT_LAB_CONVEX_URL: "https://clean-bulldog-494.convex.cloud",
+  RENTER_BOT_LAB_CONVEX_DEPLOY_KEY: "dev:clean-bulldog-494|fixture", RENTER_BOT_LAB_API_SECRET: secret,
+  VERCEL_PROJECT_PRODUCTION_URL: "rental-manager-v2-nu.vercel.app",
+};
+const good = { status: "success", value: { ready: true, chat_action_registered: true, backend_source_revision: revision, api_contract_version: "lab-v1", draft_api_contract_version: "lab-v1", draft_api_source_revision: "current" } };
+const options = response => ({ fingerprint: () => revision, request: async () => Response.json(response) });
+
+test("accepts the exact existing backend using the candidate secret's marker", async () => {
+  let call;
+  await verifyExistingLabBackend(config, { fingerprint: () => revision, request: async (url, init) => { call = { url, init }; return Response.json(good); } });
+  assert.equal(String(call.url), "https://clean-bulldog-494.convex.cloud/api/action");
+  const body = JSON.parse(call.init.body);
+  assert.equal(body.path, "renter_bot_lab_status:checkDraftAuth");
+  assert.equal(body.args.expectedMarker, "lab-auth-v1:" + createHash("sha256").update(secret).digest("hex"));
+  assert.equal(call.init.method, "POST");
+  assert.equal(call.init.redirect, "error");
+  await verifyExistingLabBackend({ ...config, RENTER_BOT_LAB_CONVEX_URL: config.RENTER_BOT_LAB_CONVEX_URL + "/" }, options(good));
+});
+
+test("rejects stale backend, unready service, and incompatible draft contract", async () => {
+  for (const change of [{ backend_source_revision: "b".repeat(64) }, { ready: false }, { chat_action_registered: false }, { draft_api_contract_version: "different" }, { draft_api_source_revision: null }]) {
+    await assert.rejects(verifyExistingLabBackend(config, options({ ...good, value: { ...good.value, ...change } })));
+  }
+});
+
+test("fails closed on transport, invalid response, wrong target, and disabled safety rails", async () => {
+  await assert.rejects(verifyExistingLabBackend(config, { fingerprint: () => revision, request: async () => { throw Error("fixture"); } }));
+  await assert.rejects(verifyExistingLabBackend(config, options({ status: "error" })));
+  for (const change of [{ RENTER_BOT_LAB_CONVEX_URL: "https://other.convex.cloud" }, { NEXT_PUBLIC_RENTER_BOT_LAB_CONVEX_URL: "https://other.convex.cloud" }, { RENTER_BOT_LAB_CONVEX_URL: "https://clean-bulldog-494.convex.cloud/other" }, { RENTER_BOT_LAB_LIVE_CHAT_AUTHORIZED: "true" }, { RENTER_BOT_LAB_CONVEX_DEPLOY_KEY: "dev:other|fixture" }, { RENTER_BOT_LAB_API_SECRET: "" }]) {
+    await assert.rejects(verifyExistingLabBackend({ ...config, ...change }, options(good)));
+  }
+  await assert.rejects(verifyExistingLabBackend(config, { fingerprint: () => null, request: async () => Response.json(good) }));
+});

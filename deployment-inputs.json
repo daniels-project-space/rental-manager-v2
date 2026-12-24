@@ -118,6 +118,7 @@
       "scripts/deployment-impact.mjs",
       "scripts/installed-tool.mjs",
       "scripts/renter-bot-lab-api-base.mjs",
+      "scripts/renter-bot-lab-existing-backend.mjs",
       "src/app/api/auth/[...all]/route.ts",
       "src/app/api/brand-control/route.ts",
       "src/app/api/chat/route.ts",
