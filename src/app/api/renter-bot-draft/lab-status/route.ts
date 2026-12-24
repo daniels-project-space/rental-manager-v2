@@ -1,7 +1,5 @@
 import { ensureLabBackendGenerationReady, renterBotLabStatusFromEnv } from "@/lib/renter-bot-lab-readiness";
 
-export { labGenerationStatusFromProbe, renterBotLabStatusFromEnv } from "@/lib/renter-bot-lab-readiness";
-
 const noStoreHeaders = { "Cache-Control": "no-store", "Content-Type": "application/json; charset=utf-8" };
 
 export async function GET() {

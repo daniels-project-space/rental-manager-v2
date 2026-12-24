@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { GET, labGenerationStatusFromProbe, renterBotLabStatusFromEnv } from "./route";
+import { GET } from "./route";
 import { renterBotLabBackendSourceRevision } from "@/lib/renter-bot-lab-source";
-import { ensureLabBackendGenerationReady } from "@/lib/renter-bot-lab-readiness";
+import { ensureLabBackendGenerationReady, labGenerationStatusFromProbe, renterBotLabStatusFromEnv } from "@/lib/renter-bot-lab-readiness";
 import { RENTER_BOT_LAB_API_CONTRACT_VERSION } from "../../../../../convex/lib/renter_bot_lab_contract";
 
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
