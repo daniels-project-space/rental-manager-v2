@@ -8,6 +8,8 @@ export type CustodyEndpoint = {
   status: string;
   orderStep: string | null;
   obsolete: boolean;
+  /** Monotonic source lifecycle revision; must advance on revocation or relevant source changes. */
+  sourceEpoch: number;
   start: number;
   end: number;
   items: Array<{ itemId: string; quantity: number }>;
@@ -20,13 +22,14 @@ const MAX_ENDPOINTS = 64;
 function normalized(value: CustodyEndpoint): string | null {
   if (!value || [value.reservationId, value.account, value.orderId, value.renterId].some((id) => typeof id !== "string" || !id.trim()) ||
       typeof value.status !== "string" || !(value.orderStep === null || typeof value.orderStep === "string") || typeof value.obsolete !== "boolean" ||
+      !Number.isSafeInteger(value.sourceEpoch) || value.sourceEpoch < 0 ||
       !Number.isSafeInteger(value.start) || !Number.isSafeInteger(value.end) || value.end <= value.start ||
       !Array.isArray(value.items) || value.items.length === 0 || value.items.length > 200) return null;
   if (value.items.some((item) => !item || typeof item.itemId !== "string" || !item.itemId.trim() ||
       !Number.isSafeInteger(item.quantity) || item.quantity < 1)) return null;
   const items = value.items.map(({ itemId, quantity }) => ({ itemId, quantity })).sort((a, b) => a.itemId.localeCompare(b.itemId));
   if (items.some((item, index) => index > 0 && items[index - 1].itemId === item.itemId)) return null;
-  return JSON.stringify([value.reservationId, value.account, value.orderId, value.renterId, value.status, value.orderStep, value.obsolete, value.start, value.end, items]);
+  return JSON.stringify([value.reservationId, value.account, value.orderId, value.renterId, value.sourceEpoch, value.start, value.end, items]);
 }
 
 function eligible(value: CustodyEndpoint): boolean {
@@ -53,7 +56,7 @@ export function verifiedCustodyGroups(current: readonly CustodyEndpoint[], edges
     if (!edge || !edge.from || !edge.to || typeof edge.from.reservationId !== "string" || typeof edge.to.reservationId !== "string") return false;
     const { from, to } = edge;
     const left = rows.get(from.reservationId), right = rows.get(to.reservationId);
-    return !!left && !!right && eligible(left) && eligible(right) && from.reservationId !== to.reservationId &&
+    return !!left && !!right && eligible(from) && eligible(to) && eligible(left) && eligible(right) && from.reservationId !== to.reservationId &&
       normalized(from) === normalized(left) && normalized(to) === normalized(right) &&
       left.account === right.account && left.renterId === right.renterId && left.orderId !== right.orderId &&
       (left.start < right.start || left.start === right.start && left.reservationId < right.reservationId) && sameKit(left, right);

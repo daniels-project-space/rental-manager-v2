@@ -3,7 +3,7 @@ import { verifiedCustodyGroups, type CustodyEdge, type CustodyEndpoint } from ".
 
 const endpoint = (id: string, start: number): CustodyEndpoint => ({
   reservationId: id, orderId: `order-${id}`, account: "account-a", renterId: "renter-a",
-  status: "confirmed", orderStep: "DELIVERED", obsolete: false,
+  status: "confirmed", orderStep: "DELIVERED", obsolete: false, sourceEpoch: 0,
   start, end: start + 20, items: [{ itemId: "camera", quantity: 2 }, { itemId: "lens", quantity: 1 }],
 });
 const a = endpoint("a", 10), b = endpoint("b", 20), c = endpoint("c", 30);
@@ -29,6 +29,7 @@ describe("owner-attested custody proof", () => {
       { ...b, status: "cancelled" },
       { ...b, orderStep: "REVIEWED" },
       { ...b, obsolete: true },
+      { ...b, sourceEpoch: 1 },
       { ...b, end: b.end + 1 },
       { ...b, items: [{ itemId: "camera", quantity: 3 }, { itemId: "lens", quantity: 1 }] },
     ]) expect(verifiedCustodyGroups([a, changed, c], [ab, bc]).size).toBe(0);
@@ -36,6 +37,15 @@ describe("owner-attested custody proof", () => {
     const remaining = verifiedCustodyGroups([changedA, b, c], [ab, bc]);
     expect(remaining.has("a")).toBe(false);
     expect(remaining.get("b")).toBe(remaining.get("c"));
+  });
+
+  it("preserves an unchanged active transition but never revives a revoked epoch", () => {
+    const ongoing = { ...b, status: "ongoing" };
+    const groups = verifiedCustodyGroups([a, ongoing], [ab]);
+    expect(groups.has("a")).toBe(true);
+    expect(groups.get("a")).toBe(groups.get("b"));
+    const reactivated = { ...b, sourceEpoch: 1 };
+    expect(verifiedCustodyGroups([a, reactivated], [ab]).size).toBe(0);
   });
 
   it("never infers a link from matching names or equipment, and rejects ambiguous branches", () => {
