@@ -10,8 +10,7 @@ export async function verifyExistingLabBackend(env, { fingerprint = renterBotLab
     try { const url = new URL(value?.trim()); return url.origin === expectedOrigin && !url.username && !url.password && url.pathname === "/" && !url.search && !url.hash; }
     catch { return false; }
   };
-  if (!isExpectedOrigin(env.RENTER_BOT_LAB_CONVEX_URL) || !isExpectedOrigin(env.NEXT_PUBLIC_RENTER_BOT_LAB_CONVEX_URL) ||
-      !/^dev:clean-bulldog-494\|\S+$/.test(env.RENTER_BOT_LAB_CONVEX_DEPLOY_KEY?.trim() ?? "")) throw Error("Production Lab target or deployment key scope is invalid");
+  if (!isExpectedOrigin(env.RENTER_BOT_LAB_CONVEX_URL) || !isExpectedOrigin(env.NEXT_PUBLIC_RENTER_BOT_LAB_CONVEX_URL)) throw Error("Production Lab target is invalid");
   const runtime = hostedRenterBotLabRuntimeConfig(env);
   const revision = fingerprint();
   if (!revision || !/^[a-f0-9]{64}$/.test(revision)) throw Error("Cannot fingerprint the candidate Lab backend");

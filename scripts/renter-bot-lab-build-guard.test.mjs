@@ -20,6 +20,7 @@ function fixture() {
   }
   const log = path.join(dir, "calls.jsonl");
   const env = { PATH: process.env.PATH, HOME: dir, NODE_OPTIONS: "--import " + path.join(dir, "mock-fetch.mjs"), VERCEL_ENV: "production", VERCEL_PROJECT_PRODUCTION_URL: "rental-manager-v2-nu.vercel.app", RENTER_BOT_LAB_DEPLOYMENT: "hosted", RENTER_BOT_LAB_LIVE_CHAT_AUTHORIZED: "false", RENTER_BOT_LAB_CONVEX_URL: "https://clean-bulldog-494.convex.cloud", NEXT_PUBLIC_RENTER_BOT_LAB_CONVEX_URL: "https://clean-bulldog-494.convex.cloud", RENTER_BOT_LAB_CONVEX_DEPLOY_KEY: "dev:clean-bulldog-494|fixture", RENTER_BOT_LAB_API_SECRET: "fixture", DBCINEMA_CONVEX_URL: "https://zany-wolf-18.convex.cloud", DBCINEMA_ADMIN_TOKEN: "fixture", LAB_TEST_LOG: log };
+  delete env.RENTER_BOT_LAB_CONVEX_DEPLOY_KEY;
   return { dir, run: extra => spawnSync(process.execPath, ["scripts/build-with-convex.mjs"], { cwd: dir, env: { ...env, ...extra }, encoding: "utf8" }), calls: () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(JSON.parse) : [], qualifyBridge: () => {
     const result = spawnSync(process.execPath, ["--input-type=module", "-e", "import { renterBotLabBackendSourceFingerprint as f } from './src/lib/renter-bot-lab-backend-revision.mjs'; console.log(f())"], { cwd: dir, encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr); const target = result.stdout.trim();

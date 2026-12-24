@@ -3,7 +3,7 @@
 // review and exact-snapshot rollout qualification.
 export const ALLOWED_LAB_BRIDGE = Object.freeze({
   previous: "402cb13a13479e43aa235e4503d697d9cf6b2ec7719f6fbd49c3225c1530f372",
-  target: "871a59baa68bf2eea0e2422990b0987b7e1b4723a394fb81ced661ce5646c591",
+  target: "4414ba18c9f45c0e00ce7b237bc9037490276aa58a1087b749e6f20f2f12ea0e",
 });
 
 /**

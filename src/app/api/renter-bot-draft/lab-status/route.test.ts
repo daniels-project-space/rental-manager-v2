@@ -88,6 +88,17 @@ describe("Renter Bot Lab status", () => {
     });
   });
 
+  it("can check the exact isolated Lab without an administrative deploy key", async () => {
+    const env = { ...validEnv, VERCEL_GIT_COMMIT_SHA: "7".repeat(40), RENTER_BOT_LAB_CONVEX_DEPLOY_KEY: undefined };
+    expect(renterBotLabStatusFromEnv(env)).toMatchObject({ deployment: "hosted", live_chat_authorized: false });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "success", value: { ready: true, chat_action_registered: true, api_contract_version: RENTER_BOT_LAB_API_CONTRACT_VERSION, backend_source_revision: renterBotLabBackendSourceRevision(env), draft_api_contract_version: RENTER_BOT_LAB_API_CONTRACT_VERSION, draft_api_source_revision: env.VERCEL_GIT_COMMIT_SHA } })));
+    expect((await ensureLabBackendGenerationReady(env)).generation_ready).toBe(true);
+    expect(renterBotLabStatusFromEnv({ ...env, RENTER_BOT_LAB_CONVEX_URL: "https://other.convex.cloud", NEXT_PUBLIC_RENTER_BOT_LAB_CONVEX_URL: "https://other.convex.cloud" })).toBeNull();
+    const wrongPort = { ...env, RENTER_BOT_LAB_CONVEX_URL: "https://clean-bulldog-494.convex.cloud:444", NEXT_PUBLIC_RENTER_BOT_LAB_CONVEX_URL: "https://clean-bulldog-494.convex.cloud:444" };
+    expect(renterBotLabStatusFromEnv(wrongPort)).toBeNull();
+    expect((await ensureLabBackendGenerationReady(wrongPort)).generation_ready).toBe(false);
+  });
+
   it("labels local development as unpinned instead of implying a tested commit", () => {
     expect(renterBotLabStatusFromEnv({ ...validEnv, NODE_ENV: "development", VERCEL_GIT_COMMIT_SHA: undefined }))
       .toMatchObject({ source_revision: "local-development-unpinned" });

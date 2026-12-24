@@ -28,6 +28,10 @@ test("accepts the exact existing backend using the candidate secret's marker", a
   await verifyExistingLabBackend({ ...config, RENTER_BOT_LAB_CONVEX_URL: config.RENTER_BOT_LAB_CONVEX_URL + "/" }, options(good));
 });
 
+test("verifies the isolated Lab without needing a deploy key", async () => {
+  await verifyExistingLabBackend({ ...config, RENTER_BOT_LAB_CONVEX_DEPLOY_KEY: undefined }, options(good));
+});
+
 test("rejects stale backend, unready service, and incompatible draft contract", async () => {
   for (const change of [{ backend_source_revision: "b".repeat(64) }, { ready: false }, { chat_action_registered: false }, { draft_api_contract_version: "different" }, { draft_api_source_revision: null }]) {
     await assert.rejects(verifyExistingLabBackend(config, options({ ...good, value: { ...good.value, ...change } })));
@@ -53,7 +57,7 @@ test("does not accept an unreviewed backend pair just because the environment pi
 test("fails closed on transport, invalid response, wrong target, and disabled safety rails", async () => {
   await assert.rejects(verifyExistingLabBackend(config, { fingerprint: () => revision, request: async () => { throw Error("fixture"); } }));
   await assert.rejects(verifyExistingLabBackend(config, options({ status: "error" })));
-  for (const change of [{ RENTER_BOT_LAB_CONVEX_URL: "https://other.convex.cloud" }, { NEXT_PUBLIC_RENTER_BOT_LAB_CONVEX_URL: "https://other.convex.cloud" }, { RENTER_BOT_LAB_CONVEX_URL: "https://clean-bulldog-494.convex.cloud/other" }, { RENTER_BOT_LAB_LIVE_CHAT_AUTHORIZED: "true" }, { RENTER_BOT_LAB_CONVEX_DEPLOY_KEY: "dev:other|fixture" }, { RENTER_BOT_LAB_API_SECRET: "" }]) {
+  for (const change of [{ RENTER_BOT_LAB_CONVEX_URL: "https://other.convex.cloud" }, { NEXT_PUBLIC_RENTER_BOT_LAB_CONVEX_URL: "https://other.convex.cloud" }, { RENTER_BOT_LAB_CONVEX_URL: "https://clean-bulldog-494.convex.cloud/other" }, { RENTER_BOT_LAB_LIVE_CHAT_AUTHORIZED: "true" }, { RENTER_BOT_LAB_API_SECRET: "" }]) {
     await assert.rejects(verifyExistingLabBackend({ ...config, ...change }, options(good)));
   }
   await assert.rejects(verifyExistingLabBackend(config, { fingerprint: () => null, request: async () => Response.json(good) }));

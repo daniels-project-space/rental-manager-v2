@@ -152,7 +152,7 @@ export function renterBotLabStatusFromEnv(env: LabStatusEnvironment) {
   if (env.RENTER_BOT_LAB_DEPLOYMENT !== "hosted") return null;
   const labUrl = isolatedCloudLabUrl(env.RENTER_BOT_LAB_CONVEX_URL);
   const browserUrl = isolatedCloudLabUrl(env.NEXT_PUBLIC_RENTER_BOT_LAB_CONVEX_URL);
-  if (!labUrl || !browserUrl || labUrl !== browserUrl || !env.RENTER_BOT_LAB_CONVEX_DEPLOY_KEY?.trim() ||
+  if (!labUrl || !browserUrl || labUrl !== browserUrl || labUrl !== LAB_BACKEND_ORIGIN ||
       !env.RENTER_BOT_LAB_API_SECRET?.trim()) return null;
   const backendId = new URL(labUrl).hostname;
   return { deployment: "hosted" as const, live_chat_authorized: false as const,
@@ -160,7 +160,7 @@ export function renterBotLabStatusFromEnv(env: LabStatusEnvironment) {
     source_revision: renterBotLabSourceRevision(env), lab_backend_id: backendId, model_id: RENTER_BOT_MODEL_ID };
 }
 
-const LAB_BACKEND_HOST = "clean-bulldog-494.convex.cloud";
+const LAB_BACKEND_ORIGIN = "https://clean-bulldog-494.convex.cloud";
 let cachedGenerationReady: { key: string; until: number; value: LabGenerationStatus } | undefined;
 const generationReadyChecks = new Map<string, Promise<LabGenerationStatus>>();
 
@@ -169,11 +169,10 @@ export async function ensureLabBackendGenerationReady(env: LabStatusEnvironment 
   const labUrl = localMode
     ? isolatedLocalLabUrl(env.RENTER_BOT_LAB_CONVEX_URL, env)
     : isolatedCloudLabUrl(env.RENTER_BOT_LAB_CONVEX_URL);
-  const deployKey = env.RENTER_BOT_LAB_CONVEX_DEPLOY_KEY?.trim();
   const labApiSecret = env.RENTER_BOT_LAB_API_SECRET?.trim();
   const validBackend = localMode
     ? !!labUrl
-    : !!labUrl && !!deployKey && new URL(labUrl).hostname === LAB_BACKEND_HOST;
+    : labUrl === LAB_BACKEND_ORIGIN;
   if (!labUrl || !validBackend || !labApiSecret) {
     return labGenerationStatusFromProbe({ status: "unavailable" }, env);
   }
