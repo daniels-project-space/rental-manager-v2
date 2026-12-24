@@ -5,6 +5,7 @@ const fs = require("node:fs"),
   http = require("node:http"),
   { spawn } = require("node:child_process"),
   { createRequire } = require("node:module");
+const { waitForChromePort } = require("./chrome-readiness.cjs");
 const repo = path.resolve(__dirname, "../.."),
   work = fs.mkdtempSync(path.join(os.tmpdir(), "dashboard-layout-qa-")),
   publicDir = path.join(work, "public");
@@ -14,7 +15,6 @@ const substitution = process.env.RM_QA_SUBSTITUTION === "1";
 const marketing = process.env.RM_QA_MARKETING === "1";
 const fixture = marketing ? "marketing" : substitution ? "substitution" : process.env.RM_QA_FULL_PAGE ? "full-page" : "harness";
 fs.mkdirSync(output, { recursive: true });
-const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const child = (file, args, options = {}) =>
   new Promise((resolve, reject) => {
     const p = spawn(file, args, { stdio: "inherit", ...options });
@@ -126,15 +126,16 @@ let browser, server;
       "--remote-debugging-port=0",
       "about:blank",
     ],
-    { stdio: "ignore" },
+    { stdio: ["ignore", "ignore", "pipe"] },
   );
-  const active = profile + "/DevToolsActivePort";
-  for (let attempt = 0; attempt < 100 && !fs.existsSync(active); attempt++)
-    await pause(100);
-  if (!fs.existsSync(active)) throw Error("Temporary Chrome did not start.");
-  const port = Number(fs.readFileSync(active, "utf8").split("\n")[0]);
-  if (!Number.isSafeInteger(port) || port < 1)
-    throw Error("Invalid private Chrome port");
+  let spawnError = null;
+  const diagnosticKinds = new Set();
+  browser.stderr.on("data", chunk => {
+    const message = String(chunk);
+    for (const [pattern, name] of [[/no usable sandbox/i, "sandbox"], [/failed to move to new namespace/i, "namespace"], [/address already in use/i, "port in use"], [/cannot open display/i, "display"], [/crashpad/i, "crashpad"]]) if (pattern.test(message)) diagnosticKinds.add(name);
+  });
+  browser.on("error", error => { spawnError = error.code ?? "unknown"; });
+  const port = await waitForChromePort({ profile, child: browser, launchError: () => spawnError, diagnostics: () => diagnosticKinds.size ? `; diagnostics: ${[...diagnosticKinds].join(", ")}` : "" });
   const env = {
     ...process.env,
     DBC_CDP_URL: `http://127.0.0.1:${port}`,

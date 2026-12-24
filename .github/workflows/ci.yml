@@ -77,7 +77,9 @@ jobs:
             echo "no test script — skipping"
           fi
       - name: Test marketing batch recovery in an isolated browser
-        run: sudo -E env PATH="$PATH" unshare -n sh -c 'ip link set lo up && RM_QA_MARKETING=1 node scripts/dashboard-layout-qa/run.cjs'
+        run: |
+          node --test scripts/dashboard-layout-qa/chrome-readiness.test.cjs
+          sudo -E env PATH="$PATH" unshare -n sh -c 'ip link set lo up && RM_QA_MARKETING=1 node scripts/dashboard-layout-qa/run.cjs'
       - name: Guard London booking-time transcripts
         run: node scripts/check-booking-time-extractors.mjs
       - name: Verify the private main-branch backend credential
