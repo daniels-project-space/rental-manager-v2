@@ -277,7 +277,11 @@ export async function loadStockSources(ctx: QueryCtx, window?: StockDateWindow):
   // reservation before the source-qualified exclusion can inspect it.
   const byAccount = new Map<string, Doc<"reservations">[]>();
   for (const row of [...confirmed,...ongoing,...websitePending.filter(r=>r.order_step==="VERIFIED")].filter(r=>!r.is_obsolete&&!r.hygglo_order_id?.startsWith("__probe__"))) {
-    const key = row.account_slug ? JSON.stringify(["account",row.account_slug]) : JSON.stringify(["row",row._id]);
+    // Keep website allocation copies until their window/quantity evidence is
+    // compared. A revenue-selected duplicate can hide a larger physical hold.
+    const key = row.account_slug === "dbcinema_web" && row.site_item_windows !== undefined
+      ? JSON.stringify(["row",row._id])
+      : row.account_slug ? JSON.stringify(["account",row.account_slug]) : JSON.stringify(["row",row._id]);
     const rows = byAccount.get(key) ?? [];
     rows.push(row);
     byAccount.set(key, rows);

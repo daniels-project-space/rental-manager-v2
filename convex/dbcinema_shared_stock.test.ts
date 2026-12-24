@@ -271,6 +271,23 @@ describe("Manager shared stock claim authority", () => {
     expect(await f.send({operation:"beginExecution",args:{id:"ambiguous-one",fingerprint:first.result.fingerprint,executionKey:"ambiguous-execution"}})).toMatchObject({status:"capacity_conflict"});
   });
 
+  it.each([1, 2])("retains website reservation copies before matching a claim (second quantity %s)", async secondQty => {
+    const f = fixture(), bookingId = "duplicate-mirror";
+    f.tables.items[0].qty = 2;
+    const paid = await f.send({ operation: "acquirePaidBooking", args: {
+      requestId: `booking_${bookingId}`, bookingId, bookingRevision: 1, verificationState: "pending",
+      paymentEvidence: { status: "succeeded", paymentIntentId: "pi_duplicate_test", paidAt: start - 1000 }, items: lines,
+    } });
+    const mirror = { status: "pending_review", account_slug: "dbcinema_web", hygglo_order_id: bookingId,
+      start_date: "2035-01-01", end_date: "2035-01-01", order_step: "VERIFIED" };
+    const window = { item_id: "camera", start, end: returnAt + 3600000, endExclusive: true, stockWindowVersion: 2, turnaroundBufferMinutes: 60 };
+    f.tables.reservations.push({ ...mirror, _id: "copy-one", _creationTime: 50, site_item_windows: [{...window,qty:1}] },
+      { ...mirror, _id: "copy-two", _creationTime: 51, site_item_windows: [{...window,qty:secondQty}] },
+      { _id: "other-booking", _creationTime: 52, status: "confirmed", account_slug: "other-provider", hygglo_order_id: "other-id",
+        start_date: "2035-01-01", end_date: "2035-01-01", resolved_items: [{ item_id: "camera", qty: 1 }] });
+    expect(await f.send({operation:"checkExecution",args:{id:`booking_${bookingId}`,fingerprint:paid.result.fingerprint,executionKey:`booking_execution_${bookingId}`}})).toMatchObject({status:"capacity_conflict"});
+  });
+
   it("validates every claim revision before releasing any booking claim", async () => {
     const f = fixture();
     const later = [{ ...lines[0], start: start + 5 * 86400000, returnAt: returnAt + 5 * 86400000 }];
