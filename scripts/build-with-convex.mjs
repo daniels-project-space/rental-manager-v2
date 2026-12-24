@@ -2,6 +2,8 @@ import { spawnSync } from "node:child_process";
 import { BACKEND_URL, sourceCommit, runInstalledTool } from "./backend-publisher.mjs";
 import { syncRenterBotLabBackendRevision } from "../src/lib/renter-bot-lab-backend-revision.mjs";
 import { hostedRenterBotLabRuntimeConfig } from "./renter-bot-lab-api-base.mjs";
+import { assertPreviouslyReconciledLabPolicy } from "./renter-bot-lab-policy-guard.mjs";
+import { preflightLabPolicy } from "./renter-bot-lab-policy-preflight.mjs";
 
 // Preview builds and the hosted Lab release build the website without
 // publishing functions to the live rental backend.
@@ -11,6 +13,10 @@ const labLiveChatAuthorized = process.env.RENTER_BOT_LAB_LIVE_CHAT_AUTHORIZED;
 if (production && (labDeployment !== "hosted" || labLiveChatAuthorized !== "false")) {
   throw new Error("Production release requires the hosted isolated Lab with real renter messaging disabled.");
 }
+// Never silently replay an owner policy migration during an unrelated build.
+// An updated policy must be reviewed and applied explicitly before its source
+// baseline can be advanced.
+if (production) assertPreviouslyReconciledLabPolicy();
 const fingerprint = spawnSync(process.execPath, ["scripts/check-shared-stock-implementation.mjs"], { stdio: "inherit" });
 if (fingerprint.error) throw fingerprint.error;
 if (fingerprint.status !== 0) process.exit(fingerprint.status ?? 1);
@@ -71,6 +77,7 @@ if (production) {
   const labEnv = { ...process.env, CONVEX_DEPLOY_KEY: labDeployKey };
   delete labEnv.CONVEX_DEPLOYMENT;
   const labRuntimeConfig = hostedRenterBotLabRuntimeConfig(process.env);
+  preflightLabPolicy(labEnv);
   // Stamp the exact Convex source snapshot that is about to be published to
   // the isolated Lab backend so the page can reject stale backend code.
   syncRenterBotLabBackendRevision(process.cwd());
@@ -80,7 +87,7 @@ if (production) {
   }
   console.log("Synchronized isolated Lab mode, disabled-send guard, API endpoint, and auth config.");
   await runInstalledTool("convex", ["deploy", "--typecheck", "disable", "--codegen", "disable", "--message", `Renter Bot Lab ${sourceCommit()}`], labEnv);
-  // Reconcile legacy-imported policy rows after deploying the function code.
-  // This mutation is guarded inside Convex and can target only the isolated Lab.
-  await runInstalledTool("convex", ["run", "renter_bot_lab_actions:seedLabLocationPolicy"], labEnv);
+  // Verify the existing Lab policy without overwriting owner-edited records.
+  // A missing or disabled required record stops the website release for review.
+  await runInstalledTool("convex", ["run", "renter_bot_seed:verifyLabLocationPolicy"], labEnv);
 }

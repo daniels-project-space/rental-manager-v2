@@ -238,6 +238,7 @@ export default defineConfig({
       "convex/renter_bot_lab_order.test.ts",
       "convex/renter_bot_lab_order.atomic.test.ts",
       "convex/renter_bot_lab_local_setup.test.ts",
+      "convex/renter_bot_seed.policy-verification.test.ts",
       "convex/renter_bot_harness.multi_turn.test.ts",
       "convex/renter_bot_lab_replacement_candidate.test.ts",
       "convex/lib/lab_followup_policy.test.ts",

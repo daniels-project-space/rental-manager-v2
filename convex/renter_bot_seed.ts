@@ -11,10 +11,35 @@
  * `memories` tables. Never touches reservations / hygglo_messages /
  * any Hygglo write API.
  */
-import { internalMutation } from "./_generated/server";
+import { internalMutation, internalQuery } from "./_generated/server";
 import { v } from "convex/values";
 import { RENTER_BOT_RULES_V1 } from "./seed/renter_bot_rules";
 import { RENTER_BOT_MEMORIES_V1 } from "./seed/renter_bot_memories";
+import { LAB_POLICY_RULES, LAB_POLICY_MEMORIES, assertLabPolicyRecords } from "../src/lib/renter-bot-lab-policy-criteria.mjs";
+
+const LOCATION_RULE_KINDS = new Set(LAB_POLICY_RULES.map(row => row.name));
+const LOCATION_MEMORY_TITLES = new Set(LAB_POLICY_MEMORIES.map(row => row.title));
+
+/** Fail a Lab release if required policy records are missing; never rewrite them. */
+export const verifyLabLocationPolicy = internalQuery({
+  args: {},
+  handler: async (ctx) => {
+    if (process.env.RENTER_BOT_LAB_SCENARIO_SEEDING !== "enabled") throw Error("Policy verification is available only on the isolated Lab backend");
+    const expectedRules = RENTER_BOT_RULES_V1.filter(row => LOCATION_RULE_KINDS.has(row.name));
+    const expectedMemories = RENTER_BOT_MEMORIES_V1.filter(row => LOCATION_MEMORY_TITLES.has(row.title));
+    if (expectedRules.length !== LOCATION_RULE_KINDS.size || expectedMemories.length !== LOCATION_MEMORY_TITLES.size ||
+        LAB_POLICY_RULES.some(seed => !expectedRules.some(row => row.category === seed.category && row.name === seed.name)) ||
+        LAB_POLICY_MEMORIES.some(seed => !expectedMemories.some(row => row.scope === seed.scope && row.title === seed.title))) throw Error("The approved Lab policy catalogue is incomplete or ambiguous");
+    const categories = [...new Set(LAB_POLICY_RULES.map(row => row.category))];
+    const scopes = [...new Set(LAB_POLICY_MEMORIES.map(row => row.scope))];
+    const ruleGroups = await Promise.all(categories.map(category => ctx.db.query("rules").withIndex("by_category", q => q.eq("category", category)).take(1001)));
+    const memoryGroups = await Promise.all(scopes.map(scope => ctx.db.query("memories").withIndex("by_scope", q => q.eq("scope", scope)).take(1001)));
+    if (ruleGroups.some(rows => rows.length > 1000) || memoryGroups.some(rows => rows.length > 1000)) throw Error("Lab policy verification exceeded its safe read bound");
+    const rules = ruleGroups.flat(), memories = memoryGroups.flat();
+    assertLabPolicyRecords(rules, memories);
+    return { ready: true, requiredRules: expectedRules.length, requiredMemories: expectedMemories.length };
+  },
+});
 
 export const seedRules = internalMutation({
   args: { dryRun: v.optional(v.boolean()) },
@@ -273,30 +298,13 @@ export const migrateLabLocationPolicy = internalMutation({
       throw new Error("Location-policy migration is available only on the isolated Renter Bot Lab backend");
     }
 
-    const locationRuleKinds = new Set([
-      "Arrival Reminder",
-      "Location Handling",
-      "Travel Distance Discount",
-      "Travel Discount Proactive",
-    ]);
-    const locationMemoryTitles = new Set([
-      "DANIEL RULE 7 — Discounts",
-      "Edge: Fake Location Handling",
-      "FAQ: Pickup Process",
-      "Template: DB Cinema Welcome Text",
-      "Template: DB Cinema Booking Confirmed Text",
-      "Template: Leo Adams Welcome Text",
-      "Template: Leo Adams Booking Confirmed Text",
-      "Template: DB Cinema Travel Discount",
-      "Template: DB Cinema Arrival Reminder",
-    ]);
     const now = Date.now();
     let rulesUpdated = 0;
     let memoriesUpdated = 0;
     let duplicateSeedMemoriesRemoved = 0;
 
     const rules = await ctx.db.query("rules").collect();
-    for (const seed of RENTER_BOT_RULES_V1.filter((row) => locationRuleKinds.has(row.name))) {
+    for (const seed of RENTER_BOT_RULES_V1.filter((row) => LOCATION_RULE_KINDS.has(row.name))) {
       const matches = rules.filter((row) => row.category === seed.category && row.rule_kind === seed.name && !row.account_id);
       if (matches.length) {
         for (const row of matches) {
@@ -320,7 +328,7 @@ export const migrateLabLocationPolicy = internalMutation({
     for (const seed of RENTER_BOT_MEMORIES_V1) {
       const matches = memories.filter((row) => row.scope === seed.scope && row.title === seed.title);
       const legacyMatches = matches.filter((row) => row.source !== "v1-port");
-      if (locationMemoryTitles.has(seed.title)) {
+      if (LOCATION_MEMORY_TITLES.has(seed.title)) {
         if (matches.length) {
           for (const row of matches) {
             await ctx.db.patch(row._id, {
