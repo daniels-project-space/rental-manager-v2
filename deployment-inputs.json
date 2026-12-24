@@ -113,6 +113,7 @@
       "scripts/backend-fingerprint.mjs",
       "scripts/backend-publisher.mjs",
       "scripts/build-with-convex.mjs",
+      "scripts/check-no-graphify-traces.mjs",
       "scripts/convex-temp.mjs",
       "scripts/deployment-fingerprint.mjs",
       "scripts/deployment-impact.mjs",

@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { BACKEND_URL, runInstalledTool } from "./backend-publisher.mjs";
 import { verifyExistingLabBackend } from "./renter-bot-lab-existing-backend.mjs";
+import { checkNoGraphifyTraces } from "./check-no-graphify-traces.mjs";
 
 // Preview builds and the hosted Lab release build the website without
 // publishing functions to the live rental backend.
@@ -35,3 +36,4 @@ if (production) {
   await verifyExistingLabBackend(process.env);
   console.log("Verified the existing isolated Lab backend without changing its code or policies.");
 }
+checkNoGraphifyTraces();

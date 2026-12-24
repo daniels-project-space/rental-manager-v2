@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
-const files = ["scripts/build-with-convex.mjs", "scripts/backend-publisher.mjs", "scripts/backend-fingerprint.mjs", "scripts/deployment-fingerprint.mjs", "scripts/deployment-impact.mjs", "scripts/convex-temp.mjs", "scripts/installed-tool.mjs", "scripts/renter-bot-lab-api-base.mjs", "scripts/renter-bot-lab-existing-backend.mjs", "scripts/renter-bot-lab-rollout.mjs", "src/lib/renter-bot-lab-backend-revision.mjs"];
+const files = ["scripts/build-with-convex.mjs", "scripts/backend-publisher.mjs", "scripts/backend-fingerprint.mjs", "scripts/deployment-fingerprint.mjs", "scripts/deployment-impact.mjs", "scripts/convex-temp.mjs", "scripts/installed-tool.mjs", "scripts/renter-bot-lab-api-base.mjs", "scripts/renter-bot-lab-existing-backend.mjs", "scripts/renter-bot-lab-rollout.mjs", "scripts/check-no-graphify-traces.mjs", "src/lib/renter-bot-lab-backend-revision.mjs"];
 function fixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lab-build-guard-"));
   for (const file of files) { const dest = path.join(dir, file); fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.copyFileSync(file, dest); }
@@ -15,7 +15,7 @@ function fixture() {
   for (const name of ["next", "convex"]) {
     const tool = path.join(dir, "node_modules", name); fs.mkdirSync(tool, { recursive: true });
     fs.writeFileSync(path.join(tool, "package.json"), JSON.stringify({ name, bin: { [name]: "cli.cjs" } }));
-    fs.writeFileSync(path.join(tool, "cli.cjs"), `require('node:fs').appendFileSync(process.env.LAB_TEST_LOG,JSON.stringify({name:${JSON.stringify(name)},args:process.argv.slice(2)})+'\\n');\n`);
+    fs.writeFileSync(path.join(tool, "cli.cjs"), `const fs=require('node:fs');fs.appendFileSync(process.env.LAB_TEST_LOG,JSON.stringify({name:${JSON.stringify(name)},args:process.argv.slice(2)})+'\\n');if(${JSON.stringify(name)}==='next'){fs.mkdirSync('.next/server/app',{recursive:true});fs.writeFileSync('.next/server/app/route.js.nft.json',JSON.stringify({files:[process.env.LAB_TEST_GRAPH?'../../../graphify-out/graph.json':'../../../convex/schema.ts']}));}\n`);
   }
   const log = path.join(dir, "calls.jsonl");
   const env = { PATH: process.env.PATH, HOME: dir, NODE_OPTIONS: "--import " + path.join(dir, "mock-fetch.mjs"), VERCEL_ENV: "production", VERCEL_PROJECT_PRODUCTION_URL: "rental-manager-v2-nu.vercel.app", RENTER_BOT_LAB_DEPLOYMENT: "hosted", RENTER_BOT_LAB_LIVE_CHAT_AUTHORIZED: "false", RENTER_BOT_LAB_CONVEX_URL: "https://clean-bulldog-494.convex.cloud", NEXT_PUBLIC_RENTER_BOT_LAB_CONVEX_URL: "https://clean-bulldog-494.convex.cloud", RENTER_BOT_LAB_CONVEX_DEPLOY_KEY: "dev:clean-bulldog-494|fixture", RENTER_BOT_LAB_API_SECRET: "fixture", DBCINEMA_CONVEX_URL: "https://zany-wolf-18.convex.cloud", DBCINEMA_ADMIN_TOKEN: "fixture", LAB_TEST_LOG: log };
@@ -43,5 +43,11 @@ test("the actual production build accepts a specifically pinned bridge predecess
     const commit = "1".repeat(40);
     const result = f.run({ LAB_TEST_STALE: "1", VERCEL_GIT_COMMIT_SHA: commit, RENTER_BOT_LAB_BRIDGE_COMMIT: commit, RENTER_BOT_LAB_BRIDGE_TARGET: f.fingerprint(), RENTER_BOT_LAB_BRIDGE_PREVIOUS: "f".repeat(64) });
     assert.equal(result.status, 0, result.stderr); assert(!f.calls().some(call => call.name === "convex"));
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+});
+test("the production entry point fails if the built trace includes Graphify data", () => {
+  const f = fixture(); try {
+    const result = f.run({ LAB_TEST_GRAPH: "1" }); assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Graphify data/); assert(!f.calls().some(call => call.name === "convex"));
   } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
 });
