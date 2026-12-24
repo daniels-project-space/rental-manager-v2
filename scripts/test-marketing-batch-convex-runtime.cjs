@@ -80,6 +80,8 @@ async function main() {
   const requestId = "78b1f7e0-6e74-4a2c-b463-6ec0110a76df";
   const started = Date.now();
   const batchId = await client.action(ref("start"), { requestId, start: 51, count: 500 });
+  const pendingBatches = await client.query(ref("outstanding"), {});
+  assert(pendingBatches.page.some(batch => batch.requestId === requestId && batch.total === 500), "Production query should find the pending request through its real index");
   for (let group = 0; group < 10; group++) { await client.action(ref("process"), { batchId }); await sleep(1100); }
   console.log("PASS local Convex 500-item batch in 50-item groups");
   await sleep(4000);

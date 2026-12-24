@@ -64,7 +64,13 @@ function OwnerMarketingListingsPanel() {
   const saveTags = useAction(api.hygglo_products.startOwnerMarketingBatch);
   const retryBatch = useAction(api.hygglo_products.retryOwnerMarketingBatch);
   const acknowledgeReview = useMutation(api.hygglo_products.acknowledgeOwnerMarketingReview);
-  const outstanding = useQuery(api.hygglo_products.outstandingOwnerMarketingBatches, {});
+  const pendingBatches = usePaginatedQuery(api.hygglo_products.outstandingOwnerMarketingBatches, { status: "pending" }, { initialNumItems: 5 });
+  const runningBatches = usePaginatedQuery(api.hygglo_products.outstandingOwnerMarketingBatches, { status: "running" }, { initialNumItems: 5 });
+  const reviewBatches = usePaginatedQuery(api.hygglo_products.outstandingOwnerMarketingBatches, { status: "needs_review" }, { initialNumItems: 5 });
+  const supersededBatches = usePaginatedQuery(api.hygglo_products.outstandingOwnerMarketingBatches, { status: "superseded" }, { initialNumItems: 5 });
+  const outstandingGroups = [pendingBatches, runningBatches, reviewBatches, supersededBatches];
+  const outstanding = outstandingGroups.flatMap(group => group.results);
+  const outstandingLoading = outstandingGroups.some(group => group.status === "LoadingFirstPage");
   const batch = useQuery(api.hygglo_products.ownerMarketingBatchStatus, pending ? { requestId: pending.requestId } : "skip");
   const dirty = Object.keys(drafts).length;
   const visible = results.filter((item) =>
@@ -103,7 +109,7 @@ function OwnerMarketingListingsPanel() {
       marketingOnly: draft.marketingOnly,
       expectedUpdatedAt: draft.expectedUpdatedAt,
     }));
-    if (!changes.length || pending || pendingRef.current || savingRef.current || !recoveryReady || outstanding === undefined || recoveryError) return;
+    if (!changes.length || pending || pendingRef.current || savingRef.current || !recoveryReady || outstandingLoading || recoveryError) return;
     if (changes.length > 500) { setError("Save no more than 500 listings in one request."); return; }
     savingRef.current = true;
     try {
@@ -194,7 +200,7 @@ function OwnerMarketingListingsPanel() {
         <button
           data-testid="save-marketing-listing-tags"
           type="button"
-          disabled={!dirty || busy || !!pending || !recoveryReady || outstanding === undefined || !!recoveryError}
+          disabled={!dirty || busy || !!pending || !recoveryReady || outstandingLoading || !!recoveryError}
           onClick={save}
           className="rounded-lg bg-amber-200 px-4 py-2 text-sm font-semibold text-[#161412] transition hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-40"
         >
@@ -208,10 +214,13 @@ function OwnerMarketingListingsPanel() {
       {recoveryError && <div role="alert" className="rounded-lg border border-rose-400/20 bg-rose-400/[0.06] p-3 text-sm text-rose-200">
         <p>{recoveryError}</p><button type="button" disabled={busy} className="mt-2 underline" onClick={() => { try { clearRecovery(); } catch { setStorageIssue("Browser session storage is unavailable. Enable it before saving."); } }}>Clear unreadable recovery</button>
       </div>}
-      {!pending && outstanding && outstanding.length > 0 && <div className="rounded-lg border border-amber-300/20 bg-amber-300/[0.06] p-3 text-sm text-amber-100">
+      {!pending && outstanding.length > 0 && <div className="rounded-lg border border-amber-300/20 bg-amber-300/[0.06] p-3 text-sm text-amber-100">
         <p>Recent marketing requests still processing or needing review:</p>
         {outstanding.map(item => <button key={item.requestId} type="button" disabled={busy || !recoveryReady || !!recoveryError} className="mt-2 block text-left underline" onClick={() => recoverOutstanding({ requestId: item.requestId, changes: item.changes })}>
           {item.saved} of {item.total} saved · {item.status.replaceAll("_", " ")} · {new Date(item.createdAt).toLocaleString()}
+        </button>)}
+        {outstandingGroups.map((group, index) => group.status === "CanLoadMore" && <button key={index} type="button" className="mt-2 block underline" onClick={() => group.loadMore(5)}>
+          Load more {(["pending", "running", "needs review", "superseded"] as const)[index]} requests
         </button>)}
       </div>}
       {pending && <div data-testid="marketing-batch-recovery" role="status" className="rounded-lg border border-amber-300/20 bg-amber-300/[0.06] p-3 text-sm text-amber-100">

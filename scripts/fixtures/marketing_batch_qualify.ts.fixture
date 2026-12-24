@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 import { action, internalAction, mutation, query } from "./_generated/server";
 import { internal } from "./_generated/api";
+import { outstandingOwnerMarketingBatches } from "./hygglo_products";
 
 export const setup = mutation({ args: {}, handler: async (ctx) => {
   await ctx.db.insert("product_read_gate", { key: "full:v1", version: 1, enabled: true, ready: true, accounts: [{ accountSlug: "dbcinema", count: 0 }] });
@@ -13,6 +14,10 @@ export const seed = mutation({ args: { start: v.number(), count: v.number(), des
   });
 } });
 export const noop = internalAction({ args: { batchId: v.id("owner_marketing_batches") }, handler: async () => {} });
+// Test-only service identity: the production query and actual database index remain unchanged.
+export const outstanding = query({ args: {}, handler: async (ctx): Promise<unknown> =>
+  (outstandingOwnerMarketingBatches as any)._handler({ ...ctx, auth: { getUserIdentity: async () => ({ issuer: "urn:rental-manager:deployment-service", subject: "rental-manager-service" }) } }, { status: "pending", paginationOpts: { cursor: null, numItems: 5 } }),
+});
 export const start = action({ args: { requestId: v.string(), start: v.number(), count: v.number() }, handler: async (ctx, { requestId, start, count }): Promise<unknown> => {
   const changes = Array.from({ length: count }, (_, index) => ({ productId: start + index, marketingOnly: false, expectedUpdatedAt: 40 }));
   return await ctx.runMutation((internal as any).hygglo_products.__startOwnerMarketingBatch, { requestId, changes });

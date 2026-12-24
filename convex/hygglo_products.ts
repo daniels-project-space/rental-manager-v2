@@ -902,17 +902,17 @@ export const ownerMarketingBatchStatus = query({
 
 /** Recover outstanding requests after a browser session is lost. */
 export const outstandingOwnerMarketingBatches = query({
-  args: {},
-  handler: async (ctx) => {
+  args: { status: v.union(v.literal("pending"), v.literal("running"), v.literal("needs_review"), v.literal("superseded")), paginationOpts: paginationOptsValidator },
+  handler: async (ctx, { status, paginationOpts }) => {
     await requireOwner(ctx, true);
-    const statuses = ["pending", "running", "needs_review", "superseded"] as const;
-    const groups = await Promise.all(statuses.map(status => ctx.db.query("owner_marketing_batches")
+    if (paginationOpts.numItems < 1 || paginationOpts.numItems > 20) throw Error("Choose between 1 and 20 requests per page.");
+    const results = await ctx.db.query("owner_marketing_batches")
       .withIndex("by_status_review_created", q => q.eq("status", status).eq("reviewState", "unreviewed"))
-      .order("desc").take(10)));
-    return groups.flat().sort((a, b) => b.createdAt - a.createdAt).slice(0, 10).map(batch => ({
+      .order("desc").paginate(paginationOpts);
+    return { ...results, page: results.page.map(batch => ({
       requestId: batch.requestId, changes: batch.changes, status: batch.status, createdAt: batch.createdAt,
       total: batch.changes.length, saved: batch.results.length,
-    }));
+    })) };
   },
 });
 

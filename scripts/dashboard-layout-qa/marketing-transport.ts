@@ -24,8 +24,12 @@ export function useQuery(ref: Parameters<typeof getFunctionName>[0], args?: "ski
   }
   return null;
 }
-export function usePaginatedQuery() {
+export function usePaginatedQuery(ref: Parameters<typeof getFunctionName>[0], args: Record<string, unknown>) {
   useFixture();
+  if (getFunctionName(ref).endsWith(":outstandingOwnerMarketingBatches")) {
+    const batch = read(BATCH);
+    return { status: "Exhausted", loadMore() {}, results: batch && batch.status === args.status && !batch.reviewed ? [batch] : [] };
+  }
   return { status: "Exhausted", loadMore() {}, results: [
     { productId: 10, name: "Fixture camera kit", isPublished: true, marketingOnly: false, updatedAt: 0, source: "manual", matchScore: null },
     { productId: 20, name: "Fixture lens kit", isPublished: true, marketingOnly: false, updatedAt: 0, source: "manual", matchScore: null },

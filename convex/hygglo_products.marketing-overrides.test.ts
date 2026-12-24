@@ -49,6 +49,11 @@ function fixture(products = [listing("diogo", 1173859), listing("leo", 880001, {
           return q;
         },
         order(_direction: string) { return q; },
+        async paginate({ cursor, numItems }: { cursor: string | null; numItems: number }) {
+          const offset = cursor ? Number(cursor) : 0;
+          const found = rows();
+          return { page: structuredClone(found.slice(offset, offset + numItems)), isDone: offset + numItems >= found.length, continueCursor: String(offset + numItems) };
+        },
         async collect() { return structuredClone(rows()); },
         async take(count: number) { return structuredClone(rows().slice(0, count)); },
         async first() { return structuredClone(rows()[0] ?? null); },
@@ -426,7 +431,7 @@ describe("Hygglo marketing-only overrides", () => {
     await expect((ownerMarketingBatchStatus as any)._handler(unauthorized, { requestId })).rejects.toThrow(/OWNER_AUTH_REQUIRED/);
     await expect((retryOwnerMarketingBatch as any)._handler(unauthorized, { requestId })).rejects.toThrow(/OWNER_AUTH_REQUIRED/);
     expect(unauthorized.runMutation).not.toHaveBeenCalled();
-    await expect((outstandingOwnerMarketingBatches as any)._handler(unauthorized, {})).rejects.toThrow(/OWNER_AUTH_REQUIRED/);
+    await expect((outstandingOwnerMarketingBatches as any)._handler(unauthorized, { status: "pending", paginationOpts: { cursor: null, numItems: 5 } })).rejects.toThrow(/OWNER_AUTH_REQUIRED/);
     await expect((acknowledgeOwnerMarketingReview as any)._handler(unauthorized, { requestId })).rejects.toThrow(/OWNER_AUTH_REQUIRED/);
     const owner = { ...f.ctx, auth: { getUserIdentity: async () => ({ issuer: "urn:rental-manager:deployment-service", subject: "rental-manager-service" }) } };
     expect(await (ownerMarketingBatchStatus as any)._handler(owner, { requestId })).toEqual({ requestId, status: "pending", total: 1, saved: 1, processed: 0, superseded: 0, error: null, errorKind: null });
@@ -435,15 +440,26 @@ describe("Hygglo marketing-only overrides", () => {
     const f = fixture([listing("dbcinema", 10)]);
     await f.start({ requestId, changes: [{ productId: 10, marketingOnly: false, expectedUpdatedAt: 40 }] });
     const owner = { ...f.ctx, auth: { getUserIdentity: async () => ({ issuer: "urn:rental-manager:deployment-service", subject: "rental-manager-service" }) } };
-    expect(await (outstandingOwnerMarketingBatches as any)._handler(owner, {})).toMatchObject([{ requestId, status: "pending", total: 1, saved: 0 }]);
+    const list = (status: string) => (outstandingOwnerMarketingBatches as any)._handler(owner, { status, paginationOpts: { cursor: null, numItems: 5 } });
+    expect(await list("pending")).toMatchObject({ page: [{ requestId, status: "pending", total: 1, saved: 0 }] });
     expect(await (acknowledgeOwnerMarketingReview as any)._handler(owner, { requestId })).toBe(false);
     const batch = f.tables.owner_marketing_batches[0];
     batch.status = "needs_review"; batch.errorKind = "delivery";
     expect(await (acknowledgeOwnerMarketingReview as any)._handler(owner, { requestId })).toBe(false);
     batch.errorKind = "conflict";
     expect(await (acknowledgeOwnerMarketingReview as any)._handler(owner, { requestId })).toBe(true);
-    expect(await (outstandingOwnerMarketingBatches as any)._handler(owner, {})).toEqual([]);
+    expect((await list("needs_review")).page).toEqual([]);
     expect(batch.changes).toHaveLength(1);
+  });
+  it("pages through an owner review backlog without hiding older requests", async () => {
+    const f = fixture();
+    for (let i = 0; i < 13; i++) f.tables.owner_marketing_batches.push({ _id: `batch:${i}`, requestId: `request:${i}`, createdAt: i, status: "needs_review", reviewState: "unreviewed", changes: [], results: [] });
+    const owner = { ...f.ctx, auth: { getUserIdentity: async () => ({ issuer: "urn:rental-manager:deployment-service", subject: "rental-manager-service" }) } };
+    const query = (cursor: string | null) => (outstandingOwnerMarketingBatches as any)._handler(owner, { status: "needs_review", paginationOpts: { cursor, numItems: 5 } });
+    const first = await query(null), second = await query(first.continueCursor), third = await query(second.continueCursor);
+    expect([...first.page, ...second.page, ...third.page]).toHaveLength(13);
+    expect(third.isDone).toBe(true);
+    await expect((outstandingOwnerMarketingBatches as any)._handler(owner, { status: "needs_review", paginationOpts: { cursor: null, numItems: 21 } })).rejects.toThrow(/20 requests/);
   });
   it("accepts dbcinema, diogo and leo on the internal mutation only", () => {
     const field = (fn: unknown, name: string) => exportedArgs(fn).value[name].fieldType;
