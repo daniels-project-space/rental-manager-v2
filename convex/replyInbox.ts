@@ -534,7 +534,7 @@ export function computeAvailability(reservation:BotBooking|null,av?:AvailCtx,req
     // The collapsed inbox needs only the per-item verdict and free/total count.
     // Full per-day traces remain available to detailed stock callers, but are
     // discarded here and used to repeat a peak-occupancy scan for every day.
-    checked.set(id,item?stockForRentalItem(sources,item,{item_name:item.name_canonical,start_date:start,end_date:end,quantity,thread_id:reservation?.hygglo_order_id,pickup_time:window?.pickup_time,return_time:window?.return_time},false):null);
+    checked.set(id,item?stockForRentalItem(sources,item,{item_name:item.name_canonical,start_date:start,end_date:end,quantity,thread_id:reservation?.hygglo_order_id,account_slug:reservation?.account_slug,pickup_time:window?.pickup_time,return_time:window?.return_time},false):null);
   }
   const items:ItemAvail[]=lines.map((line,item_index)=>{
     const unknown=(reason:string):ItemAvail=>({name:line.name,requested:line.qty??1,total_units:0,booked:0,pending:0,free:0,available:null,reason,item_index});
@@ -2571,7 +2571,7 @@ export const recheckCopiedDraftStock = internalQuery({
         const item=sources.items.find(i=>String(i._id)===line.item_id);
         if(!item || item.name_canonical!==line.name || item.status!=="active" || item.is_marketing_only ||
           !Number.isInteger(line.quantity) || line.quantity<1 ||
-          stockForRentalItem(sources,item,{item_name:line.name,start_date:quote.start_date,end_date:quote.end_date,quantity:line.quantity,thread_id:quote.new_inquiry?"":thread_id}).available!==true)
+          stockForRentalItem(sources,item,{item_name:line.name,start_date:quote.start_date,end_date:quote.end_date,quantity:line.quantity,thread_id:quote.new_inquiry?"":thread_id,account_slug}).available!==true)
           return {ok:false,reason:"stock_unverified"};
       }
       const priced=quote.listing_quote;
@@ -2625,7 +2625,7 @@ export const recheckCopiedDraftStock = internalQuery({
         available:old.basket.items.length>0 && old.basket.items.every(line=>{
           const resolved=resolveStockItem(line.name,sources.items);
           return Number.isInteger(line.quantity) && line.quantity>0 && resolved.confident && !!resolved.match
-            && stockForRentalItem(sources,resolved.match,{item_name:line.name,start_date:old.start_date,end_date:old.end_date,quantity:line.quantity,thread_id:old.new_inquiry?"":thread_id}).available===true;
+            && stockForRentalItem(sources,resolved.match,{item_name:line.name,start_date:old.start_date,end_date:old.end_date,quantity:line.quantity,thread_id:old.new_inquiry?"":thread_id,account_slug}).available===true;
         }),
       } : undefined;
       const key=JSON.stringify([old.item,old.start_date,old.end_date,old.quantity,basket?.items,old.new_inquiry]);
@@ -2633,7 +2633,7 @@ export const recheckCopiedDraftStock = internalQuery({
       checked.add(key);
       const item=resolveStockItem(old.item,sources.items);
       if(!item.confident||!item.match)continue;
-      const fresh=stockForRentalItem(sources,item.match,{item_name:old.item,start_date:old.start_date,end_date:old.end_date,quantity:old.quantity,thread_id:old.new_inquiry?"":thread_id});
+      const fresh=stockForRentalItem(sources,item.match,{item_name:old.item,start_date:old.start_date,end_date:old.end_date,quantity:old.quantity,thread_id:old.new_inquiry?"":thread_id,account_slug});
       let identity_names:string[]|undefined;
       if(["camera","camera_body","lens"].includes(item.match.kind??"")) {
         const id=String(item.match._id);

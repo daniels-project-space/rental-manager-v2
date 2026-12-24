@@ -144,9 +144,8 @@ async function capacityFor(ctx: MutationCtx, proposed: ClaimItem[], options: {
     const item = items.get(itemId);
     if (!item || item.status !== "active" || item.is_marketing_only || !Number.isSafeInteger(item.qty) || item.qty < 1) return false;
     const first = lines.reduce((min, row) => Math.min(min, row.start), Number.MAX_SAFE_INTEGER);
-    const request = { item_name: item.name_canonical, start_date: londonStockLabel(first).slice(0, 10), end_date: londonStockLabel(Math.max(...lines.map(row => row.end))).slice(0, 10), quantity: 1, thread_id: options.excludeRequestId };
+    const request = { item_name: item.name_canonical, start_date: londonStockLabel(first).slice(0, 10), end_date: londonStockLabel(Math.max(...lines.map(row => row.end))).slice(0, 10), quantity: 1, shared_claim_request_id: options.excludeRequestId };
     const occupancy = stockOccupancyForItem(sources, item, request)
-      .filter(row => row.order_id !== `shared_claim:${options.excludeRequestId}`)
       .map(row => ({
         start: row.startInstant ?? londonStockInstant(row.start, "start"),
         end: row.endInstant ?? londonStockInstant(row.end, "end"),

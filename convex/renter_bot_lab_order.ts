@@ -1126,7 +1126,7 @@ export const applyChange = mutation({
       stock = standalone.receipts[0];
     } else {
       const item = m.match!;
-      const checked = await checkRentalStock(ctx, { item_name: item.name_canonical, quantity: requested, start_date: row.start_date, end_date: row.end_date, thread_id: a.thread_id });
+      const checked = await checkRentalStock(ctx, { item_name: item.name_canonical, quantity: requested, start_date: row.start_date, end_date: row.end_date, thread_id: a.thread_id, account_slug: row.account_slug });
       if (checked.available !== true) return { ok: false, error: `Cannot add ${requested}x ${item.name_canonical} for these dates (${checked.reason}); ${checked.free_units ?? "unknown"} units free. Do not claim the change happened.` };
       stock = checked;
       const price = await resolveDailyPrice(

@@ -678,7 +678,7 @@ describe("copied bot replies use current Native stock before send",()=>{
   expect(await recheck(f,"Sony FX3 includes the BMPCC 6K Full Frame's 1TB CFexpress Type B card.")).toEqual({ok:false,reason:"kit_contents_unverified"});
  });
  it("quotes an independent hire without releasing the current rental, and preserves that purpose at approval",async()=>{
-  const f=await stockDraft();await f.ctx.db.patch(f.itemId,{kind:'camera'});
+  const f=await stockDraft();await f.ctx.db.patch(f.itemId,{kind:'camera'});await f.ctx.db.patch(f.bookingId,{account_slug:'leo'});
   await f.ctx.db.insert('hygglo_products',{accountSlug:'leo',productId:123,name:'Sony FX3',masterItemId:f.itemId,prices:[]});
   await f.ctx.db.insert('online_listings',{account_slug:'leo',product_id:123,name:'Sony FX3',daily_price:30});
   await f.ctx.db.insert('listing_resolution_override',{account_slug:'leo',product_id:123,components:[{item_id:f.itemId,qty:1}]});
@@ -695,6 +695,9 @@ describe("copied bot replies use current Native stock before send",()=>{
   expect(await invoke(check_availability,f.ctx,{...individual,booking_use:'separate'})).toMatchObject({available:false,new_inquiry:true,components:[{free_units:0,new_inquiry:true}]});
   expect(await invoke(check_availability,f.ctx,{...individual,booking_use:'separate',start_date:'2026-10-22',end_date:'2026-10-24'})).toMatchObject({available:true,new_inquiry:true,components:[{new_inquiry:true}]});
   expect(await invoke(check_availability,f.ctx,{...individual,booking_use:'current'})).toMatchObject({available:true,booking_use:'current'});
+  const collision=await f.ctx.db.insert('reservations',{account_slug:'other',hygglo_order_id:f.args.thread_id,status:'confirmed',start_date:input.start_date,end_date:input.end_date,expanded_items:[{item_id:f.itemId,qty:1}]});
+  expect(await invoke(check_availability,f.ctx,{...individual,booking_use:'current'})).toMatchObject({available:false,booking_use:'current'});
+  await f.ctx.db.delete(collision);
   // Availability-only saved evidence must keep the same reservation exclusion.
   f.args.context_key=draftContextKey(f.rows.get(f.bookingId));
   const text='Sony FX3 is available for 2 to 4 October.';
@@ -805,10 +808,15 @@ describe("copied bot replies use current Native stock before send",()=>{
  });
  it("excludes the requesting booking's own allocation and refreshes negative verdicts too",async()=>{
   const f=await stockDraft();
-  await f.ctx.db.insert("reservations",{hygglo_order_id:f.args.thread_id,status:"confirmed",start_date:"2026-10-02",end_date:"2026-10-04",expanded_items:[{item_id:f.itemId,qty:1}]});
+  await f.ctx.db.insert("reservations",{hygglo_order_id:f.args.thread_id,account_slug:"leo",status:"confirmed",start_date:"2026-10-02",end_date:"2026-10-04",expanded_items:[{item_id:f.itemId,qty:1}]});
   expect(await recheck(f)).toMatchObject({ok:true});
   await f.ctx.db.patch(f.convId,{ai_draft_evidence:{...f.evidence,stock:[{...f.evidence.stock[0],available:false,free_units:0}]}});
   expect(await recheck(f,"Sony FX3 is not available for 2 to 4 October.")).toMatchObject({ok:false});
+ });
+ it("does not claim availability when a matching reservation lacks account ownership",async()=>{
+  const f=await stockDraft();
+  await f.ctx.db.insert("reservations",{hygglo_order_id:f.args.thread_id,status:"confirmed",start_date:"2026-10-02",end_date:"2026-10-04",expanded_items:[{item_id:f.itemId,qty:1}]});
+  expect(await recheck(f)).toMatchObject({ok:false});
  });
  it("revalidates inbound/epoch approval inside the stock snapshot",async()=>{
   const f=await stockDraft();await f.ctx.db.patch(f.settingsId,{draft_epoch:3});

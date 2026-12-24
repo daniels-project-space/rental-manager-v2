@@ -20,6 +20,9 @@ export type StockRequest = {
   pickup_time?: string;
   return_time?: string;
   thread_id?: string;
+  account_slug?: string;
+  website_booking_id?: string;
+  shared_claim_request_id?: string;
 };
 
 export function validIsoDate(value: string): boolean {
@@ -125,6 +128,10 @@ export type Occupancy = {
   endInstant?:number;
   renter_name?: string | null;
   order_id?: string;
+  stock_source?:
+    | { kind: "reservation"; account?: string; order?: string; mirrored_claim_requests?: string[] }
+    | { kind: "checkout"; booking: string }
+    | { kind: "claim"; request: string; booking?: string };
   /** Account + renter identity + complete physical basket, never name alone. */
   extension_key?: string;
 };
@@ -266,7 +273,20 @@ export async function loadStockSources(ctx: QueryCtx, window?: StockDateWindow):
   ]);
   if(sharedStockClaims.length>2000)throw Error("Shared stock claim limit exceeded; authoritative inventory cannot be confirmed.");
   if(process.env.REQUIRE_WEBSITE_STOCK_HOLDS_SYNC==="true" && (!checkoutStock || Date.now()-checkoutStock.receivedAt>180000))throw Error("Website checkout stock snapshot needs refresh; availability cannot be confirmed.");
-  const reservations=dedupByLogicalRental([...confirmed,...ongoing,...websitePending.filter(r=>r.order_step==="VERIFIED")].filter(r=>!r.is_obsolete&&!r.hygglo_order_id?.startsWith("__probe__")));
+  // Provider order IDs belong to an account. Do not discard another account's
+  // reservation before the source-qualified exclusion can inspect it.
+  const byAccount = new Map<string, Doc<"reservations">[]>();
+  for (const row of [...confirmed,...ongoing,...websitePending.filter(r=>r.order_step==="VERIFIED")].filter(r=>!r.is_obsolete&&!r.hygglo_order_id?.startsWith("__probe__"))) {
+    // Keep website allocation copies until their window/quantity evidence is
+    // compared. A revenue-selected duplicate can hide a larger physical hold.
+    const key = row.account_slug === "dbcinema_web" && row.site_item_windows !== undefined
+      ? JSON.stringify(["row",row._id])
+      : row.account_slug ? JSON.stringify(["account",row.account_slug]) : JSON.stringify(["row",row._id]);
+    const rows = byAccount.get(key) ?? [];
+    rows.push(row);
+    byAccount.set(key, rows);
+  }
+  const reservations=[...byAccount.values()].flatMap(dedupByLogicalRental);
   const productContextCache: ProductContextCache=new Map();
   const productIndex=buildProductIndexMap(index),allocation=await loadCanonicalListingAllocation(ctx,items,overrides,reservations,productContextCache);
   const defaultAdapterIndex=createDefaultAdapterIndex(items);
@@ -290,18 +310,67 @@ function quotationEnd(r: {end_date:string;return_date?:string|null;return_time?:
   return r.return_date && confirmedClock(r,"return",r.return_date) ? r.return_date : r.end_date;
 }
 
+/** Only a source-qualified identity can remove an existing stock allocation. */
+function isRequestOccupancy(row: Occupancy, request: StockRequest): boolean {
+  const source = row.stock_source;
+  if (!source) return false;
+  if (source.kind === "reservation") return (!!request.account_slug && !!request.thread_id &&
+    source.account === request.account_slug && source.order === request.thread_id) ||
+    (!!request.website_booking_id && source.account === "dbcinema_web" && source.order === request.website_booking_id) ||
+    (!!request.shared_claim_request_id && !!source.mirrored_claim_requests?.includes(request.shared_claim_request_id));
+  if (source.kind === "checkout") return !!request.website_booking_id && source.booking === request.website_booking_id;
+  return !!request.shared_claim_request_id && source.request === request.shared_claim_request_id;
+}
+
 /** Shared physical occupancy, including extensions, per-item windows and
  * agreed return windows. Callers project it without exposing renter identities. */
 export function stockOccupancyForItem(sources: Awaited<ReturnType<typeof loadStockSources>>, item: Doc<"items">, request: StockRequest) {
   const occupancy: Occupancy[] = [];
+  const claimsByBooking = new Map<string, NonNullable<typeof sources.sharedStockClaims>>();
+  for (const claim of sources.sharedStockClaims ?? []) if (claim.holds_stock && claim.booking_id) {
+    const claims = claimsByBooking.get(claim.booking_id) ?? [];
+    claims.push(claim);
+    claimsByBooking.set(claim.booking_id, claims);
+  }
+  const quantities = (rows: { item_id: unknown; start: number; end: number; qty: number }[]) => {
+    const out = new Map<string, number>();
+    for (const row of rows) {
+      const key = JSON.stringify([String(row.item_id), row.start, row.end]);
+      out.set(key, (out.get(key) ?? 0) + row.qty);
+    }
+    return out;
+  };
+  const candidates = new Map<Doc<"reservations">, NonNullable<typeof sources.sharedStockClaims>>();
+  const candidateCount = new Map<string, number>();
+  for (const row of sources.reservations) {
+    const windows = row.site_item_windows;
+    if (row.account_slug !== "dbcinema_web" || row.is_obsolete || row.status === "cancelled" || row.status === "completed" ||
+        row.order_step === "REVIEWED" || !row.start_date || !row.end_date || !windows?.length ||
+        !windows.every(w => w.endExclusive === true && w.stockWindowVersion === 2 && w.turnaroundBufferMinutes === TURNAROUND_BUFFER_MINUTES)) continue;
+    const saved = quantities(windows);
+    const matches = (claimsByBooking.get(row.hygglo_order_id ?? "") ?? []).filter(claim => {
+      const held = quantities(claim.items);
+      return saved.size === held.size && [...saved].every(([key, qty]) => held.get(key) === qty);
+    });
+    candidates.set(row, matches);
+    for (const claim of matches) candidateCount.set(claim.request_id, (candidateCount.get(claim.request_id) ?? 0) + 1);
+  }
+  const mirroredClaims = new Set<string>();
+  const reservationMirrors = new Map<Doc<"reservations">, string[]>();
+  for (const [row, matches] of candidates) if (matches.length === 1 && candidateCount.get(matches[0].request_id) === 1) {
+    mirroredClaims.add(matches[0].request_id);
+    reservationMirrors.set(row, [matches[0].request_id]);
+  }
   for (const r of sources.reservations) {
     // RETURNED is Hygglo's next-to-do step: the kit is still with its renter.
     // REVIEWED means return is complete, including while a review is pending.
     if (r.is_obsolete || r.order_step === "REVIEWED" || r.status === "completed") continue;
-    // The requesting booking already occupies its units; it must not block itself.
-    if (request.thread_id && r.hygglo_order_id === request.thread_id) continue;
     if (!r.start_date || !r.end_date) continue;
     if (r.account_slug === "dbcinema_web" && r.site_item_windows !== undefined) {
+      // Only a unique complete match can identify a claim and reservation as
+      // the same allocation; ambiguous or partial matches remain occupied.
+      const mirrored_claim_requests = reservationMirrors.get(r) ?? [];
+      const stock_source = {kind:"reservation" as const,account:r.account_slug,order:r.hygglo_order_id,mirrored_claim_requests};
       const windows = r.site_item_windows.filter(w => String(w.item_id) === String(item._id));
       for (const w of windows) {
         if(w.endExclusive===true && w.stockWindowVersion===2){
@@ -310,7 +379,7 @@ export function stockOccupancyForItem(sources: Awaited<ReturnType<typeof loadSto
           // A repeated DST clock cannot describe a positive interval in a
           // civil-label quote; keep its boundary day conservatively occupied.
           if(end<=start){start=start.slice(0,10)+"T00:00";end=shiftStockDate(end.slice(0,10),1)+"T00:00";}
-          occupancy.push({start,end,startInstant:w.start,endInstant,qty:w.qty,renter_name:r.renter_name,order_id:r.hygglo_order_id});continue;
+          occupancy.push({start,end,startInstant:w.start,endInstant,qty:w.qty,renter_name:r.renter_name,order_id:r.hygglo_order_id,stock_source});continue;
         }
         const pickup = new Date(w.start).toISOString().slice(0,10);
         const agreedReturn = new Date(w.end).toISOString().slice(0,10);
@@ -320,7 +389,7 @@ export function stockOccupancyForItem(sources: Awaited<ReturnType<typeof loadSto
         const end = returnTime && /^([01]\d|2[0-3]):[0-5]\d$/.test(returnTime)
           ? `${ret}T${returnTime}`
           : `${shiftStockDate(ret,1)}T00:00`;
-        occupancy.push({start:`${pickup}T${pickupTime ?? "00:00"}`,startInstant:londonStockInstant(`${pickup}T${pickupTime ?? "00:00"}`,"start"),...bufferedStockEnd(end),qty:w.qty,renter_name:r.renter_name,order_id:r.hygglo_order_id});
+        occupancy.push({start:`${pickup}T${pickupTime ?? "00:00"}`,startInstant:londonStockInstant(`${pickup}T${pickupTime ?? "00:00"}`,"start"),...bufferedStockEnd(end),qty:w.qty,renter_name:r.renter_name,order_id:r.hygglo_order_id,stock_source});
       }
       continue;
     }
@@ -347,37 +416,26 @@ export function stockOccupancyForItem(sources: Awaited<ReturnType<typeof loadSto
     // Preserve same-kit extensions; sharing a battery or adapter does not make
     // two different kits one rental. Quantity is part of the complete basket.
     const extension_key = renter && r.account_slug ? JSON.stringify([r.account_slug, renter, [...units].sort(([a], [b]) => a.localeCompare(b))]) : undefined;
-    occupancy.push({ start, startInstant:londonStockInstant(start,"start"), ...bufferedStockEnd(end), qty, renter_name: r.renter_name, order_id: r.hygglo_order_id, extension_key });
+    occupancy.push({ start, startInstant:londonStockInstant(start,"start"), ...bufferedStockEnd(end), qty, renter_name: r.renter_name, order_id: r.hygglo_order_id, extension_key, stock_source:{kind:"reservation",account:r.account_slug,order:r.hygglo_order_id} });
   }
   for(const h of sources.checkoutHolds??[]) {
-    if(h.item_id!==item._id||h.expiresAt<=Date.now()||request.thread_id===h.bookingId)continue;
+    if(h.item_id!==item._id||h.expiresAt<=Date.now())continue;
     const endInstant=h.endExclusive?h.end+(TURNAROUND_BUFFER_MINUTES-h.bufferMinutes)*60000:h.end+86400000+TURNAROUND_BUFFER_MINUTES*60000;
     let start=londonStockLabel(h.start),end=londonStockLabel(endInstant);
     if(end<=start){start=start.slice(0,10)+"T00:00";end=shiftStockDate(end.slice(0,10),1)+"T00:00";}
-    occupancy.push({start,end,startInstant:h.start,endInstant,qty:h.qty,order_id:"checkout:"+h.bookingId});
+    occupancy.push({start,end,startInstant:h.start,endInstant,qty:h.qty,order_id:"checkout:"+h.bookingId,stock_source:{kind:"checkout",booking:h.bookingId}});
   }
   for(const claim of sources.sharedStockClaims??[]) {
-    if(!claim.holds_stock||request.thread_id!==undefined&&(request.thread_id===claim.request_id||claim.booking_id!==undefined&&request.thread_id===claim.booking_id))continue;
-    const mirrored = claim.booking_id !== undefined && sources.reservations.some(reservation => {
-      if (reservation.account_slug !== "dbcinema_web" || reservation.hygglo_order_id !== claim.booking_id ||
-          reservation.is_obsolete || reservation.status === "cancelled" || reservation.status === "completed" ||
-          reservation.order_step === "REVIEWED" || !reservation.site_item_windows?.length) return false;
-      const windows = new Map<string, number>();
-      for (const window of reservation.site_item_windows) {
-        const key = JSON.stringify([String(window.item_id), window.start, window.end]);
-        windows.set(key, (windows.get(key) ?? 0) + window.qty);
-      }
-      return claim.items.every(held => (windows.get(JSON.stringify([String(held.item_id), held.start, held.end])) ?? 0) >= held.qty);
-    });
-    if (mirrored) continue;
+    if(!claim.holds_stock)continue;
+    if (mirroredClaims.has(claim.request_id)) continue;
     for(const held of claim.items) {
       if(held.item_id!==item._id)continue;
       let start=londonStockLabel(held.start),end=londonStockLabel(held.end);
       if(end<=start){start=start.slice(0,10)+"T00:00";end=shiftStockDate(end.slice(0,10),1)+"T00:00";}
-      occupancy.push({start,end,startInstant:held.start,endInstant:held.end,qty:held.qty,order_id:"shared_claim:"+claim.request_id});
+      occupancy.push({start,end,startInstant:held.start,endInstant:held.end,qty:held.qty,order_id:"shared_claim:"+claim.request_id,stock_source:{kind:"claim",request:claim.request_id,booking:claim.booking_id}});
     }
   }
-  return occupancy;
+  return occupancy.filter(row=>!isRequestOccupancy(row,request));
 }
 
 export function stockForItem(sources: Awaited<ReturnType<typeof loadStockSources>>, item: Doc<"items">, request: StockRequest, includeDetails = true) {
@@ -391,8 +449,8 @@ export function stockForItem(sources: Awaited<ReturnType<typeof loadStockSources
     if(!cache.signature||signature.some((value,index)=>value!==cache.signature![index])){cache.byItem.clear();cache.signature=signature;}
     const id=String(item._id);
     let all=cache.byItem.get(id);
-    if(!all){all=stockOccupancyForItem(sources,item,{...request,thread_id:undefined});cache.byItem.set(id,all);}
-    occupancy=request.thread_id?all.filter(row=>row.order_id!==request.thread_id&&row.order_id!==`checkout:${request.thread_id}`):all;
+    if(!all){all=stockOccupancyForItem(sources,item,{...request,thread_id:undefined,website_booking_id:undefined,shared_claim_request_id:undefined});cache.byItem.set(id,all);}
+    occupancy=all.filter(row=>!isRequestOccupancy(row,request));
   }else occupancy=stockOccupancyForItem(sources,item,request);
   const repair = sources.claims.filter(claimHoldsStock).reduce((n, c) => n + (c.repair_item_ids ?? []).filter((id) => id === item._id).length, 0);
   const result = evaluateStockWindow({ request, owned: item.status === "active" && !item.is_marketing_only && item.qty > 0, total: item.qty, repair, occupancy, blackouts: sources.blackouts.filter((b) => b.item_id === item._id), vacations: sources.vacations }, includeDetails);

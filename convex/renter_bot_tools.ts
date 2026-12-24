@@ -1615,6 +1615,7 @@ export async function performJointStockCheck(
         end_date: a.end_date,
         quantity: candidates[index].qty,
         thread_id: stockThread,
+        account_slug: a.account_slug,
         pickup_time: a.pickup_time,
         return_time: a.return_time,
       }),
@@ -2065,6 +2066,7 @@ export const check_availability = query({
         pickup_time,
         return_time,
         thread_id,
+        account_slug,
       });
       return {
         ...result,
@@ -2081,6 +2083,7 @@ export const check_availability = query({
       pickup_time,
       return_time,
       thread_id,
+      account_slug,
     });
     return {
       ...result,
@@ -3053,6 +3056,7 @@ async function findOwnedAlternatives(
     ? { ...stockForItem(stockSources, targetStockItem, {
         item_name: targetStockItem.name_canonical, start_date, end_date, quantity: quantity ?? 1,
         thread_id: thread_id ?? undefined,
+        account_slug: account_slug ?? undefined,
       }), start_date, end_date } : null;
   const targetStockReceipt = targetCheck?.available === false && targetCheck.owned === false ? targetCheck : null;
   for (const it of ranked) {
