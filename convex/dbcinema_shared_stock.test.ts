@@ -260,6 +260,17 @@ describe("Manager shared stock claim authority", () => {
     expect(await f.send({operation:"checkExecution",args:{id:`booking_${bookingId}`,fingerprint:paid.result.fingerprint,executionKey:`booking_execution_${bookingId}`}})).toMatchObject({status:"capacity_conflict"});
   });
 
+  it("does not assign one mirrored reservation to two active claims", async () => {
+    const f = fixture(), bookingId = "ambiguous-mirror";
+    f.tables.items[0].qty = 2;
+    const first = await f.send(acquire("ambiguous-one", lines, bookingId));
+    expect(await f.send(acquire("ambiguous-two", lines, bookingId))).toMatchObject({status:"confirmed"});
+    f.tables.reservations.push({ _id: "ambiguous-row", _creationTime: 50, status: "pending_review", account_slug: "dbcinema_web", hygglo_order_id: bookingId,
+      start_date: "2035-01-01", end_date: "2035-01-01", order_step: "VERIFIED",
+      site_item_windows: [{ item_id: "camera", start, end: returnAt + 3600000, qty: 1, endExclusive: true, stockWindowVersion: 2, turnaroundBufferMinutes: 60 }] });
+    expect(await f.send({operation:"beginExecution",args:{id:"ambiguous-one",fingerprint:first.result.fingerprint,executionKey:"ambiguous-execution"}})).toMatchObject({status:"capacity_conflict"});
+  });
+
   it("validates every claim revision before releasing any booking claim", async () => {
     const f = fixture();
     const later = [{ ...lines[0], start: start + 5 * 86400000, returnAt: returnAt + 5 * 86400000 }];

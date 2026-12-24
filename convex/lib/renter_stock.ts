@@ -315,8 +315,7 @@ function isRequestOccupancy(row: Occupancy, request: StockRequest): boolean {
     (!!request.website_booking_id && source.account === "dbcinema_web" && source.order === request.website_booking_id) ||
     (!!request.shared_claim_request_id && !!source.mirrored_claim_requests?.includes(request.shared_claim_request_id));
   if (source.kind === "checkout") return !!request.website_booking_id && source.booking === request.website_booking_id;
-  return (!!request.shared_claim_request_id && source.request === request.shared_claim_request_id) ||
-    (!!request.website_booking_id && source.booking === request.website_booking_id);
+  return !!request.shared_claim_request_id && source.request === request.shared_claim_request_id;
 }
 
 /** Shared physical occupancy, including extensions, per-item windows and
@@ -329,29 +328,44 @@ export function stockOccupancyForItem(sources: Awaited<ReturnType<typeof loadSto
     claims.push(claim);
     claimsByBooking.set(claim.booking_id, claims);
   }
+  const quantities = (rows: { item_id: unknown; start: number; end: number; qty: number }[]) => {
+    const out = new Map<string, number>();
+    for (const row of rows) {
+      const key = JSON.stringify([String(row.item_id), row.start, row.end]);
+      out.set(key, (out.get(key) ?? 0) + row.qty);
+    }
+    return out;
+  };
+  const candidates = new Map<Doc<"reservations">, NonNullable<typeof sources.sharedStockClaims>>();
+  const candidateCount = new Map<string, number>();
+  for (const row of sources.reservations) {
+    const windows = row.site_item_windows;
+    if (row.account_slug !== "dbcinema_web" || row.is_obsolete || row.status === "cancelled" || row.status === "completed" ||
+        row.order_step === "REVIEWED" || !row.start_date || !row.end_date || !windows?.length ||
+        !windows.every(w => w.endExclusive === true && w.stockWindowVersion === 2 && w.turnaroundBufferMinutes === TURNAROUND_BUFFER_MINUTES)) continue;
+    const saved = quantities(windows);
+    const matches = (claimsByBooking.get(row.hygglo_order_id ?? "") ?? []).filter(claim => {
+      const held = quantities(claim.items);
+      return saved.size === held.size && [...saved].every(([key, qty]) => held.get(key) === qty);
+    });
+    candidates.set(row, matches);
+    for (const claim of matches) candidateCount.set(claim.request_id, (candidateCount.get(claim.request_id) ?? 0) + 1);
+  }
+  const mirroredClaims = new Set<string>();
+  const reservationMirrors = new Map<Doc<"reservations">, string[]>();
+  for (const [row, matches] of candidates) if (matches.length === 1 && candidateCount.get(matches[0].request_id) === 1) {
+    mirroredClaims.add(matches[0].request_id);
+    reservationMirrors.set(row, [matches[0].request_id]);
+  }
   for (const r of sources.reservations) {
     // RETURNED is Hygglo's next-to-do step: the kit is still with its renter.
     // REVIEWED means return is complete, including while a review is pending.
     if (r.is_obsolete || r.order_step === "REVIEWED" || r.status === "completed") continue;
     if (!r.start_date || !r.end_date) continue;
     if (r.account_slug === "dbcinema_web" && r.site_item_windows !== undefined) {
-      // Exclude a mirrored reservation on claim replay only when its entire
-      // physical allocation exactly matches that claim. Extra/different lines
-      // must remain occupied and cannot be dropped by a matching booking ID.
-      const quantities = (rows: { item_id: unknown; start: number; end: number; qty: number }[]) => {
-        const out = new Map<string, number>();
-        for (const row of rows) {
-          const key = JSON.stringify([String(row.item_id), row.start, row.end]);
-          out.set(key, (out.get(key) ?? 0) + row.qty);
-        }
-        return out;
-      };
-      const saved = quantities(r.site_item_windows);
-      const mirrored_claim_requests = (claimsByBooking.get(r.hygglo_order_id ?? "") ?? []).filter(claim => {
-        const held = quantities(claim.items);
-        return r.site_item_windows!.every(w => w.endExclusive === true && w.stockWindowVersion === 2 && w.turnaroundBufferMinutes === TURNAROUND_BUFFER_MINUTES) &&
-          saved.size > 0 && saved.size === held.size && [...saved].every(([key, qty]) => held.get(key) === qty);
-      }).map(claim => claim.request_id);
+      // Only a unique complete match can identify a claim and reservation as
+      // the same allocation; ambiguous or partial matches remain occupied.
+      const mirrored_claim_requests = reservationMirrors.get(r) ?? [];
       const stock_source = {kind:"reservation" as const,account:r.account_slug,order:r.hygglo_order_id,mirrored_claim_requests};
       const windows = r.site_item_windows.filter(w => String(w.item_id) === String(item._id));
       for (const w of windows) {
@@ -409,18 +423,7 @@ export function stockOccupancyForItem(sources: Awaited<ReturnType<typeof loadSto
   }
   for(const claim of sources.sharedStockClaims??[]) {
     if(!claim.holds_stock)continue;
-    const mirrored = claim.booking_id !== undefined && sources.reservations.some(reservation => {
-      if (reservation.account_slug !== "dbcinema_web" || reservation.hygglo_order_id !== claim.booking_id ||
-          reservation.is_obsolete || reservation.status === "cancelled" || reservation.status === "completed" ||
-          reservation.order_step === "REVIEWED" || !reservation.site_item_windows?.length) return false;
-      const windows = new Map<string, number>();
-      for (const window of reservation.site_item_windows) {
-        const key = JSON.stringify([String(window.item_id), window.start, window.end]);
-        windows.set(key, (windows.get(key) ?? 0) + window.qty);
-      }
-      return claim.items.every(held => (windows.get(JSON.stringify([String(held.item_id), held.start, held.end])) ?? 0) >= held.qty);
-    });
-    if (mirrored) continue;
+    if (mirroredClaims.has(claim.request_id)) continue;
     for(const held of claim.items) {
       if(held.item_id!==item._id)continue;
       let start=londonStockLabel(held.start),end=londonStockLabel(held.end);

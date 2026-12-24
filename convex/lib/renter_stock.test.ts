@@ -394,4 +394,13 @@ describe('query-local physical occupancy reuse',()=>{
   expect(stockForItem(checked,item,{...request,website_booking_id:'same'}).free_units).toBe(2);
   expect(stockForItem(checked,item,{...request,account_slug:'other',thread_id:'same'}).free_units).toBe(2);
  });
+ it.each([true,false])('does not self-exclude an ambiguous mirror shared by two claims (cached=%s)',(cached)=>{
+  const sources=source(),start=Date.parse('2026-10-02T00:00Z'),end=Date.parse('2026-10-04T23:00Z');
+  sources.reservations=[{...booking('site'),account_slug:'dbcinema_web',site_item_windows:[{item_id:'camera',qty:1,start,end,endExclusive:true,stockWindowVersion:2,turnaroundBufferMinutes:60}]}];
+  sources.sharedStockClaims=['one','two'].map(request_id=>({holds_stock:true,request_id,booking_id:'site',items:[{item_id:'camera',qty:1,start,end}]}));
+  const checked={...sources,occupancyCache:cached?sources.occupancyCache:undefined};
+  expect(stockForItem(checked,item,request).free_units).toBe(0);
+  expect(stockForItem(checked,item,{...request,shared_claim_request_id:'one'}).free_units).toBe(1);
+  expect(stockForItem(checked,item,{...request,website_booking_id:'site'}).free_units).toBe(1);
+ });
 });
