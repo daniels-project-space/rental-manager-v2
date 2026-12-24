@@ -51,7 +51,8 @@ jobs:
       - name: Check deployment dependency boundaries and publisher contracts
         run: |
           node scripts/deployment-inputs.mjs
-          node --test scripts/deployment-impact.test.mjs scripts/backend-publisher.test.mjs scripts/renter-bot-lab-existing-backend.test.mjs scripts/renter-bot-lab-build-guard.test.mjs scripts/check-no-graphify-traces.test.mjs .github/scripts/backup-to-r2.test.mjs
+          node --test scripts/deployment-impact.test.mjs scripts/backend-publisher.test.mjs scripts/renter-bot-lab-existing-backend.test.mjs scripts/renter-bot-lab-build-guard.test.mjs scripts/check-no-graphify-traces.test.mjs scripts/qualify-renter-bot-lab-bridge.test.mjs .github/scripts/backup-to-r2.test.mjs
+          node scripts/qualify-renter-bot-lab-bridge.mjs
       - name: Classify changed deployment inputs
         id: impact
         env:
