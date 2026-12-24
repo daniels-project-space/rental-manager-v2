@@ -16,7 +16,7 @@ function fixture() {
   fs.writeFileSync(path.join(dir, "scripts/check-shared-stock-implementation.mjs"), "process.exit(0);\n");
   fs.writeFileSync(path.join(dir,"rules.json"), JSON.stringify(LAB_POLICY_RULES.map(row => ({ category: row.category, rule_kind: row.name, enabled: true, rule_body: "owner-customized" }))));
   fs.writeFileSync(path.join(dir,"memories.json"), JSON.stringify(LAB_POLICY_MEMORIES.map(row => ({ ...row, content: "owner-customized" }))));
-  const stub = `const fs=require('node:fs');const a=process.argv.slice(2);const name=require('./package.json').name;fs.appendFileSync(process.env.LAB_TEST_LOG,JSON.stringify({name,command:a.slice(0,2)})+'\\n');if(name==='convex'&&a[0]==='data')process.stdout.write(process.env.LAB_TEST_PREFLIGHT_BAD==='1'?'[]':fs.readFileSync(a[1]+'.json','utf8'));if(name==='convex'&&a[0]==='run'&&process.env.LAB_TEST_VERIFY_FAIL==='1')process.exit(2);`;
+  const stub = `const fs=require('node:fs');const a=process.argv.slice(2);const name=require('./package.json').name;fs.appendFileSync(process.env.LAB_TEST_LOG,JSON.stringify({name,command:a.slice(0,2)})+'\\n');if(name==='convex'&&a[0]==='data')process.stdout.write(process.env.LAB_TEST_PREFLIGHT_BAD==='1'?'[]':fs.readFileSync(a[1]+'.json','utf8'));if(name==='convex'&&a[0]==='deploy'&&process.env.LAB_TEST_CONCURRENT_CHANGE==='1')fs.writeFileSync('concurrent-policy-change','1');if(name==='convex'&&a[0]==='run'&&(process.env.LAB_TEST_VERIFY_FAIL==='1'||fs.existsSync('concurrent-policy-change')))process.exit(2);`;
   for (const name of ["convex", "next"]) {
     const dirName = path.join(dir, "node_modules", name); fs.mkdirSync(dirName, { recursive: true });
     fs.writeFileSync(path.join(dirName, "package.json"), JSON.stringify({ name, bin: { [name]: "cli.cjs" } }));
@@ -59,5 +59,13 @@ test("a failed read-only policy verification prevents release without running th
     const result = f.run({ LAB_TEST_VERIFY_FAIL: "1" }); assert.notEqual(result.status, 0);
     const calls = f.calls(); assert(calls.some(call => call.command[1] === "renter_bot_seed:verifyLabLocationPolicy"));
     assert(!calls.some(call => call.command[1] === "renter_bot_lab_actions:seedLabLocationPolicy"));
+  } finally { cleanup(f); }
+});
+test("a concurrent policy change cannot leave a newer Lab backend behind an older website", { todo: "Rollout ownership and recovery are not implemented" }, () => {
+  const f = fixture(); try {
+    const result = f.run({ LAB_TEST_CONCURRENT_CHANGE: "1" }); assert.notEqual(result.status, 0);
+    const calls = f.calls();
+    assert(!calls.some(call => call.command[0] === "deploy") || calls.some(call => call.command[0] === "restore-compatible-lab"),
+      "a rejected website release must not strand the old website on an incompatible Lab backend");
   } finally { cleanup(f); }
 });
