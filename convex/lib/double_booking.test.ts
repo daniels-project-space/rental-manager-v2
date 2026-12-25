@@ -250,6 +250,9 @@ describe("computeWorstOverlap — FX3 scenario", () => {
 });
 
 describe("extension occupancy", () => {
+  it("does not treat two matching names as proof of the same physical commitment", () => {
+    expect(extensionOccupancyQty([{ renter_name: "Fixture Renter", qty: 1 }, { renter_name: "Fixture Renter", qty: 1 }])).toBe(2);
+  });
   it("counts the live extension pair once with normalized names", () => {
     expect(extensionOccupancyQty([{ renter_name: "Gwilym Lewis-Brooke", qty: 1 }, { renter_name: "  GWILYM   Lewis-Brooke ", qty: 1 }])).toBe(1);
   });

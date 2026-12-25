@@ -64,6 +64,12 @@ describe("actual private shared-stock snapshot",()=>{
   const f=fixture();f.tables.reservations=[f.rental({hygglo_order_id:"first",renter_id:"renter"}),f.rental({_id:"extension",hygglo_order_id:"second",renter_id:"renter",start_date:"2027-01-02",end_date:"2027-01-03"}),f.rental({_id:"independent",hygglo_order_id:"third",renter_id:"different",start_date:"2027-01-02",end_date:"2027-01-02"})];
   const result=await f.run();expect(result.units[0].windows.map((w:any)=>w.qty)).toEqual([1,2,1]);const sources=await loadStockSources({db:f.db} as any),quote=stockForItem(sources,sources.items[0],{item_name:"Sony FX3",start_date:"2027-01-02",end_date:"2027-01-02"});expect(quote.free_units).toBe(1);expect(result.units[0].quantityOwned-Math.max(...result.units[0].windows.map((w:any)=>w.qty))).toBe(quote.free_units);
  });
+ it("does not collapse separate matching orders in the storefront snapshot",async()=>{
+  const f=fixture();f.tables.reservations=[f.rental({_id:"fixture-a",hygglo_order_id:"fixture-a",renter_id:"fixture-renter"}),f.rental({_id:"fixture-b",hygglo_order_id:"fixture-b",renter_id:"fixture-renter"})];
+  const result=await f.run();const sources=await loadStockSources({db:f.db} as any);
+  const quote=stockForItem(sources,sources.items[0],{item_name:"Sony FX3",start_date:"2027-01-01",end_date:"2027-01-02",quantity:2});
+  expect(result.units[0].windows.map((w:any)=>w.qty)).toEqual([2]);expect(quote.available).toBe(false);expect(quote.free_units).toBe(1);
+ });
  it("ends forecast occupancy at the booked return without clearing custody",async()=>{
   vi.useFakeTimers();vi.setSystemTime(new Date("2026-10-08"));const f=fixture();f.tables.reservations=[f.rental({status:"ongoing",order_step:"DELIVERED",start_date:"2026-08-01",end_date:"2026-08-02"})];let result=await f.run();expect(result.units[0].windows[0].end).toBe(ms("2026-08-03T00:00")+3600000);expect(f.tables.reservations[0].status).toBe("ongoing");f.tables.reservations[0].order_step="REVIEWED";result=await f.run();expect(result.units[0].windows).toEqual([]);
  });
