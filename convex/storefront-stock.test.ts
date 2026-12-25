@@ -88,7 +88,8 @@ describe("actual owner-confirmed custody and private shared stock",()=>{
   }
   expect(Math.max(...(await f.run()).units[0].windows.map((w:any)=>w.qty))).toBe(1);
   f.tables.reservations[0].end_date="2027-01-03";
-  expect(Math.max(...(await f.run()).units[0].windows.map((w:any)=>w.qty))).toBe(3);
+  const source=await loadStockSources(f.ctx),quote=stockForItem(source,source.items[0],{item_name:"Sony FX3",start_date:"2027-01-02",end_date:"2027-01-02"});
+  expect({occupied:Math.max(...(await f.run()).units[0].windows.map((w:any)=>w.qty)),free:quote.free_units}).toEqual({occupied:3,free:0});
  });
  it("does not crash the owner controls when a reference is not found",async()=>{
   const f=pair();expect((await (custodyState as any)._handler(f.ctx,{...f.args,original_order_id:"does-not-exist"})).candidates).toEqual([]);

@@ -92,6 +92,12 @@ describe("actual dashboard conflicts share checkout stock windows",()=>{
   linked[1].return_time="17:00";linked[1].end_date="2026-10-10";
   expect((await stats(context([...linked,independent],{items:[{...item,qty:2}]}))).conflicts[0].overlap_count).toBe(3);
  });
+ it("does not collapse children after their original custody source changes",async()=>{
+  const linked=[rental("original",{renter_name:"Fixture renter"}),rental("child-a",{renter_name:"Fixture renter"}),rental("child-b",{renter_name:"Fixture renter"})].map(r=>({...r,stock_custody_group_id:"original",stock_custody_provenance:{source:"owner_confirmation",account_slug:r.account_slug,order_id:r.hygglo_order_id,renter_key:custodyRenterKey(r),units_key:custodyUnitsKey(new Map([["lens",1]])),start_date:r.start_date,end_date:r.end_date,confirmed_at:1,confirmed_by:"fixture-owner",note:"Fixture owner confirmed the same physical kit."}}));
+  linked[0].end_date="2026-10-10";
+  const result=await stats(context(linked,{items:[{...item,qty:2}]}));
+  expect(result.conflicts[0]?.overlap_count).toBe(3);
+ });
  it("compares elapsed instants correctly within London's repeated autumn clock",async()=>{
   vi.setSystemTime(new Date("2026-10-25T12:00:00Z"));
   const window=(start:string,end:string)=>({item_id:"lens",start:Date.parse(start),end:Date.parse(end),qty:1,endExclusive:true,stockWindowVersion:2,turnaroundBufferMinutes:60});

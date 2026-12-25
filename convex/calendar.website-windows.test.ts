@@ -92,6 +92,12 @@ it('rejects caches made before paid pending commitments were included',async()=>
 
 describe("grouped calendar tiles retain separate physical orders",()=>{
  const order=(id:string,extra:Record<string,unknown>={})=>({_id:id,_creationTime:1,hygglo_order_id:id,account_slug:"leo",renter_name:"Same renter",status:"confirmed",start_date:"2026-10-05",end_date:"2026-10-06",resolved_items:[{item_id:"camera",qty:1,confidence:1}],...extra});
+ it("does not collapse linked children after their original changes",async()=>{
+  const linked=[order("original"),order("child-a"),order("child-b")].map(row=>({...row,stock_custody_group_id:"original",stock_custody_provenance:{source:"owner_confirmation",account_slug:"leo",order_id:row.hygglo_order_id,renter_key:custodyRenterKey(row as any),units_key:custodyUnitsKey(new Map([["camera",1]])),start_date:row.start_date,end_date:row.end_date,confirmed_at:1,confirmed_by:"fixture-owner",note:"Fixture owner confirmed continuous custody."}}));
+  linked[0].end_date="2026-10-07";
+  const days=await computeStripLive(context(linked),{accountSlug:"leo",startDate:"2026-10-05",days:2});
+  expect(days[0].pickups[0].items.map(i=>i.qty)).toEqual([3]);
+ });
  it("shows a confirmed continuous allocation once, plus an independent kit for the same renter",async()=>{
   const shared=[order("original"),order("extension")].map(row=>({...row,stock_custody_group_id:"original",stock_custody_provenance:{source:"owner_confirmation",account_slug:"leo",order_id:row.hygglo_order_id,renter_key:custodyRenterKey(row as any),units_key:custodyUnitsKey(new Map([["camera",1]])),start_date:row.start_date,end_date:row.end_date,confirmed_at:1,confirmed_by:"owner",note:"Owner confirmed the customer retained this same physical kit."}}));
   const days=await computeStripLive(context([...shared,order("independent")]),{accountSlug:"leo",startDate:"2026-10-05",days:2});
