@@ -77,6 +77,19 @@ describe("actual owner-confirmed custody and private shared stock",()=>{
   expect((await f.state()).linked).toBe(false);
   expect(Math.max(...(await f.run()).units[0].windows.map((w:any)=>w.qty))).toBe(3);
  });
+ it("does not keep children grouped when their shared original changes",async()=>{
+  const f=pair();
+  for (const order_id of ["extension","independent"]) {
+   const args={account_slug:f.args.account_slug,order_id};
+   const state=await (custodyState as any)._handler(f.ctx,args);
+   const original=state.candidates.find((row:any)=>row.order_id==="original");
+   expect(original).toBeDefined();
+   await (confirmCustody as any)._handler(f.ctx,{...args,original_order_id:"original",basis:original.basis,note,retained_equipment:true});
+  }
+  expect(Math.max(...(await f.run()).units[0].windows.map((w:any)=>w.qty))).toBe(1);
+  f.tables.reservations[0].end_date="2027-01-03";
+  expect(Math.max(...(await f.run()).units[0].windows.map((w:any)=>w.qty))).toBe(3);
+ });
  it("does not crash the owner controls when a reference is not found",async()=>{
   const f=pair();expect((await (custodyState as any)._handler(f.ctx,{...f.args,original_order_id:"does-not-exist"})).candidates).toEqual([]);
  });
