@@ -830,3 +830,64 @@ it('imports legacy not-required cancellation history without granting verificati
  expect(paid).toMatchObject({status:'pending_review',order_step:'VERIFIED'});expect(realisedMonthRevenue([paid],'2035-01','dbcinema_web').netGbp).toBe(0);expect(queueNotificationEvents).not.toHaveBeenCalled();
  for(const flag of ['approved','documentsApproved'])await expect(invoke(upsertSiteBookingsBatch,ctx,{bookings:[booking({revision:2,verification:{...legacy,archiveReady:true,[flag]:true}})],reconcile:false})).rejects.toThrow(/Inconsistent website/);
 });
+
+describe('cross-backend truth fixes (website rentals in Rental Manager)',()=>{
+ afterEach(()=>{vi.unstubAllEnvs();vi.unstubAllGlobals();});
+ const start=Date.UTC(2035,0,12,9),end=Date.UTC(2035,0,12,18);
+ it('keys each website item photo hint by its own item and never labels an item with a kit shot',async()=>{
+  const {ctx,rows}=database();
+  const fx3=await ctx.db.insert('items',{name_canonical:'Sony FX3',image_url:'https://img.example.invalid/fx3.jpg'});
+  const lens=await ctx.db.insert('items',{name_canonical:'Sony GM 24-70mm f2.8',image_url:'https://img.example.invalid/2470.jpg'});
+  const tripod=await ctx.db.insert('items',{name_canonical:'Small rig tripod',image_url:'https://img.example.invalid/tripod.jpg'});
+  const w=(id:string,listingId:string)=>({rmv2ItemId:id,listingId,qty:1,start,end});
+  const b=booking({lineItems:[
+   {listingId:'kit',title:'FX3 + 24-70 kit',qty:1,units:[],imageUrl:'https://dbcinemarentals.com/kit.jpg'},
+   {listingId:'tripod',title:'Tripod',qty:1,units:[],imageUrl:'https://dbcinemarentals.com/tripod-listing.jpg'}],
+   physicalReservations:[w(fx3,'kit'),w(lens,'kit'),w(tripod,'tripod')]});
+  await invoke(upsertSiteBookingsBatch,ctx,{bookings:[b],reconcile:false});
+  const row=()=>[...rows.values()].find(r=>r.table==='reservations');
+  const expected={[fx3]:'https://img.example.invalid/fx3.jpg',[lens]:'https://img.example.invalid/2470.jpg',[tripod]:'https://dbcinemarentals.com/tripod-listing.jpg'};
+  expect(Object.fromEntries(row().image_hints.map((h:any)=>[h.item_id,h.image_url]))).toEqual(expected);
+  // Hashed fields keep catalogue photos, so saved same-revision mirrors never conflict.
+  expect([...row().photos_urls].sort()).toEqual(['https://img.example.invalid/2470.jpg','https://img.example.invalid/fx3.jpg','https://img.example.invalid/tripod.jpg']);
+  // An existing legacy row (name-keyed hints) gets item-keyed hints on an unchanged replay.
+  await ctx.db.patch(row()._id,{image_hints:[{item_name:'Sony FX3',item_name_normalised:'sonyfx3',image_url:'https://img.example.invalid/fx3.jpg',source:'manual_override',captured_at:1}]});
+  const replay=await invoke(upsertSiteBookingsBatch,ctx,{bookings:[b],reconcile:false});
+  expect(replay.receipts[0]).toMatchObject({outcome:'unchanged'});
+  expect(Object.fromEntries(row().image_hints.map((h:any)=>[h.item_id,h.image_url]))).toEqual(expected);
+ });
+ it('skips one malformed booking and one malformed review fact while syncing every other row',async()=>{
+  vi.stubEnv('DBCINEMA_CONVEX_URL','https://website.example.invalid');vi.stubEnv('DBCINEMA_ADMIN_TOKEN','fixture-token');
+  const {ctx,rows}=database();
+  const id=await ctx.db.insert('items',{name_canonical:'Sony FX3'});
+  const ok=(bid:string)=>booking({id:bid,physicalReservations:[{rmv2ItemId:id,qty:1,start,end}]});
+  const malformed=booking({id:'malformed',physicalReservations:[{rmv2ItemId:'missing-item',qty:1,start,end}]});
+  const facts=[{id:'bad-fact',revision:0,status:'pending_verification'},{id:'review-ok',revision:3,status:'pending_verification',rentalRevenue:moneyReceipt(6500)}];
+  vi.stubGlobal('fetch',vi.fn(async()=>Response.json({status:'success',value:{authorized:true,bookings:[ok('a'),malformed,ok('b'),ok('c')],stockReviewFinancial:facts,isDone:true}})));
+  const actionCtx={...ctx,runMutation:async(ref:unknown,args:any)=>getFunctionName(ref as any).endsWith('upsertStockReviewFinancialBatch')
+   ? invoke(upsertStockReviewFinancialBatch,ctx,args) : invoke(upsertSiteBookingsBatch,ctx,args)};
+  const result=await invoke(syncDbcinemaWeb,actionCtx,{});
+  // (The in-memory fixture is not transactional, so the upserted count is not asserted.)
+  expect(result).toMatchObject({ok:true,failed_bookings:2,conflicting_revisions:0});
+  expect(result.failures.map((f:any)=>f.id)).toEqual(['malformed','bad-fact']);
+  expect([...rows.values()].filter(r=>r.table==='reservations').map(r=>r.hygglo_order_id).sort()).toEqual(['a','b','c','review-ok']);
+ });
+ it('replaces a same-revision money-only placeholder with the paid allocation and keeps it on later money-only polls',async()=>{
+  const {ctx,rows}=database();
+  const id=await ctx.db.insert('items',{name_canonical:'Sony A7 V',image_url:'https://img.example.invalid/a7v.jpg'});
+  const fact={id:'paid-pending',revision:4,status:'pending_verification',rentalRevenue:moneyReceipt(18300)};
+  await invoke(upsertStockReviewFinancialBatch,ctx,{facts:[fact]});
+  const row=()=>[...rows.values()].find(r=>r.table==='reservations'&&r.hygglo_order_id==='paid-pending');
+  expect(row()).toMatchObject({site_financial_only:true,site_item_windows:[]});
+  const full=booking({id:'paid-pending',revision:4,status:'pending_verification',checkoutPaidAt:Date.UTC(2026,11,17),verification:verification(),rentalRevenue:moneyReceipt(18300),
+   physicalReservations:[{rmv2ItemId:id,qty:1,start:Date.UTC(2035,0,22,10),end:Date.UTC(2035,0,25,18)}]});
+  const res=await invoke(upsertSiteBookingsBatch,ctx,{bookings:[full],reconcile:false});
+  expect(res.receipts[0]).toMatchObject({bookingId:'paid-pending',outcome:'applied'});
+  expect(row()).toMatchObject({status:'pending_review',site_revision:4});expect(row().site_financial_only).toBeUndefined();
+  expect(row().site_item_windows).toHaveLength(1);
+  expect([...rows.values()].filter(r=>r.table==='website_stock_review_alerts')).toHaveLength(0);
+  await invoke(upsertStockReviewFinancialBatch,ctx,{facts:[fact]});
+  expect(row().site_item_windows).toHaveLength(1);expect(row().site_stock_review).toBeUndefined();
+  expect((await invoke(upsertSiteBookingsBatch,ctx,{bookings:[full],reconcile:false})).receipts[0]).toMatchObject({outcome:'unchanged'});
+ });
+});

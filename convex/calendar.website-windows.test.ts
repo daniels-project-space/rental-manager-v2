@@ -293,3 +293,46 @@ describe("Return Hub Website final equipment handover", () => {
     }
   });
 });
+
+describe("website mirror item photos (cross-backend truth fix)",()=>{
+ const photo=(name:string)=>`https://pub.example.invalid/${name}.jpg`;
+ const three=[{_id:"fx3",name_canonical:"Sony FX3",kind:"camera",status:"active",qty:3,image_url:photo("fx3")},{_id:"gm2470",name_canonical:"Sony GM 24-70mm f2.8",kind:"lens",status:"active",qty:2,image_url:photo("gm2470")},{_id:"ninja",name_canonical:"Atomos Ninja V",kind:"monitor",status:"active",qty:1,image_url:photo("ninja")}];
+ const w=(id:string)=>({item_id:id,start:ms("2026-10-05"),end:ms("2026-10-06"),qty:1,pickupTime:"09:00",returnTime:"18:00"});
+ // Reproduces the live row: legacy name-keyed hints whose FIRST photo used to label every tile,
+ // and hygglo_items stored under the dbcinema_web account so product lookups miss.
+ const rental=(extra:any={})=>({_id:"web-3",_creationTime:1,account_slug:"dbcinema_web",hygglo_order_id:"web-3",status:"confirmed",order_step:"BOOKED_AFTER_VERIFIED",start_date:"2026-10-05",end_date:"2026-10-06",pickup_time:"09:00",return_time:"18:00",renter_name:"Client",
+  items:three.map(i=>({item_name:i.name_canonical,qty:1})),hygglo_items:[{product_id:973616,name:"Sony FX3",qty:1,image_url:photo("listing-973616")}],
+  image_hints:[{item_name:"Sony FX3",item_name_normalised:"sonyfx3",image_url:photo("listing-973616"),source:"manual_override",captured_at:1}],
+  site_item_windows:three.map(i=>w(i._id)),...extra});
+ const ctxFor=(rows:any[],items:any[])=>({db:{get:async()=>null,query:(table:string)=>{
+  let result=[...(({reservations:rows,items} as Record<string,any[]>)[table]??[])];const index:any={};
+  for(const op of ["eq","gte","lte","lt","gt"])index[op]=(field:string,value:any)=>{result=result.filter(r=>op==="eq"?r[field]===value:op==="gte"?r[field]>=value:op==="lte"?r[field]<=value:op==="lt"?r[field]<value:r[field]>value);return index;};
+  const q:any={withIndex:(_:string,fn:any)=>{fn?.(index);return q;},collect:async()=>result,first:async()=>result[0]??null,unique:async()=>result[0]??null,take:async(n:number)=>result.slice(0,n)};return q;
+ }}} as any);
+ async function views(rows:any[],items:any[]){
+  const ctx=ctxFor(rows,items);
+  const strip=await computeStripLive(ctx,{accountSlug:"dbcinema_web",startDate:"2026-10-05",days:7});
+  const week=await computeWeeklyLive(ctx,{accountSlug:"dbcinema_web",weekStartDate:"2026-10-05"});
+  const gantt=await (getGanttWeek as any)._handler(ctx,{accountSlug:"dbcinema_web",weekStartIso:"2026-10-05"});
+  const stripImages=Object.fromEntries(strip[0].pickups[0].items.map((i:any)=>[i.itemId,i.imageUrl]));
+  const weekImages=Object.fromEntries(week.days[0].reservations[0].items.map((i:any)=>[i.name,i.imageUrl]));
+  const ganttImages=Object.fromEntries(gantt.items.map((i:any)=>[i.item_id,i.blocks[0]?.image_url]));
+  return {stripImages,weekImages,ganttImages};
+ }
+ it("renders 3 distinct item photos for a 3-item website booking in strip, weekly and gantt",async()=>{
+  const {stripImages,weekImages,ganttImages}=await views([rental()],three);
+  const expected={fx3:photo("fx3"),gm2470:photo("gm2470"),ninja:photo("ninja")};
+  expect(stripImages).toEqual(expected);
+  expect(ganttImages).toEqual(expected);
+  expect(new Set(Object.values(weekImages)).size).toBe(3);
+  expect(Object.values(weekImages)).toEqual(expect.arrayContaining(Object.values(expected)));
+ });
+ it("prefers an item-keyed website line photo and never borrows another item's photo",async()=>{
+  const shared=[{...three[0],image_url:photo("kit-shot")},{...three[1],image_url:photo("kit-shot")},three[2]];
+  const hints=[{item_name:"Atomos Ninja V",item_name_normalised:"atomosninjav",image_url:photo("ninja-listing"),source:"manual_override",captured_at:1,item_id:"ninja"}];
+  const {stripImages,ganttImages}=await views([rental({image_hints:hints})],shared);
+  // A kit shot shared by two catalogue items labels neither; the hint labels only its own item.
+  expect(stripImages).toEqual({fx3:null,gm2470:null,ninja:photo("ninja-listing")});
+  expect(ganttImages).toEqual({fx3:null,gm2470:null,ninja:photo("ninja-listing")});
+ });
+});

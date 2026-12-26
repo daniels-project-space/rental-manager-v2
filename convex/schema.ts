@@ -698,6 +698,7 @@ const operationalSchema = defineSchema({
         v.literal("manual_override"),        // future: owner-set in admin UI
       ),
       captured_at: v.number(),               // ms
+      item_id: v.optional(v.id("items")),    // website mirrors: the exact physical item this photo shows
     }))),
     /** PASS-9: raw Hygglo per-rental items array — AUTHORITATIVE for dashboard
      *  tile imagery. Bypasses any cross-rental matching against the global

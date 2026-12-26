@@ -142,8 +142,13 @@ describe("Manager shared stock claim authority", () => {
     expect(await f.send(paid())).toMatchObject({ status: "request_conflict" });
     expect(await f.send(paid({ bookingRevision: 10, paymentEvidence: { ...args.paymentEvidence, paidAt: start - 2000 } }))).toMatchObject({ status: "request_conflict" });
     expect(await f.send(paid({ bookingRevision: 10, paymentEvidence: { ...args.paymentEvidence, paymentIntentId: "pi_changed" } }))).toMatchObject({ status: "request_conflict" });
-    expect(await f.send(paid({ bookingRevision: 10, items: [{ ...lines[0], returnAt: returnAt + 3600000 }] }))).toMatchObject({ status: "request_conflict" });
-    expect(f.tables.dbcinema_shared_stock_claims[0]).toMatchObject({ booking_revision: 9, holds_stock: true });
+    // A newer revision may move the windows of the same paid hold (time or buffer change).
+    const moved = [{ ...lines[0], returnAt: returnAt + 3600000 }];
+    expect(await f.send(paid({ bookingRevision: 10, items: moved }))).toMatchObject({ status: "confirmed", result: { outcome: "execution_started", holdsStock: true, replayed: false } });
+    expect(await f.send(paid({ bookingRevision: 10, items: moved }))).toMatchObject({ status: "confirmed", result: { replayed: true } });
+    expect(await f.send(paid({ bookingRevision: 10 }))).toMatchObject({ status: "request_conflict" });
+    expect(f.tables.dbcinema_shared_stock_claims).toHaveLength(1);
+    expect(f.tables.dbcinema_shared_stock_claims[0]).toMatchObject({ booking_revision: 10, holds_stock: true, items: [{ end: returnAt + 3600000 + 3600000 }] });
     expect(await f.send(release(10))).toMatchObject({ status: "confirmed", result: { releasedClaims: 1 } });
     expect(await f.send(paid({ bookingRevision: 11 }))).toMatchObject({ status: "request_conflict" });
     expect(f.tables.dbcinema_shared_stock_claims[0]).toMatchObject({ status: "released", holds_stock: false });
@@ -270,5 +275,34 @@ describe("Manager shared stock claim authority", () => {
     vi.stubEnv("SHARED_STOCK_AUTHORITY_EXPERIMENTAL", "true");
     expect((await route._handler({ runMutation }, makeRequest("synthetic-manager-secret-123456789012345"))).status).toBe(200);
     expect(runMutation).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("paid pending-verification hold amends (cross-backend truth fix)", () => {
+  it("amends the same paid hold when a newer revision changes its time or buffer, idempotently, and still holds the unit", async () => {
+    const f = fixture();
+    const bookingId = "paid-didit-pending";
+    const args = { requestId: `booking_${bookingId}`, bookingId, bookingRevision: 3, verificationState: "pending", paymentEvidence: { status: "succeeded", paymentIntentId: "pi_test_only", paidAt: start - 1000 }, items: lines };
+    const paid = (changes: Partial<typeof args> = {}) => ({ operation: "acquirePaidBooking", args: { ...args, ...changes } });
+    expect(await f.send(paid())).toMatchObject({ status: "confirmed", result: { holdsStock: true } });
+    // The website already mirrored revision 3 as a paid pending rental.
+    f.tables.reservations.push({
+      _id: "paid-mirror", _creationTime: 50, status: "pending_review", account_slug: "dbcinema_web", hygglo_order_id: bookingId,
+      start_date: "2035-01-01", end_date: "2035-01-01", order_step: "VERIFIED",
+      site_item_windows: [{ item_id: "camera", start, end: returnAt + 3600000, qty: 1, endExclusive: true, stockWindowVersion: 2, turnaroundBufferMinutes: 60 }],
+    });
+    // Revision 4 moves pickup 30 min later and return 2 h later (explicit times / buffer change).
+    const moved = [{ itemId: "camera", start: start + 1800000, returnAt: returnAt + 7200000, quantity: 1 }];
+    const amend = await f.send(paid({ bookingRevision: 4, items: moved }));
+    expect(amend).toMatchObject({ status: "confirmed", result: { operation: "acquirePaidBooking", outcome: "execution_started", holdsStock: true, replayed: false } });
+    expect(await f.send(paid({ bookingRevision: 4, items: moved }))).toEqual({ ...amend, result: { ...amend.result, replayed: true } });
+    expect(f.tables.dbcinema_shared_stock_claims).toHaveLength(1);
+    expect(f.tables.dbcinema_shared_stock_claims[0]).toMatchObject({ booking_revision: 4, status: "execution_started", holds_stock: true, items: [{ item_id: "camera", start: start + 1800000, qty: 1 }] });
+    // A changed receipt or an older revision is still refused.
+    expect(await f.send(paid({ bookingRevision: 5, items: moved, paymentEvidence: { ...args.paymentEvidence, paymentIntentId: "pi_other" } }))).toMatchObject({ status: "request_conflict" });
+    expect(await f.send(paid({ bookingRevision: 3 }))).toMatchObject({ status: "request_conflict" });
+    // The amended hold still reserves the only unit against another booking.
+    const other = { ...args, requestId: "booking_other-paid", bookingId: "other-paid", bookingRevision: 1, items: moved };
+    expect(await f.send({ operation: "acquirePaidBooking", args: other })).toMatchObject({ status: "capacity_conflict" });
   });
 });
