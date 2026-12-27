@@ -41,6 +41,19 @@ import { dateTransferBlocksOrdinaryMirror, processDateStockTransfer, type DateSt
 
 const upsertBatchRef = internal.sync_dbcinema_web.upsertSiteBookingsBatch;
 
+/** Apply rows in one write; on failure, bisect so only the failing rows are skipped. */
+export async function applyIsolated<T>(rows: T[], apply: (rows: T[]) => Promise<void>, skip: (row: T, error: unknown) => void): Promise<void> {
+  try {
+    await apply(rows);
+  } catch (error) {
+    if (!rows.length) throw error;
+    if (rows.length === 1) return skip(rows[0], error);
+    const half = Math.floor(rows.length / 2);
+    await applyIsolated(rows.slice(0, half), apply, skip);
+    await applyIsolated(rows.slice(half), apply, skip);
+  }
+}
+
 function londonCalendarDate(timestamp: number): string {
   const parts = new Intl.DateTimeFormat("en-GB", {
     timeZone: "Europe/London", year: "numeric", month: "2-digit", day: "2-digit",
@@ -74,7 +87,7 @@ function websitePaymentDate(paidAt: number | null | undefined) {
 }
 
 type SiteUnit = { hyggloProductId: number; qty: number };
-type SiteLine = { title: string; qty: number; start: number; end: number; units: SiteUnit[] };
+type SiteLine = { title: string; qty: number; start: number; end: number; units: SiteUnit[]; listingId?: string; imageUrl?: string | null };
 type SiteBooking = {
   id: string;
   revision?: number;
@@ -105,12 +118,12 @@ type SiteBooking = {
   dateStockTransfer?: unknown;
   stockReconciliation?: unknown;
   stockApplicationReceipt?: unknown;
-  physicalReservations?: Array<{rmv2ItemId: string | null; hyggloProductId?: number | null; qty: number; start: number; end: number; pickupTime?: string | null; returnTime?: string | null; endExclusive?: boolean; stockWindowVersion?: number; turnaroundBufferMinutes?:number; pickupDate?:string; returnDate?:string}>;
+  physicalReservations?: Array<{rmv2ItemId: string | null; listingId?: string | null; hyggloProductId?: number | null; qty: number; start: number; end: number; pickupTime?: string | null; returnTime?: string | null; endExclusive?: boolean; stockWindowVersion?: number; turnaroundBufferMinutes?:number; pickupDate?:string; returnDate?:string}>;
 };
 
 export const syncDbcinemaWeb = internalAction({
   args: {},
-  handler: async (ctx): Promise<{ ok: boolean; reason?: string; upserted?: number; mapped_units?: number; unmapped_units?: number; conflicting_revisions?: number }> => {
+  handler: async (ctx): Promise<{ ok: boolean; reason?: string; upserted?: number; mapped_units?: number; unmapped_units?: number; conflicting_revisions?: number; failed_bookings?: number; failures?: Array<{ id: string; reason: string }> }> => {
     const url = process.env.DBCINEMA_CONVEX_URL;
     const token = process.env.DBCINEMA_ADMIN_TOKEN;
     if (!url || !token) {
@@ -118,26 +131,26 @@ export const syncDbcinemaWeb = internalAction({
       return { ok: false, reason: "missing_config" };
     }
     let cursor: string | null = null;
-    let upserted = 0, mapped_units = 0, unmapped_units = 0, conflicting_revisions = 0;
-    // A single old conflicting mirror must not prevent unrelated bookings and
+    let upserted = 0, mapped_units = 0, unmapped_units = 0, conflicting_revisions = 0, failed_bookings = 0;
+    const failures: Array<{ id: string; reason: string }> = [];
+    // One bad or conflicting booking must not stop unrelated bookings and
     // financial reviews from syncing. Keep the revision fence on every write.
-    const applyPage = async (bookings: SiteBooking[]): Promise<void> => {
-      try {
-        const res = await ctx.runMutation(upsertBatchRef, { bookings, reconcile: false });
-        upserted += res.upserted; mapped_units += res.mapped_units; unmapped_units += res.unmapped_units;
-      } catch (error) {
-        if (!(error instanceof Error) || !error.message.includes("Conflicting website rental revision")) throw error;
-        if (!bookings.length) throw error;
-        if (bookings.length === 1) {
-          conflicting_revisions++;
-          console.warn("[dbcinema_web sync] conflicting revision requires review", bookings[0].id);
-          return;
-        }
-        const half = Math.floor(bookings.length / 2);
-        await applyPage(bookings.slice(0, half));
-        await applyPage(bookings.slice(half));
+    const skip = (row: unknown, error: unknown) => {
+      const id = String((row as { id?: unknown } | null)?.id ?? "unknown");
+      if (error instanceof Error && error.message.includes("Conflicting website rental revision")) {
+        conflicting_revisions++;
+        console.warn("[dbcinema_web sync] conflicting revision requires review", id);
+        return;
       }
+      failed_bookings++;
+      const reason = error instanceof Error ? error.message.slice(0, 200) : "unknown_error";
+      if (failures.length < 20) failures.push({ id, reason });
+      console.error("[dbcinema_web sync] booking skipped", id, reason);
     };
+    const applyPage = (bookings: SiteBooking[]) => applyIsolated(bookings, async (rows) => {
+      const res = await ctx.runMutation(upsertBatchRef, { bookings: rows, reconcile: false });
+      upserted += res.upserted; mapped_units += res.mapped_units; unmapped_units += res.unmapped_units;
+    }, skip);
     try {
       for (let page = 0; page < 100; page++) {
         const resp = await fetch(`${url.replace(/\/$/, "")}/api/query`, {
@@ -160,8 +173,10 @@ export const syncDbcinemaWeb = internalAction({
         if (payload.stockReviewFinancial !== undefined && !Array.isArray(payload.stockReviewFinancial)) return { ok: false, reason: "invalid_feed" };
         await applyPage(payload.bookings);
         if (payload.stockReviewFinancial?.length)
-          await ctx.runMutation((internal as any).sync_dbcinema_web.upsertStockReviewFinancialBatch, { facts: payload.stockReviewFinancial });
-        if (payload.isDone) return { ok: true, upserted, mapped_units, unmapped_units, conflicting_revisions };
+          await applyIsolated(payload.stockReviewFinancial, async (facts) => {
+            await ctx.runMutation((internal as any).sync_dbcinema_web.upsertStockReviewFinancialBatch, { facts });
+          }, skip);
+        if (payload.isDone) return { ok: true, upserted, mapped_units, unmapped_units, conflicting_revisions, failed_bookings, failures };
         if (!payload.continueCursor || payload.continueCursor === cursor) return { ok: false, reason: "invalid_cursor" };
         cursor = payload.continueCursor;
       }
@@ -238,7 +253,11 @@ export const upsertStockReviewFinancialBatch = internalMutation({
         continue;
       }
       const mine = candidates[0];
-      if (fact.revision < (mine.site_revision ?? 0) || fact.revision < (mine.site_review_financial_revision ?? 0) ||
+      // A full mirror proven by its paid allocation at this revision already
+      // shows the rental; a money-only fact for the same revision adds nothing.
+      const fullMirrorCovers = mine.site_financial_only !== true && (mine.site_item_windows?.length ?? 0) > 0 &&
+        fact.revision <= (mine.site_revision ?? 0);
+      if (fullMirrorCovers || fact.revision < (mine.site_revision ?? 0) || fact.revision < (mine.site_review_financial_revision ?? 0) ||
           await dateTransferBlocksOrdinaryMirror(ctx, fact.id, fact.revision, mine.site_revision ?? 0)) continue;
       const fields = {
         booking_status: "pending_verification", site_stock_review: true, site_review_financial_revision: fact.revision,
@@ -415,6 +434,7 @@ export const upsertSiteBookingsBatch = internalMutation({
       // Per Hygglo-product accumulation, so we can emit hygglo_items — the path
       // the dashboard's image resolver actually reads for per-rental thumbnails.
       const byProduct = new Map<number, { name: string; image_url: string | null; qty: number }>();
+      const linePhotoByItem = new Map<string, string>();
       for (const li of b.lineItems ?? []) {
         for (const u of li.units ?? []) {
           const hits = pidToItems.get(u.hyggloProductId);
@@ -457,6 +477,18 @@ export const upsertSiteBookingsBatch = internalMutation({
         });
         byItem.clear();
         byProduct.clear();
+        // A website line's own photo is item-specific only when its listing
+        // backs exactly one physical item; kit shots never label a single item.
+        const listingItems = new Map<string, Set<string>>();
+        for (const w of b.physicalReservations) if (w.listingId && w.rmv2ItemId)
+          listingItems.set(w.listingId, (listingItems.get(w.listingId) ?? new Set()).add(w.rmv2ItemId));
+        for (const li of b.lineItems ?? []) {
+          const ids = li.listingId ? listingItems.get(li.listingId) : undefined;
+          if (ids?.size === 1 && typeof li.imageUrl === "string" && /^https:\/\/\S+$/.test(li.imageUrl) && li.imageUrl.length <= 2048) {
+            const [id] = ids;
+            if (!linePhotoByItem.has(id)) linePhotoByItem.set(id, li.imageUrl);
+          }
+        }
         for (const [id,qty] of websiteWindowUnits(site_item_windows,undefined,{pickupTime:b.pickupTime,returnTime:b.returnTime})) {
           const canonical = describe(id as Id<"items">,qty);
           byItem.set(id,{item_id:canonical.item_id,name:canonical.name,qty,image_url:canonical.image_url});
@@ -484,14 +516,18 @@ export const upsertSiteBookingsBatch = internalMutation({
       const photos_urls = [
         ...new Set([...byItem.values()].map((e) => e.image_url).filter((u): u is string => !!u)),
       ];
+      // Hints are keyed by physical item so each calendar tile gets its own
+      // photo (the website line photo first, else the item's catalogue photo).
       const image_hints = [...byItem.values()]
-        .filter((e) => !!e.image_url)
-        .map((e) => ({
+        .map((e) => ({ e, url: linePhotoByItem.get(String(e.item_id)) ?? e.image_url }))
+        .filter((h): h is { e: typeof h.e; url: string } => !!h.url)
+        .map(({ e, url }) => ({
           captured_at: Date.now(),
-          image_url: e.image_url as string,
+          image_url: url,
           item_name: e.name,
           item_name_normalised: e.name.toLowerCase().replace(/[^a-z0-9]/g, ""),
           source: "manual_override" as const,
+          item_id: e.item_id,
         }));
       const resolved_items = expanded_items.map((e) => ({
         item_id: e.item_id,
@@ -560,7 +596,7 @@ export const upsertSiteBookingsBatch = internalMutation({
       fields.return_time = b.returnTime || undefined;
 
       // ── Conditional write — same diff gate as hygglo.ts upsertOrderImpl ─────
-      // This cron re-upserts every booking every 30 min; a ctx.db.patch creates
+      // This cron re-upserts every booking every 8 hours; a ctx.db.patch creates
       // a NEW document version even when the values are identical, re-firing
       // every reactive dashboard query subscribed to `reservations` (plus the
       // forced MV rebuild below). Hash the write-set — everything above;
@@ -581,7 +617,11 @@ export const upsertSiteBookingsBatch = internalMutation({
       const activeReview = await ctx.db.query("website_stock_review_alerts")
         .withIndex("by_booking", q => q.eq("bookingId", b.id)).unique();
       const reviewFloor = Math.max(mine?.site_review_financial_revision ?? 0, activeReview?.revision ?? 0);
-      if (reviewFloor > 0 && (b.revision ?? 0) <= reviewFloor) {
+      // The paid allocation ledger supersedes the money-only placeholder that
+      // the poll feed wrote for this same revision.
+      const replacesFinancialPlaceholder = b.status === "pending_verification" && (site_item_windows?.length ?? 0) > 0 &&
+        (!mine || mine.site_financial_only === true) && (b.revision ?? 0) === reviewFloor;
+      if (reviewFloor > 0 && (b.revision ?? 0) <= reviewFloor && !replacesFinancialPlaceholder) {
         receipts.push({ bookingId: b.id, receivedRevision: b.revision ?? 0, appliedRevision: mine?.site_revision ?? null, outcome: "stale" });
         skipped++; continue;
       }
@@ -644,11 +684,14 @@ export const upsertSiteBookingsBatch = internalMutation({
       let reservationId = mine?._id;
       if (mine) {
         if (!dateStockTransferAcknowledgement && ((b.revision ?? 0) < (mine.site_revision ?? 0) ||
-            mine.site_review_financial_revision !== undefined && (b.revision ?? 0) <= mine.site_review_financial_revision)) {
+            mine.site_review_financial_revision !== undefined && (b.revision ?? 0) <= mine.site_review_financial_revision && !replacesFinancialPlaceholder)) {
           receipts.push({ bookingId: b.id, receivedRevision: b.revision ?? 0, appliedRevision: mine.site_revision ?? 0, outcome: "stale" });
           skipped++; continue;
         }
         if (!dateStockTransferAcknowledgement && (mine as { poll_hash?: string }).poll_hash === newPollHash) {
+          // image_hints sit outside the hash; refresh item-keyed photos alone.
+          const hintKey = (rows?: Array<{ image_url?: string; item_id?: unknown }>) => JSON.stringify((rows ?? []).map(h => [h.image_url, h.item_id ?? null]));
+          if (site_item_windows !== undefined && hintKey(mine.image_hints) !== hintKey(image_hints)) await patchRevenueReservation(ctx, mine._id, { image_hints });
           if (cashTiming && await syncWebsiteCashTiming(ctx, mine._id, b.revision ?? 0, cashTiming)) revenueProjectionChanged = true;
           receipts.push({ bookingId: b.id, receivedRevision: b.revision ?? 0, appliedRevision: mine.site_revision ?? 0, outcome: "unchanged" });
           skipped++;
@@ -739,7 +782,7 @@ export const upsertSiteBookingsBatch = internalMutation({
       // prove unchanged revenue and only the ordinary mirror updates its facts.
       if (!dateStockTransferAcknowledgement &&
           await syncWebsiteCashTiming(ctx, reservationId!, b.revision ?? 0, cashTiming)) revenueProjectionChanged = true;
-      if (!dateStockTransferAcknowledgement && activeReview && (b.revision ?? 0) > activeReview.revision) await ctx.db.delete(activeReview._id);
+      if (!dateStockTransferAcknowledgement && activeReview && ((b.revision ?? 0) > activeReview.revision || replacesFinancialPlaceholder)) await ctx.db.delete(activeReview._id);
       const before = mine ? getEarningsContribution(mine) : null;
       const after = getEarningsContribution({ ...mine, ...fields });
       if (before?.date !== after?.date || before?.revenue !== after?.revenue) {

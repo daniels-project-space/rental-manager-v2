@@ -370,6 +370,16 @@ export async function processDateStockTransfer(ctx: MutationCtx, args: {
   return reply("committed", true);
 }
 
+/** The stored paid hold was created for this exact payment and verification state. */
+function samePaidReceipt(claim: ClaimDoc, args: { verificationState: string; paymentEvidence: unknown }): boolean {
+  try {
+    const saved = JSON.parse(claim.canonical_request)?.args;
+    return canonicalJson({ v: saved?.verificationState, p: saved?.paymentEvidence }) === canonicalJson({ v: args.verificationState, p: args.paymentEvidence });
+  } catch {
+    return false;
+  }
+}
+
 function sameRequest(claim: ClaimDoc, fingerprint: string, canonicalRequest: string): boolean {
   return claim.fingerprint === fingerprint && claim.canonical_request === canonicalRequest;
 }
@@ -445,15 +455,31 @@ async function acquirePaidBooking(ctx: MutationCtx, args: {
     // The website mirror may advance while the same payment and allocation
     // still back this claim. Retain the single hold and fence older releases.
     const previousRequest = canonicalJson({ ...request, args: { ...args, bookingRevision: previousRevision } });
-    if (!sameRequest(previous, fingerprint, previousRequest)) return { status: "request_conflict" as const };
-    if (args.bookingRevision > previousRevision) {
-      await ctx.db.patch(previous._id, {
-        booking_revision: args.bookingRevision,
-        canonical_request: canonicalRequest,
-        updated_at: Date.now(),
-      });
+    if (sameRequest(previous, fingerprint, previousRequest)) {
+      if (args.bookingRevision > previousRevision) {
+        await ctx.db.patch(previous._id, {
+          booking_revision: args.bookingRevision,
+          canonical_request: canonicalRequest,
+          updated_at: Date.now(),
+        });
+      }
+      return { status: "confirmed" as const, result: paidBookingResult(args.bookingId, args.requestId, fingerprint, "execution_started", true) };
     }
-    return { status: "confirmed" as const, result: paidBookingResult(args.bookingId, args.requestId, fingerprint, "execution_started", true) };
+    // A newer revision of the same paid booking may move its windows (time,
+    // turnaround buffer, reschedule). Amend the single hold in place when the
+    // new windows fit, excluding this booking's own hold and mirror.
+    if (args.bookingRevision === previousRevision || !samePaidReceipt(previous, args)) return { status: "request_conflict" as const };
+    let amended: ClaimItem[];
+    try { amended = normalizeItems(ctx, args.items); } catch { return { status: "invalid_item" as const }; }
+    const mirror = (await ctx.db.query("reservations").withIndex("by_hygglo_order_id", q => q.eq("hygglo_order_id", args.bookingId)).collect())
+      .find(row => row.account_slug === "dbcinema_web");
+    if (!await capacityFor(ctx, amended, { excludeRequestId: args.requestId, excludeClaimIds: [previous._id], excludeReservationId: mirror?._id }))
+      return { status: "capacity_conflict" as const };
+    await invalidateStockWhen(ctx, () => true);
+    await ctx.db.patch(previous._id, {
+      items: amended, fingerprint, canonical_request: canonicalRequest, booking_revision: args.bookingRevision, updated_at: Date.now(),
+    });
+    return { status: "confirmed" as const, result: paidBookingResult(args.bookingId, args.requestId, fingerprint, "execution_started", false) };
   }
   let items: ClaimItem[];
   try { items = normalizeItems(ctx, args.items); } catch { return { status: "invalid_item" as const }; }

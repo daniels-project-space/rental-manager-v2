@@ -30,6 +30,7 @@ import {
   buildSharedImageBlacklist,
   pickRepresentativeItem,
   normaliseItemName,
+  websiteMirrorItemImage,
 } from "./lib/imageResolution";
 import {
   displayPickupDate,
@@ -810,10 +811,9 @@ export async function computeStripLive(
         for (const [id, qty] of ovUnits) {
           const inv = itemById.get(id) as { name_canonical?: string; kind?: string } | undefined;
           if (inv && isStandardAccessory(inv.kind, inv.name_canonical)) continue;
-          const img =
-            imageByResItemStrip.get(`${String(r._id)}#${id}`) ??
-            resFallbackImg.get(String(r._id)) ??
-            null;
+          const img = r.account_slug === "dbcinema_web" && r.site_item_windows !== undefined
+            ? websiteMirrorItemImage(r, itemById.get(id), sharedBlacklist)
+            : imageByResItemStrip.get(`${String(r._id)}#${id}`) ?? resFallbackImg.get(String(r._id)) ?? null;
           const key = r.account_slug === "dbcinema_web" ? `n:${id}` : img ?? `n:${id}`;
           if (seen.has(key)) continue;
           seen.add(key);
@@ -1381,7 +1381,7 @@ export async function computeWeeklyLive(
               .map(([id, qty]) => ({ inv: itemByIdW.get(id), qty }))
               .filter(({ inv }) => inv && !isStandardAccessory(inv.kind, inv.name_canonical))
               .map(({ inv, qty }) => ({ name: shortItemName(inv.name_canonical), qty,
-                imageUrl: imageForItem(inv.name_canonical, ((r as { image_hints?: WeeklyImageHint[] }).image_hints) ?? [], r) }));
+                imageUrl: physical ? websiteMirrorItemImage(r, inv, sharedBlacklistWeekly) : imageForItem(inv.name_canonical, ((r as { image_hints?: WeeklyImageHint[] }).image_hints) ?? [], r) }));
             const itemNames = physical ? physicalItems.map(i => i.name + (i.qty > 1 ? " ×" + i.qty : "")) : resolvedNamesByResW.get(String(r._id)) ?? (r.items ?? []).map((i) => i.item_name);
             const hintsForR = ((r as { image_hints?: WeeklyImageHint[] }).image_hints) ?? [];
             const items = physical ? physicalItems : (r.items ?? []).map((i) => ({
@@ -1653,6 +1653,11 @@ export const getGanttWeek = query({
       // hint matching uses the verbatim Hygglo string as well as the canonical.
       let resolvedImageUrl: string | null = null;
       for (const r of matchingRes) {
+        if (r.account_slug === "dbcinema_web" && r.site_item_windows !== undefined) {
+          resolvedImageUrl = websiteMirrorItemImage(r, iDoc, sharedBlacklistGantt);
+          if (resolvedImageUrl) break;
+          continue;
+        }
         const hints = ((r as { image_hints?: GanttImageHint[] }).image_hints) ?? [];
         const tileName = iDoc?.name_canonical ?? iDoc?.name ?? itemName;
         const rAny = r as Parameters<typeof productIdForItemNameInReservation>[0] & { account_slug?: string };
@@ -1717,10 +1722,11 @@ export const getGanttWeek = query({
           // own photo; only then the row image (global imageByItemId can bleed a
           // different account when an item is shared, e.g. a diogo bar showing a
           // DB Cinema photo in the "all accounts" gantt).
-          image_url:
-            ((iDoc && iDoc._id) ? imageByResItem.get(`${String(r._id)}#${String(iDoc._id)}`) : null) ??
-            reservationOwnImage(r as Parameters<typeof reservationOwnImage>[0]) ??
-            rowImage,
+          image_url: original.account_slug === "dbcinema_web" && original.site_item_windows !== undefined
+            ? websiteMirrorItemImage(original, iDoc, sharedBlacklistGantt)
+            : ((iDoc && iDoc._id) ? imageByResItem.get(`${String(r._id)}#${String(iDoc._id)}`) : null) ??
+              reservationOwnImage(r as Parameters<typeof reservationOwnImage>[0]) ??
+              rowImage,
           logical_group_id: r.site_period_key ? `${r._id}:${r.site_period_key}` : ganttGroupIds.get(r._id) ?? r._id,
           start_date: effPick || r.start_date,
           end_date: r.end_date,

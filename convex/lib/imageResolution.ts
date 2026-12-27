@@ -234,3 +234,19 @@ export function pickRepresentativeItem<
     productId: first.productId ?? null,
   };
 }
+
+/** A website mirror lists its exact physical items, so each tile shows only
+ *  that item's own photo: its item-keyed hint, else its unshared catalogue
+ *  photo, else a placeholder. Never another item's or the booking's photo. */
+export function websiteMirrorItemImage(
+  reservation: { image_hints?: Array<{ image_url?: string; item_id?: string }> },
+  item: { _id?: string; image_url?: string | null } | null | undefined,
+  sharedBlacklist: Set<string>,
+): string | null {
+  if (!item?._id) return null;
+  const usable = (url?: string | null): url is string => !!url && !url.includes("example.com");
+  const unshared = (url: string) => !sharedBlacklist.has(basenameFromUrl(url));
+  const hint = reservation.image_hints?.find((h) => h.item_id === String(item._id) && usable(h.image_url))?.image_url;
+  if (hint && (hint !== item.image_url || unshared(hint))) return hint;
+  return usable(item.image_url) && unshared(item.image_url) ? item.image_url : null;
+}
