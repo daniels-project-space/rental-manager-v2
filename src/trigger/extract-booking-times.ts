@@ -11,7 +11,7 @@
  * SAFETY: When this task is enabled, REMOVE the matching Convex cron
  * (`booking_time_extractor batch` in convex/crons.ts).
  */
-import { schedules, logger } from "@trigger.dev/sdk/v3";
+import { task, logger } from "@trigger.dev/sdk/v3";
 import { gatedGenerateObject } from "../lib/gated-generate";
 import { isWithinUkQuietHours } from "../lib/quiet-hours";
 import { getExtractorModel } from "../lib/llm-client";
@@ -95,11 +95,11 @@ async function writeTimes(args: {
 
 // ── Scheduled task ────────────────────────────────────────────────────
 
-export const extractBookingTimesTask = schedules.task({
+export const extractBookingTimesTask = task({
   id: "extract-booking-times",
   // New messages trigger extraction immediately; this is only a recovery
-  // sweep for quiet-hours skips or failed targeted runs.
-  cron: "0 */6 * * *", // every 6 hours; new messages extract immediately
+  // sweep for quiet-hours skips or failed targeted runs. Enqueued every
+  // 6 hours by six-hourly-maintenance.
   maxDuration: 240,
   run: async (_payload, { ctx }) => {
     if (isWithinUkQuietHours()) {

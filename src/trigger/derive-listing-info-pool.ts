@@ -25,7 +25,7 @@
  *   - Comparison parentheticals are stripped pre-prompt + LLM surfaces
  *     them in comparison_references[].
  */
-import { schedules, logger, task } from "@trigger.dev/sdk/v3";
+import { logger, task } from "@trigger.dev/sdk/v3";
 import type { ConvexHttpClient } from "convex/browser";
 import { createConvexServiceClient } from "../lib/convex-service";
 import { z } from "zod";
@@ -640,14 +640,11 @@ async function runBatch(
 
 // ── Scheduled task (cron drain) ───────────────────────────────────────────
 
-export const deriveListingInfoPoolTask = schedules.task({
+export const deriveListingInfoPoolTask = task({
   id: "derive-listing-info-pool",
-  // Pass 9f (2026-05-25): bumped */30 → daily 04:20 UTC. Every-30-min was
-  // 48 runs/day with 95%+ idle (queue empty). New-listing latency is
-  // handled by poll-hygglo's on-demand trigger (`deriveListingInfoPoolOn
-  // DemandTask`) so the cron is only a backstop for forceReDerive +
-  // listings the on-demand path missed. A weekly backstop is sufficient.
-  cron: "20 4 * * 0",
+  // Weekly Sunday backstop, enqueued by weekly-maintenance. New-listing
+  // latency is handled by poll-hygglo's on-demand trigger
+  // (`deriveListingInfoPoolOnDemandTask`).
   maxDuration: 240,
   run: async (payload, { ctx }) => {
     if (isWithinUkQuietHours()) {

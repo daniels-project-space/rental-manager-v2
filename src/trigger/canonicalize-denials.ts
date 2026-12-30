@@ -24,7 +24,7 @@
  * the two will race for the same rows. They are both idempotent so the
  * worst case is double-work, not data corruption.
  */
-import { schedules, logger } from "@trigger.dev/sdk/v3";
+import { task, logger } from "@trigger.dev/sdk/v3";
 import { gatedGenerateObject } from "../lib/gated-generate";
 import { z } from "zod";
 import { isWithinUkQuietHours } from "../lib/quiet-hours";
@@ -122,11 +122,10 @@ async function setCanonical(args: {
 
 // ── Scheduled task ──────────────────────────────────────────────────────
 
-export const canonicalizeDenialsTask = schedules.task({
+export const canonicalizeDenialsTask = task({
   id: "canonicalize-denials",
-  // Reverted 2026-05-24 hourly → daily 04:30 UTC. Denials are historical
-  // events; canonicalisation lag of <24h is fine and saves 23/24 fires/day.
-  cron: "30 4 * * 0",
+  // Weekly Sunday backstop, enqueued by weekly-maintenance. Denials are
+  // historical events; canonicalisation lag of <24h is fine.
   // One Grok call per run — bounded LLM cost.
   maxDuration: 120,
   run: async (_payload, { ctx }) => {

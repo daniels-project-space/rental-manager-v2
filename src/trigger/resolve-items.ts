@@ -22,7 +22,7 @@
  * rate post-backfill is low, (b) brand gate + category filter cap LLM
  * cost. Can re-add cache later if hit rate proves valuable.
  */
-import { schedules, logger } from "@trigger.dev/sdk/v3";
+import { task, logger } from "@trigger.dev/sdk/v3";
 import { gatedGenerateObject } from "../lib/gated-generate";
 import { z } from "zod";
 import { isWithinUkQuietHours } from "../lib/quiet-hours";
@@ -280,14 +280,11 @@ function buildUserMessage(title: string, inv: InventoryItem[]): string {
 
 // ── Scheduled task ─────────────────────────────────────────────────────
 
-export const resolveItemsTask = schedules.task({ // check-patterns:ok — maxDuration:180 set below (after cron comment block)
+export const resolveItemsTask = task({
   id: "resolve-items",
-  // Phase 18.2 — cron loosened 15m → 60m. New-listing latency is now covered by
-  // on-demand triggers from poll-hygglo (which fires `tasks.trigger("resolve-items",
-  // { ids:[...] })` immediately after inserting a fresh reservation), so the cron
-  // only has to mop up retries + backfills. Six-hourly keeps that recovery
-  // path without paying for mostly-idle hourly Trigger runs.
-  cron: "0 */12 * * *",
+  // New-listing latency is covered by poll-hygglo (`tasks.trigger("resolve-items",
+  // { ids:[...] })`). The 12-hourly sweep, enqueued by six-hourly-maintenance,
+  // only mops up retries + backfills.
   maxDuration: 180,
   run: async (payload, { ctx }) => {
     // Targeted calls are emitted by poll-hygglo for a reservation that just
@@ -301,7 +298,7 @@ export const resolveItemsTask = schedules.task({ // check-patterns:ok — maxDur
       return { skipped: true, reason: "uk_quiet_hours" };
     }
     // Accept BOTH shapes:
-    //   • cron / scan-all: payload is the schedules SDK envelope, no `ids`/`limit`.
+    //   • scan-all: dispatcher or operator trigger with no `ids`/`limit`.
     //   • on-demand: `tasks.trigger("resolve-items", { ids: [...] })` from poll-hygglo.
     const limit = p?.limit ?? 15;
     return await runBatch(ctx.run.id, false, { ids: targetIds, limit });
@@ -313,9 +310,8 @@ export const resolveItemsTask = schedules.task({ // check-patterns:ok — maxDur
 // of a historical cohort that drains by ~5-10 rows/day; hourly cadence was
 // wasting 167 of 168 fires/week. Re-enable hourly only if the unresolved
 // notes-only queue exceeds 100 (check via dashboard or convex query).
-export const resolveItemsNotesBackfillTask = schedules.task({
+export const resolveItemsNotesBackfillTask = task({
   id: "resolve-items-notes-backfill",
-  cron: "30 4 * * 0",
   maxDuration: 180,
   run: async (_payload, { ctx }) => {
     if (isWithinUkQuietHours()) {

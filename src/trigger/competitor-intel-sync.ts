@@ -29,7 +29,7 @@
  * client keeps host/country resolution identical to the rest of the stack.)
  */
 
-import { schedules, task, logger } from "@trigger.dev/sdk/v3";
+import { task, logger } from "@trigger.dev/sdk/v3";
 import { createConvexServiceClient } from "../lib/convex-service";
 import { api } from "../../convex/_generated/api";
 import { createClient } from "../hygglo-core/client";
@@ -195,13 +195,11 @@ async function runCompetitorIntelSync(opts: SyncOptions = {}): Promise<SyncResul
 // ── Tasks ────────────────────────────────────────────────────────────────────
 
 /**
- * Weekly off-peak competitor-intel refresh. Sunday 05:13 UTC — a low-traffic
- * UK window (early Sunday morning), deliberately offset from the daily catalog
- * sync ("37 4 * * *") so the two never overlap.
+ * Weekly off-peak competitor-intel refresh. Enqueued by weekly-maintenance
+ * on Sunday morning UTC, after the daily catalog sync window.
  */
-export const competitorIntelSyncTask = schedules.task({
+export const competitorIntelSyncTask = task({
   id: "competitor-intel-sync",
-  cron: "13 5 * * 0",
   maxDuration: 300,
   retry: { maxAttempts: 2 },
   run: async () => {
