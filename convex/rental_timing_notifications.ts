@@ -27,6 +27,35 @@ export const checkPickups = internalMutation({
   },
 });
 
+/** Scheduled at the reminder due time. A later reschedule makes this a no-op. */
+export const fireReminder = internalMutation({
+  args: {
+    reservation_id: v.id("reservations"),
+    kind: v.union(v.literal("pickup"), v.literal("return")),
+    schedule_key: v.string(),
+  },
+  handler: async (ctx, args) => {
+    if (!isLiveRentalDeployment()) return { fired: false };
+    const rows = await ctx.db.query("rental_pickup_reminders").withIndex("by_reservation", q => q.eq("reservation_id", args.reservation_id)).take(3);
+    const entry = rows.find(row => (row.kind ?? "pickup") === args.kind);
+    if (!entry?.active || entry.schedule_key !== args.schedule_key) return { fired: false };
+    const now = Date.now();
+    if (entry.due_at > now + 1000) {
+      await ctx.scheduler.runAt(entry.due_at, internal.rental_timing_notifications.fireReminder, args);
+      return { fired: false };
+    }
+    const rental = await ctx.db.get(entry.reservation_id);
+    const event = rental ? rentalReminderEvent(rental, now, entry.kind ?? "pickup") : null;
+    let inserted = 0;
+    if (event) inserted = await queueNotificationEvents(ctx, [event]);
+    await ctx.db.patch(entry._id, { active: false, ...(event ? { fired_schedule_key: rentalReminderSchedule(rental!, entry.kind ?? "pickup")!.local } : {}) });
+    if (rental && event?.event_key !== `${entry.kind ?? "pickup"}15:${rental.account_slug}:${rental.hygglo_order_id}:${entry.schedule_key}`) {
+      await syncRentalReminders(ctx, rental);
+    }
+    return { fired: inserted > 0 };
+  },
+});
+
 /** One-time release/recovery projection. Does not edit a rental or send a test alert. */
 export const seedUpcoming = internalMutation({
   args: { cursor: v.optional(v.string()), accountSlug: v.optional(v.string()) },

@@ -1,6 +1,8 @@
 "use client";
 import { api } from "../../../convex/_generated/api";
 import { useStableQuery } from "@/lib/dashboard/use-stable-query";
+import { useOnceQuery } from "@/lib/dashboard/use-once-query";
+import { useDashboardHome } from "@/lib/dashboard/home-snapshot";
 import { useAccount } from "@/lib/account-context";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { SkeletonBlock } from "@/components/ui/SkeletonBlock";
@@ -170,11 +172,11 @@ export function LifetimeRevenue() {
   // Record<string, any> instead of implicit any.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   type RawRow = Record<string, any>;
-  const raw = useStableQuery(api.revenue.getLifetimeByMonth, { accountSlug: activeAccountSlug }) as
+  const raw = useDashboardHome().data?.lifetime as
     | { months: RawRow[]; forecast: RawRow[]; currentMonth?: string; currentMonthTarget?: number; websiteCash?: WebsiteCashBreakdown | null; [k: string]: unknown }
     | undefined;
   const revisions = usePaginatedQuery(api.mv.lifetime_revenue.getRevisions, { account: activeAccountSlug ?? "all" }, { initialNumItems: 25 });
-  const earningsReview = useStableQuery(api.revenue.earningsNeedingReview, { accountSlug: activeAccountSlug });
+  const earningsReview = useOnceQuery(api.revenue.earningsNeedingReview, { accountSlug: activeAccountSlug });
   // The hourly stats and daily chart can be refreshed on different sides of
   // midnight. Only overlay figures for the chart's own reporting month.
   const stats = useStableQuery(api.dashboard.getStatsDrawerData, { accountSlug: activeAccountSlug });

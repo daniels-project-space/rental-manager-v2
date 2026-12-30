@@ -387,12 +387,10 @@ export const buildOosPoolComponents = buildOosPool;
 export const computeOosForSlug = computeOos;
 export const computePriceRecommendations = computePriceReco;
 
-export const getOutOfStockItems = query({
-  args: {
-    accountSlug: v.union(v.string(), v.null()),
-    lookAheadDays: v.number(),
-  },
-  handler: async (ctx, { accountSlug, lookAheadDays }) => {
+export async function loadOutOfStockItems(
+  ctx: import("./_generated/server").QueryCtx,
+  { accountSlug, lookAheadDays }: { accountSlug: string | null; lookAheadDays: number },
+) {
     if (lookAheadDays === OOS_CANONICAL_LOOKAHEAD_DAYS) {
       const cached = await readWidgetMv(
         ctx,
@@ -402,7 +400,14 @@ export const getOutOfStockItems = query({
       if (cached !== null) return cached as OosPanelRow[];
     }
     return computeLiveOutOfStockItems(ctx, accountSlug, lookAheadDays);
+}
+
+export const getOutOfStockItems = query({
+  args: {
+    accountSlug: v.union(v.string(), v.null()),
+    lookAheadDays: v.number(),
   },
+  handler: async (ctx, args) => loadOutOfStockItems(ctx, args),
 });
 
 /**
@@ -500,12 +505,10 @@ export async function computeSellRecommendations(input: ItemAnalyticsInputs, acc
   return flagged.filter((r) => r !== null);
 }
 
-export const getSellRecommendations = query({
-  args: {
-    accountSlug: v.union(v.string(), v.null()),
-    _bypassMv: v.optional(v.boolean()),
-  },
-  handler: async (ctx, { accountSlug, _bypassMv }) => {
+export async function loadSellRecommendations(
+  ctx: import("./_generated/server").QueryCtx,
+  { accountSlug, _bypassMv }: { accountSlug: string | null; _bypassMv?: boolean },
+) {
     // 2026-07-12 cost audit: MV fast path (daily refresh via mv/widgets —
     // 90-day utilization moves slowly). Live path kept verbatim below for
     // the refresher (_bypassMv) and cold/stale-cache fallback.
@@ -523,22 +526,33 @@ export const getSellRecommendations = query({
     const items = await ctx.db.query("items").collect();
     return computeSellRecommendations({ reservations, items }, accountSlug, name =>
       ctx.db.query("pricing_catalog").withIndex("by_name", q => q.eq("item_name_canonical", name)).first());
+}
 
+export const getSellRecommendations = query({
+  args: {
+    accountSlug: v.union(v.string(), v.null()),
+    _bypassMv: v.optional(v.boolean()),
   },
+  handler: async (ctx, args) => loadSellRecommendations(ctx, args),
 });
+
+export async function loadPriceRecommendations(
+  ctx: import("./_generated/server").QueryCtx,
+  { accountSlug, _bypassMv }: { accountSlug: string | null; _bypassMv?: boolean },
+) {
+  if (!_bypassMv && ownerAnalyticsCovers(accountSlug)) {
+    const cached = await readOwnerAnalytics<PriceRecoResult[]>(ctx, priceAnalyticsKey(accountSlug));
+    if (cached) return overlayCachedPriceRecommendations(ctx, accountSlug, cached);
+  }
+  return computeLivePriceRecommendations(ctx, accountSlug);
+}
 
 export const getPriceRecommendations = query({
   args: {
     accountSlug: v.union(v.string(), v.null()),
     _bypassMv: v.optional(v.boolean()),
   },
-  handler: async (ctx, { accountSlug, _bypassMv }) => {
-    if (!_bypassMv && ownerAnalyticsCovers(accountSlug)) {
-      const cached = await readOwnerAnalytics<PriceRecoResult[]>(ctx, priceAnalyticsKey(accountSlug));
-      if (cached) return overlayCachedPriceRecommendations(ctx, accountSlug, cached);
-    }
-    return computeLivePriceRecommendations(ctx, accountSlug);
-  },
+  handler: async (ctx, args) => loadPriceRecommendations(ctx, args),
 });
 
 /** Bounded rentable inventory choices for the owner-only listing map editor. */

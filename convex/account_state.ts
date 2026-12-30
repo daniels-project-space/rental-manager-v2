@@ -1,4 +1,5 @@
 import { mutation, query } from "./owner_functions";
+import type { MutationCtx } from "./_generated/server";
 import { v } from "convex/values";
 
 // ── Queries ───────────────────────────────────────────────────
@@ -33,13 +34,10 @@ export const getAll = query({
  * - succeeded=true: clears failures, reactivates if paused.
  * - succeeded=false: increments consecutiveFailures; pauses at >= 5.
  */
-export const upsert = mutation({
-  args: {
-    account: v.string(),
-    succeeded: v.boolean(),
-    errorMessage: v.optional(v.string()),
-  },
-  handler: async (ctx, { account, succeeded, errorMessage }): Promise<void> => {
+export async function upsertAccountState(
+  ctx: MutationCtx,
+  { account, succeeded, errorMessage }: { account: string; succeeded: boolean; errorMessage?: string },
+): Promise<void> {
     const existing = await ctx.db
       .query("account_state")
       .withIndex("by_account", (q) => q.eq("account", account))
@@ -77,7 +75,15 @@ export const upsert = mutation({
         lastError: succeeded ? undefined : errorMessage,
       });
     }
+}
+
+export const upsert = mutation({
+  args: {
+    account: v.string(),
+    succeeded: v.boolean(),
+    errorMessage: v.optional(v.string()),
   },
+  handler: async (ctx, args) => upsertAccountState(ctx, args),
 });
 
 const FULL_RECONCILIATION_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000;

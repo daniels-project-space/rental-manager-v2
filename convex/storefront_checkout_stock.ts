@@ -1,4 +1,5 @@
 import { internalMutation } from "./_generated/server";
+import { internal } from "./_generated/api";
 import { v } from "convex/values";
 export const receive=internalMutation({args:{revision:v.number(),rows:v.array(v.object({bookingId:v.string(),masterItemId:v.string(),start:v.number(),end:v.number(),qty:v.number(),expiresAt:v.number(),endExclusive:v.boolean(),bufferMinutes:v.number()}))},handler:async(ctx,a)=>{
  if(!Number.isSafeInteger(a.revision)||a.revision<1||a.revision>Date.now()+60000||a.rows.length>500)throw Error("Invalid stock snapshot");
@@ -12,5 +13,6 @@ export const receive=internalMutation({args:{revision:v.number(),rows:v.array(v.
  }
  const update={key:"website",revision:a.revision,rows,receivedAt:Date.now()};
  if(previous)await ctx.db.patch(previous._id,update);else await ctx.db.insert("storefront_checkout_stock",update);
+ if (ctx.scheduler) await ctx.scheduler.runAfter(0, internal.shared_stock_push.requestPush, {});
  return {ok:true,revision:a.revision};
 }});

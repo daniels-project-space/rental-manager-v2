@@ -2977,13 +2977,14 @@ export function computeRentalVolumeByCategory(window: Awaited<ReturnType<typeof 
   };
 }
 
-export const getRentalVolumeByCategory = query({
-  args: {
-    accountSlug: v.union(v.string(), v.null()),
-    days: v.optional(v.number()),
-    _bypassMv: v.optional(v.boolean()),
+export async function loadRentalVolumeByCategory(
+  ctx: QueryCtx,
+  { accountSlug, days, _bypassMv }: {
+    accountSlug: string | null;
+    days?: number;
+    _bypassMv?: boolean;
   },
-  handler: async (ctx, { accountSlug, days, _bypassMv }) => {
+) {
     const effectiveDays = typeof days === "number" ? days : 30;
     if (!_bypassMv) {
       const accountKey = accountSlug ?? "all";
@@ -2998,8 +2999,15 @@ export const getRentalVolumeByCategory = query({
     // Shared pipeline: reservation window + attribution → per-kind entries.
     const window = await loadRentalVolumeWindow(ctx, accountSlug, effectiveDays);
     return computeRentalVolumeByCategory(window, effectiveDays);
+}
 
+export const getRentalVolumeByCategory = query({
+  args: {
+    accountSlug: v.union(v.string(), v.null()),
+    days: v.optional(v.number()),
+    _bypassMv: v.optional(v.boolean()),
   },
+  handler: async (ctx, args) => loadRentalVolumeByCategory(ctx, args),
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

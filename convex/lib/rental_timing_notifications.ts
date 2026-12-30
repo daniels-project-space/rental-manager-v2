@@ -1,5 +1,6 @@
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
+import { internal } from "../_generated/api";
 import type { NotifEventInput } from "../notifications";
 import { accountWord, isGenuinelyConfirmedBooking } from "./notification_events";
 import { calendarClock, confirmedClock, londonStockInstant, londonStockLabel } from "./confirmed_schedule";
@@ -68,6 +69,14 @@ export async function syncRentalReminders(ctx: MutationCtx, r: Rental) {
       due_at: schedule.at - 15 * 60_000, schedule_key: schedule.local, active: true };
     if (previous) await ctx.db.patch(previous._id, { ...fields, pickup_at: undefined });
     else await ctx.db.insert("rental_pickup_reminders", fields);
+    // Fire at the reminder instant instead of draining every minute.
+    if (typeof ctx.scheduler?.runAt === "function") {
+      await ctx.scheduler.runAt(
+        Math.max(Date.now(), fields.due_at),
+        internal.rental_timing_notifications.fireReminder,
+        { reservation_id: r._id, kind, schedule_key: schedule.local },
+      );
+    }
   }
 }
 

@@ -65,6 +65,8 @@ import type * as dashboard from "../dashboard.js";
 import type * as dashboardLayout from "../dashboardLayout.js";
 import type * as dashboard_attribution_preview from "../dashboard_attribution_preview.js";
 import type * as dashboard_chat from "../dashboard_chat.js";
+import type * as dashboard_home from "../dashboard_home.js";
+import type * as shared_stock_push from "../shared_stock_push.js";
 import type * as dashboard_insights from "../dashboard_insights.js";
 import type * as dashboard_invariants from "../dashboard_invariants.js";
 import type * as dbcinema_chat from "../dbcinema_chat.js";
@@ -599,6 +601,7 @@ declare const fullApi: ApiFromModules<{
   dashboardLayout: typeof dashboardLayout;
   dashboard_attribution_preview: typeof dashboard_attribution_preview;
   dashboard_chat: typeof dashboard_chat;
+  dashboard_home: typeof dashboard_home;
   dashboard_insights: typeof dashboard_insights;
   dashboard_invariants: typeof dashboard_invariants;
   dbcinema_chat: typeof dbcinema_chat;
@@ -1053,6 +1056,7 @@ declare const fullApi: ApiFromModules<{
   "seed/stocked_catalogue_review": typeof seed_stocked_catalogue_review;
   "seed/vmount_stock_repair": typeof seed_vmount_stock_repair;
   settings: typeof settings;
+  shared_stock_push: typeof shared_stock_push;
   stock_input_cache_admin: typeof stock_input_cache_admin;
   storefront_checkout_stock: typeof storefront_checkout_stock;
   sync_account_profiles: typeof sync_account_profiles;

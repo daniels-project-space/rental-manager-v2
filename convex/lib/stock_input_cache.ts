@@ -53,6 +53,7 @@ export function invalidateStockWhen(ctx: MutationCtx, changes: () => boolean | P
     reads.delete(ctx);
     states.delete(ctx);
     if (queue) await ctx.scheduler.runAfter(5_000, anyApi.stock_input_cache_admin.refresh, { token });
+    await ctx.scheduler.runAfter(0, anyApi.shared_stock_push.requestPush, {});
     current.dirty = true;
   });
   current.tail = next;

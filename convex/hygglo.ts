@@ -10,6 +10,7 @@ import {internalQueryOf} from "./owner_functions";
 import { mutation, query } from "./owner_functions";
 import type { MutationCtx } from "./_generated/server";
 import { rentalTimeChangedEvent, syncRentalReminders } from "./lib/rental_timing_notifications";
+import { upsertAccountState } from "./account_state";
 import type { Id } from "./_generated/dataModel";
 import {
   applyReservationEarningsChanges,
@@ -135,12 +136,10 @@ const messageArgs = v.array(
  * Public mutation called by Trigger.dev via ConvexHttpClient.
  * Deduplicates by (thread_id, message_id) — safe to call repeatedly.
  */
-export const upsertMessages = mutation({
-  args: {
-    account_slug: v.string(),
-    messages: messageArgs,
-  },
-  handler: async (ctx, { account_slug, messages }): Promise<{ inserted: number; skipped: number; scheduled_extractions: number }> => {
+export async function upsertMessagesImpl(
+  ctx: MutationCtx,
+  { account_slug, messages }: { account_slug: string; messages: Infer<typeof messageArgs> },
+): Promise<{ inserted: number; skipped: number; scheduled_extractions: number }> {
     let inserted = 0;
     let skipped = 0;
     const changedThreads = new Set<string>();
@@ -385,7 +384,14 @@ export const upsertMessages = mutation({
     }
 
     return { inserted, skipped, scheduled_extractions: scheduled };
+}
+
+export const upsertMessages = mutation({
+  args: {
+    account_slug: v.string(),
+    messages: messageArgs,
   },
+  handler: async (ctx, args) => upsertMessagesImpl(ctx, args),
 });
 
 // ── Queries ───────────────────────────────────────────────────
@@ -1474,9 +1480,10 @@ async function upsertOrderImpl(
  *
  * Results are returned aligned with the input array (same length, same order).
  */
-export const upsertOrdersAsReservationsBatch = mutation({
-  args: { orders: v.array(upsertOrderArgsValidator) },
-  handler: async (ctx, { orders }): Promise<UpsertResult[]> => {
+export async function upsertOrdersAsReservationsBatchImpl(
+  ctx: MutationCtx,
+  { orders }: { orders: UpsertOrderArgs[] },
+): Promise<UpsertResult[]> {
     const results: UpsertResult[] = [];
     // account_slug -> aggregated bank items (one flush per account at the end).
     const perAccountBank = new Map<string, BankItem[]>();
@@ -1560,7 +1567,11 @@ export const upsertOrdersAsReservationsBatch = mutation({
     }
 
     return results;
-  },
+}
+
+export const upsertOrdersAsReservationsBatch = mutation({
+  args: { orders: v.array(upsertOrderArgsValidator) },
+  handler: async (ctx, args) => upsertOrdersAsReservationsBatchImpl(ctx, args),
 });
 
 // ── Renter upsert (batch) ─────────────────────────────────────
@@ -1570,18 +1581,21 @@ export const upsertOrdersAsReservationsBatch = mutation({
  * Dedup by hygglo_user_id (indexed) when present, else by display_name (indexed).
  * Called by poll-hygglo-inbox and backfill scripts.
  */
-export const upsertRentersBatch = mutation({
-  args: {
-    account_slug: v.string(),
-    renters: v.array(
-      v.object({
-        hygglo_user_id: v.optional(v.string()),
-        display_name: v.string(),
-        profile_image_url: v.optional(v.string()),
-      })
-    ),
-  },
-  handler: async (ctx, { account_slug: _account_slug, renters }): Promise<{ upserted: number; skipped: number }> => {
+const rentersBatchArgs = {
+  account_slug: v.string(),
+  renters: v.array(
+    v.object({
+      hygglo_user_id: v.optional(v.string()),
+      display_name: v.string(),
+      profile_image_url: v.optional(v.string()),
+    })
+  ),
+};
+
+export async function upsertRentersBatchImpl(
+  ctx: MutationCtx,
+  { renters }: { account_slug: string; renters: Array<{ hygglo_user_id?: string; display_name: string; profile_image_url?: string }> },
+): Promise<{ upserted: number; skipped: number }> {
     let upserted = 0;
     let skipped = 0;
     const now = Date.now();
@@ -1623,7 +1637,11 @@ export const upsertRentersBatch = mutation({
     }
 
     return { upserted, skipped };
-  },
+}
+
+export const upsertRentersBatch = mutation({
+  args: rentersBatchArgs,
+  handler: async (ctx, args) => upsertRentersBatchImpl(ctx, args),
 });
 
 // ── Conversation upsert (batch) ───────────────────────────────
@@ -1660,7 +1678,26 @@ export const upsertConversationsBatch = mutation({
       })
     ),
   },
-  handler: async (ctx, { account_slug, conversations }): Promise<{ upserted: number; skipped: number }> => {
+  handler: async (ctx, args): Promise<{ upserted: number; skipped: number }> => {
+    return upsertConversationsBatchImpl(ctx, args);
+  },
+});
+
+async function upsertConversationsBatchImpl(
+  ctx: MutationCtx,
+  { account_slug, conversations }: {
+    account_slug: string;
+    conversations: Array<{
+      thread_id: string;
+      hygglo_user_id?: string;
+      display_name: string;
+      last_msg_at: number;
+      created_at: number;
+      inquiry_items?: Array<{ name: string; qty: number; product_id?: number; image_url?: string }>;
+      inquiry_image_url?: string;
+    }>;
+  },
+): Promise<{ upserted: number; skipped: number }> {
     const account = await ctx.db
       .query("accounts")
       .withIndex("by_slug", (q) => q.eq("slug", account_slug))
@@ -1733,10 +1770,7 @@ export const upsertConversationsBatch = mutation({
     }
 
     return { upserted, skipped };
-  },
-});
-
-
+}
 
 // B-3: list messages by thread_id for dashboard chat tool
 export const listByThread = query({
@@ -1790,6 +1824,55 @@ export const getCustodyReconciliationIds = query({
  * Missing rows / missing field → entry omitted from the returned map. Caller
  * must then proceed with the detail fetch.
  */
+/** One Convex mutation for a poll account: messages, orders, renters, conversations, poll state. */
+export const applyAccountPollBatch = mutation({
+  args: {
+    account_slug: v.string(),
+    messages: messageArgs,
+    orders: v.array(upsertOrderArgsValidator),
+    renters: rentersBatchArgs.renters,
+    conversations: v.array(
+      v.object({
+        thread_id: v.string(),
+        hygglo_user_id: v.optional(v.string()),
+        display_name: v.string(),
+        last_msg_at: v.number(),
+        created_at: v.number(),
+        inquiry_items: v.optional(
+          v.array(
+            v.object({
+              name: v.string(),
+              qty: v.number(),
+              product_id: v.optional(v.number()),
+              image_url: v.optional(v.string()),
+            }),
+          ),
+        ),
+        inquiry_image_url: v.optional(v.string()),
+      }),
+    ),
+    mark_success: v.boolean(),
+  },
+  handler: async (ctx, args) => {
+    const messages = args.messages.length
+      ? await upsertMessagesImpl(ctx, { account_slug: args.account_slug, messages: args.messages })
+      : { inserted: 0, skipped: 0, scheduled_extractions: 0 };
+    const orders = args.orders.length
+      ? await upsertOrdersAsReservationsBatchImpl(ctx, { orders: args.orders })
+      : [];
+    const renters = args.renters.length
+      ? await upsertRentersBatchImpl(ctx, { account_slug: args.account_slug, renters: args.renters })
+      : { upserted: 0, skipped: 0 };
+    const conversations = args.conversations.length
+      ? await upsertConversationsBatchImpl(ctx, { account_slug: args.account_slug, conversations: args.conversations })
+      : { upserted: 0, skipped: 0 };
+    if (args.mark_success) {
+      await upsertAccountState(ctx, { account: args.account_slug, succeeded: true });
+    }
+    return { messages, orders, renters, conversations };
+  },
+});
+
 export const getLatestActivityBatch = query({
   args: { hygglo_order_ids: v.array(v.string()) },
   handler: async (ctx, { hygglo_order_ids }) => readLatestReservationActivity(ctx, hygglo_order_ids),

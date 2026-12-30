@@ -45,6 +45,7 @@ function workerFixture() {
   const f = fixture(), calls: string[] = [];
   async function dispatch(ref: any, args: any) {
     const name = getFunctionName(ref); calls.push(name);
+    if (name === "shared_stock_push:requestPush") return { queued: true };
     const definition = (admin as any)[name.split(":").at(-1)!];
     if (!definition?._handler) throw Error("Unknown worker handler " + name);
     return definition._handler(context(), args);
@@ -149,7 +150,7 @@ describe("qualified shared-stock cache lifecycle", () => {
     const f=workerFixture();f.tables.hygglo_products.push({_id:"product",_creationTime:1,accountSlug:"leo",productId:7,name:"Camera",lastSyncedAt:1,images:[]});
     await refreshProductContext(f.context(),"leo",7);await ready(f);const rev=f.tables.stock_input_cache_state[0].revision;
     await patchProduct(f.context(),"product" as any,{lastSyncedAt:2,images:[{fullSizeUrl:"/new"}]});expect(f.tables.stock_input_cache_state[0].revision).toBe(rev);
-    await patchProduct(f.context(),"product" as any,{description:"Changed complete kit"});expect(f.tables.stock_input_cache_state[0].revision).toBe(rev+1);expect(f.scheduled).toHaveLength(1);
+    await patchProduct(f.context(),"product" as any,{description:"Changed complete kit"});expect(f.tables.stock_input_cache_state[0].revision).toBe(rev+1);expect(f.scheduled.filter((job) => (job as unknown[])[0] === 5_000)).toHaveLength(1);
   });
   it("invalidates description changes and deletions while ignoring listing prices and equivalent rescans", async () => {
     const f=workerFixture();f.tables.online_listings.push({_id:"listing",_creationTime:1,account_slug:"leo",product_id:7,description:"Whole kit",name:"Kit",is_published:true,updated_at:1});await ready(f);
