@@ -12,6 +12,7 @@ import { PDFParse } from "pdf-parse";
 import { createHash } from "node:crypto";
 import { invoiceAmounts } from "./lib/finance/invoices";
 import { providerReturnCompleted } from "../src/lib/provider-return-evidence";
+import { isLiveRentalDeployment } from "./lib/live_deployment";
 async function auth(account: string) {
   return getHyggloAccessToken({
     ...(await getAccountCredentials(account)),
@@ -148,6 +149,7 @@ export const reparseArchivedInvoice = internalAction({
 export const drain = internalAction({
   args: {},
   handler: async (ctx) => {
+    if (!isLiveRentalDeployment()) return;
     const rows = await ctx.runMutation(internal.invoices.claim, {});
     const tokens = new Map<string, string>();
     for (const row of rows) {

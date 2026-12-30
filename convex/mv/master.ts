@@ -2,6 +2,7 @@ import { loadSlowAnalyticsSnapshot } from "./slow_inputs";
 import { startDateWindow, requireSnapshot } from "../lib/analytics_source_order";
 import { useReservationReadModel } from "../lib/reservation_read_queries";
 import { loadPricingRows } from "../lib/pricing_input_cache";
+import { isLiveRentalDeployment } from "../lib/live_deployment";
 /**
  * Phase 18.3 — MV master refresher with shared-collect.
  *
@@ -368,6 +369,7 @@ export const refreshFast = internalAction({
   // reservation and so wouldn't otherwise trip the dirty check.
   args: { force: v.optional(v.boolean()) },
   handler: async (ctx, { force }): Promise<{ batch: "fast"; results: StepResult[] }> => {
+    if (!isLiveRentalDeployment()) return { batch: "fast", results: [] };
     if (!force && isLondonNight(new Date())) {
       await ctx.runMutation(internal.mv.master.scheduleFastCatchUp, {});
       return { batch: "fast", results: [] };
@@ -520,6 +522,7 @@ export const noteFastWatermark = internalMutation({
 export const refreshSlow = internalAction({
   args: {},
   handler: async (ctx): Promise<{ batch: "slow"; results: StepResult[] }> => {
+    if (!isLiveRentalDeployment()) return { batch: "slow", results: [] };
     const startedAt = Date.now();
     // 90d window covers daily_briefing AND top_earners (top_earners filters
     // by pickup_date/start_date >= 30d cutoff in-memory).

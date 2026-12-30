@@ -112,8 +112,8 @@ export const getMissedRevenue = query({
   handler: async (ctx, { accountSlug, days, _bypassMv }) => {
     // Turned-away DEMAND, classified live (2026-06-27 overhaul). The old
     // idle-capacity mv_missed_revenue is no longer read — idle days × price was
-    // not actually missed revenue. A row built from the current revision is
-    // the same object; other windows and a stale revision stay live.
+    // not actually missed revenue. Serve the last published row while a rebuild
+    // is queued; other windows and a missing row stay live.
     if (!_bypassMv && ownerAnalyticsCovers(accountSlug, days)) {
       const cached = await readOwnerAnalytics<Awaited<ReturnType<typeof computeMissedRevenue>>>(ctx, missedAnalyticsKey(accountSlug, days));
       if (cached) return cached;

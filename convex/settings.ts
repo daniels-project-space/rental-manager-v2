@@ -10,7 +10,7 @@ import {
 } from "./lib/return_messages";
 import { resolveReturnDiscount } from "./lib/return_discounts";
 
-const MIN_POLLING_INTERVAL_MS = 2 * 60 * 1000;
+const MIN_POLLING_INTERVAL_MS = 5 * 60 * 1000;
 const MAX_POLLING_INTERVAL_MS = 60 * 60 * 1000;
 const DRAFT_TEXT_BLOCK_MAX_LENGTH = 2_000;
 
@@ -121,7 +121,7 @@ export const update = mutation({
         fields.polling_interval_ms < MIN_POLLING_INTERVAL_MS ||
         fields.polling_interval_ms > MAX_POLLING_INTERVAL_MS
       ) {
-        throw new Error("Polling interval must be a whole number of milliseconds between 2 and 60 minutes");
+        throw new Error("Polling interval must be a whole number of milliseconds between 5 and 60 minutes");
       }
       patch.polling_interval_ms = fields.polling_interval_ms;
     }

@@ -3,6 +3,7 @@ import { v } from "convex/values";
 import { internalAction, internalMutation } from "../owner_functions";
 import { ACCOUNTS } from "./constants";
 import { OWNER_ANALYTICS_LAG_MS, OWNER_ANALYTICS_REV_KEY, missedAnalyticsKey, priceAnalyticsKey } from "../lib/owner_analytics";
+import { isLiveRentalDeployment } from "../lib/live_deployment";
 
 type RevState = { revision?: number; generation?: number; scheduledAt?: number; runningAt?: number };
 
@@ -105,6 +106,7 @@ export const refreshScope = internalAction({
 export const refreshQueued = internalAction({
   args: {},
   handler: async (ctx): Promise<{ ok: true; skipped: number; scheduled?: number }> => {
+    if (!isLiveRentalDeployment()) return { ok: true, skipped: 1 };
     const ticket: { revision: number; generation: number } | null = await ctx.runMutation(anyApi.mv.owner_analytics.beginRefresh, {});
     if (!ticket) return { ok: true, skipped: 1 };
     await ctx.scheduler.runAfter(0, anyApi.mv.owner_analytics.refreshScope, {

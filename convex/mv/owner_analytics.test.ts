@@ -197,4 +197,40 @@ describe("owner analytics materialization", () => {
     await noteOwnerAnalyticsWrite({ ...later.ctx, scheduler: later.ctx.scheduler } as never);
     expect(later.scheduled.filter((job) => job[0] === OWNER_ANALYTICS_LAG_MS)).toHaveLength(1);
   });
+
+  it("keeps serving the last published analytics row after a later write bumps the revision", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-15T12:00:00Z"));
+    const f = seed();
+    const liveMissed = await handler(getMissedRevenue, f.ctx, { accountSlug: "leo", days: 30, _bypassMv: true });
+    const livePrices = await handler(getPriceRecommendations, f.ctx, { accountSlug: "leo", _bypassMv: true });
+    const ctx = {
+      ...f.ctx,
+      queries: 0,
+      runMutation: async (ref: unknown, args: any) => {
+        const name = getFunctionName(ref as never);
+        if (name.endsWith(":beginRefresh")) return handler(beginRefresh, f.ctx, args ?? {});
+        if (name.endsWith(":publish")) return handler(publish, f.ctx, args);
+        if (name.endsWith(":finishRefresh")) return handler(finishRefresh, f.ctx, args);
+        throw Error(name);
+      },
+      runQuery: async (ref: unknown, args: any) => {
+        ctx.queries += 1;
+        const name = getFunctionName(ref as never);
+        if (name.endsWith(":__service_getMissedRevenue")) return handler(getMissedRevenue, { db: f.db }, args);
+        if (name.endsWith(":__service_getPriceRecommendations")) return handler(getPriceRecommendations, { db: f.db }, args);
+        throw Error(name);
+      },
+    };
+    await noteOwnerAnalyticsWrite(f.ctx as never);
+    f.scheduled.length = 0;
+    await handler(refreshQueued, ctx);
+    await drainScopes(ctx, f.scheduled);
+    await noteOwnerAnalyticsWrite(f.ctx as never);
+    f.reads.length = 0;
+    expect(await handler(getMissedRevenue, f.ctx, { accountSlug: "leo", days: 30 })).toEqual(liveMissed);
+    expect(await handler(getPriceRecommendations, f.ctx, { accountSlug: "leo" })).toEqual(livePrices);
+    expect(f.reads).not.toContain("reservations");
+    expect(f.reads).not.toContain("denial_records");
+  });
 });

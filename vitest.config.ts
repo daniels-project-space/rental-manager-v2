@@ -319,6 +319,8 @@ export default defineConfig({
       "convex/replyInbox.stock-cache.test.ts",
       "convex/mv/owner_night_crons.test.ts",
       "convex/mv/owner_analytics.test.ts",
+      "convex/dashboard_query_reads.test.ts",
+      "convex/lib/live_deployment.test.ts",
       "convex/lib/missed_revenue.reads.test.ts",
       "src/lib/item-resolution.test.ts",
       "src/lib/quiet-hours.test.ts",
