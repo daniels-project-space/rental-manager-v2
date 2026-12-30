@@ -75,13 +75,14 @@ export const earningsNeedingReview = query({
  * slices the tail to the requested `months` window. Cold-start fallback
  * runs the live compute for the first cron tick post-deploy.
  */
-export const getEarningsByPeriod = query({
-  args: {
-    accountSlug: v.union(v.string(), v.null()),
-    granularity: v.union(v.literal("monthly"), v.literal("weekly")),
-    months: v.number(),
+export async function loadEarningsByPeriod(
+  ctx: QueryCtx,
+  { accountSlug, granularity, months }: {
+    accountSlug: string | null;
+    granularity: "monthly" | "weekly";
+    months: number;
   },
-  handler: async (ctx, { accountSlug, granularity, months }) => {
+) {
     const cached = await readCachedEarnings(ctx, accountSlug ?? ACCOUNT_ALL, granularity, months);
     if (cached) return cached;
     // Use the canonical build during cold start or while the old cache basis
@@ -90,7 +91,15 @@ export const getEarningsByPeriod = query({
     const reservations = await readEarningsSource(ctx, accountSlug, now, months);
     const rows = computeEarningsByPeriod({ reservations, generatedAt: now.getTime() });
     return rows.find(row => row.account === ACCOUNT_ALL && row.granularity === granularity)?.buckets ?? [];
+}
+
+export const getEarningsByPeriod = query({
+  args: {
+    accountSlug: v.union(v.string(), v.null()),
+    granularity: v.union(v.literal("monthly"), v.literal("weekly")),
+    months: v.number(),
   },
+  handler: async (ctx, args) => loadEarningsByPeriod(ctx, args),
 });
 
 /**
@@ -103,13 +112,14 @@ export const getEarningsByPeriod = query({
  * delegates to the live helper for the first cron tick after deploy and
  * for any non-standard `days` window the MV doesn't pre-compute.
  */
-export const getMissedRevenue = query({
-  args: {
-    accountSlug: v.union(v.string(), v.null()),
-    days: v.number(),
-    _bypassMv: v.optional(v.boolean()),
+export async function loadMissedRevenue(
+  ctx: QueryCtx,
+  { accountSlug, days, _bypassMv }: {
+    accountSlug: string | null;
+    days: number;
+    _bypassMv?: boolean;
   },
-  handler: async (ctx, { accountSlug, days, _bypassMv }) => {
+) {
     // Turned-away DEMAND, classified live (2026-06-27 overhaul). The old
     // idle-capacity mv_missed_revenue is no longer read — idle days × price was
     // not actually missed revenue. Serve the last published row while a rebuild
@@ -128,7 +138,15 @@ export const getMissedRevenue = query({
       marketingItems: result.marketingItems,
       denialLosses: result.denialLosses,
     };
+}
+
+export const getMissedRevenue = query({
+  args: {
+    accountSlug: v.union(v.string(), v.null()),
+    days: v.number(),
+    _bypassMv: v.optional(v.boolean()),
   },
+  handler: async (ctx, args) => loadMissedRevenue(ctx, args),
 });
 
 export const __service_getMissedRevenue = internalQueryOf(getMissedRevenue);
@@ -267,12 +285,10 @@ export const getInvestmentScorecard = query({
  * Returns months from first reservation through current+3 (forecast tail).
  * accountSlug: null = all accounts combined
  */
-export const getLifetimeByMonth = query({
-  args: {
-    accountSlug: v.union(v.string(), v.null()),
-    _bypassMv: v.optional(v.boolean()),
-  },
-  handler: async (ctx, { accountSlug, _bypassMv }) => {
+export async function loadLifetimeByMonth(
+  ctx: QueryCtx,
+  { accountSlug, _bypassMv }: { accountSlug: string | null; _bypassMv?: boolean },
+) {
     if (!_bypassMv) {
       const accountKey = accountSlug ?? "all";
       const cached = await ctx.db
@@ -284,7 +300,14 @@ export const getLifetimeByMonth = query({
           ((accountSlug && accountSlug !== "dbcinema_web") || cached.payload.websiteCashVersion === 1)) return publicLifetimePayload(cached.payload);
     }
     return publicLifetimePayload(computeLifetimeByMonth(await loadLifetimeInputs(ctx, accountSlug), accountSlug));
+}
+
+export const getLifetimeByMonth = query({
+  args: {
+    accountSlug: v.union(v.string(), v.null()),
+    _bypassMv: v.optional(v.boolean()),
   },
+  handler: async (ctx, args) => loadLifetimeByMonth(ctx, args),
 });
 
 type LifetimeInputs = {
@@ -990,17 +1013,14 @@ void MISSED_KIND_LABELS;
  * Output is byte-identical to the prior full-scan implementation (parity-verified
  * 2026-06-02 across all 9 account×window cells before deploy).
  */
-export const getMissedAndDeniedByCategory = query({
-  args: {
-    accountSlug: v.union(v.string(), v.null()),
-    days: v.number(),
-    // Pass 9d (2026-05-25): when true, skip mv_missed_and_denied_by_category
-    // and run the live compute below. Set ONLY by
-    // mv/missed_denied_by_category.ts:refreshAll. Public callers leave it
-    // undefined to hit the cached path.
-    _bypassMv: v.optional(v.boolean()),
+export async function loadMissedAndDeniedByCategory(
+  ctx: QueryCtx,
+  { accountSlug, days, _bypassMv }: {
+    accountSlug: string | null;
+    days: number;
+    _bypassMv?: boolean;
   },
-  handler: async (ctx, { accountSlug, days, _bypassMv }) => {
+) {
     if (!_bypassMv) {
       // Pass 9d cached path. The MV refresher (master.refreshSlow) writes
       // 9 rows total (3 accounts × {30, 90, 365}). Falls through to live
@@ -1023,7 +1043,19 @@ export const getMissedAndDeniedByCategory = query({
     const now = Date.now();
     const data = await fetchMissedDeniedData(ctx, now);
     return computeMissedAndDeniedByCategory(data, { accountSlug, days, now });
+}
+
+export const getMissedAndDeniedByCategory = query({
+  args: {
+    accountSlug: v.union(v.string(), v.null()),
+    days: v.number(),
+    // Pass 9d (2026-05-25): when true, skip mv_missed_and_denied_by_category
+    // and run the live compute below. Set ONLY by
+    // mv/missed_denied_by_category.ts:refreshAll. Public callers leave it
+    // undefined to hit the cached path.
+    _bypassMv: v.optional(v.boolean()),
   },
+  handler: async (ctx, args) => loadMissedAndDeniedByCategory(ctx, args),
 });
 
 

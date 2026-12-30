@@ -433,9 +433,10 @@ crons.daily(
 // (dismiss/send/approve/decline) kick an immediate forced refresh from their own
 // mutations. Replaces getReplyQueue's live per-poll-write × per-tab reactive
 // assembly — the single biggest Convex DB-bandwidth drain (~399 GB/mo).
+// Write paths already debounce a reply-queue rebuild. This is only a safety net.
 crons.interval(
   "refresh_reply_queue",
-  { minutes: 5 },
+  { minutes: 15 },
   internal.mv.reply_queue.refresh,
   {},
 );
@@ -463,7 +464,9 @@ crons.interval(
 
 // Read-only invoice discovery and bounded, retryable PDF backfill. No rental messaging or payment execution.
 crons.daily("invoice archive discovery", { hourUTC: 5, minuteUTC: 35 }, internal.invoice_sync.discover, {});
-crons.interval("invoice archive retries", { minutes: 5 }, internal.invoice_sync.drain, {});
-// Owner alerts only. The shared dispatcher keeps both money-only lanes income-only.
-crons.cron("pickup and return reminders 15 minutes before", "* * * * *", internal.rental_timing_notifications.checkPickups, {});
+// Failed invoice imports schedule their own retry. This hourly drain is a safety net.
+crons.interval("invoice archive retries", { hours: 1 }, internal.invoice_sync.drain, {});
+// Owner alerts only. Each reminder schedules its own due-time run; this 15-minute
+// drain recovers a missed schedule without the old every-minute cron.
+crons.interval("pickup and return reminders 15 minutes before", { minutes: 15 }, internal.rental_timing_notifications.checkPickups, {});
 export default crons;

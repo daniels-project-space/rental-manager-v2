@@ -4,6 +4,7 @@ import dynamic from "next/dynamic";
 import { useReportingMonth } from "@/lib/dashboard/use-reporting-month";
 import { reportForMonth } from "@/lib/revenue/account-breakdown";
 import { useStableQuery } from "@/lib/dashboard/use-stable-query";
+import { useDashboardHome } from "@/lib/dashboard/home-snapshot";
 import {
   DndContext,
   KeyboardSensor,
@@ -338,9 +339,9 @@ function StatsGridDetails() {
   // headline subscription is still resolving.
   const hasLiveRentalHeadlines = rentalHeadlines !== undefined;
   const reportingMonth = useReportingMonth();
-  const verificationLosses = useStableQuery(api.dashboard.getMonthlyVerificationLosses, {
-    accountSlug: activeAccountSlug, month: reportingMonth,
-  });
+  const verificationLosses = useDashboardHome().data?.verificationLosses as
+    | { failed_security_checks_count?: number; expected_rent_lost_gbp?: number; unvalued_count?: number; scheduled_month?: string }
+    | undefined;
   // Pass 10b (2026-05-25) — drawer drill-down rentals split into a
   // separate MV row. Fetch only when a drawer is currently expanded so
   // the headline subscription stays at ~6KB instead of ~78KB. Drawers

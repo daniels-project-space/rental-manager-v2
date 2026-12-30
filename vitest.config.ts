@@ -324,6 +324,7 @@ export default defineConfig({
       "convex/lib/missed_revenue.reads.test.ts",
       "src/lib/item-resolution.test.ts",
       "src/lib/quiet-hours.test.ts",
+      "src/lib/dashboard/use-once-query.test.ts",
       "src/lib/pickup-hours.test.ts",
       "src/lib/hygglo-poll-backoff.test.ts",
       "src/lib/ai-models.chat-lanes.test.ts",

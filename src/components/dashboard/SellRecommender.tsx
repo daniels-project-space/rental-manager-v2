@@ -1,6 +1,6 @@
 "use client";
 import { api } from "../../../convex/_generated/api";
-import { useStableQuery } from "@/lib/dashboard/use-stable-query";
+import { useDashboardHome } from "@/lib/dashboard/home-snapshot";
 import { useAccount } from "@/lib/account-context";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { EmptyState } from "@/components/ui/EmptyState";
@@ -23,9 +23,8 @@ function UtilPill({ pct }: { pct: number }) {
 
 export function SellRecommender() {
   const { activeAccountSlug } = useAccount();
-  const data = useStableQuery(api.items.getSellRecommendations, {
-    accountSlug: activeAccountSlug,
-  });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const data = useDashboardHome().data?.sellRecommendations as any[] | undefined;
 
   return (
     <Card>

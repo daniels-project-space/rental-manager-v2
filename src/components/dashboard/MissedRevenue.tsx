@@ -1,6 +1,7 @@
 "use client";
 import { useMutation } from "convex/react";
-import { useStableQuery } from "@/lib/dashboard/use-stable-query";
+import { useOnceQuery } from "@/lib/dashboard/use-once-query";
+import { useDashboardHome } from "@/lib/dashboard/home-snapshot";
 import { api } from "../../../convex/_generated/api";
 import type { Id } from "../../../convex/_generated/dataModel";
 import { useAccount } from "@/lib/account-context";
@@ -22,12 +23,13 @@ export function MissedRevenue() {
   const [editingDenial, setEditingDenial] = useState<DenialRow | null>(null);
   const deleteDenial = useMutation(api.denial_records.remove);
 
-  const recentDenials = useStableQuery(api.denial_records.list, { limit: 10 });
-
-  const data = useStableQuery(api.revenue.getMissedRevenue, {
-    accountSlug: activeAccountSlug,
-    days,
-  });
+  const recentDenials = useOnceQuery(api.denial_records.list, { limit: 10 });
+  const homeMissed = useDashboardHome().data?.missedRevenue;
+  const otherMissed = useOnceQuery(
+    api.revenue.getMissedRevenue,
+    days === 30 ? "skip" : { accountSlug: activeAccountSlug, days },
+  );
+  const data = (days === 30 ? homeMissed : otherMissed) as typeof otherMissed;
 
   async function handleDeleteDenial(id: Id<"denial_records">) {
     if (!window.confirm("Delete this denial? This cannot be undone.")) return;

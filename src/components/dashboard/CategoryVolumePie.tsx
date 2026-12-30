@@ -1,5 +1,7 @@
 "use client";
 import { useQuery } from "convex/react";
+import { useOnceQuery } from "@/lib/dashboard/use-once-query";
+import { useDashboardHome } from "@/lib/dashboard/home-snapshot";
 import { api } from "../../../convex/_generated/api";
 import type { Id } from "../../../convex/_generated/dataModel";
 import { SkeletonBlock } from "@/components/ui/SkeletonBlock";
@@ -219,15 +221,20 @@ export function CategoryVolumePieBody({
   // Force £ in missed mode (count is meaningless for missed-revenue).
   const effectiveMetric: Metric = isMissed ? "revenue" : metric;
 
-  const rawData = useQuery(api.dashboard.getRentalVolumeByCategory, { accountSlug, days }) as
-    | CatVolData
-    | undefined;
+  const homeVolume = useDashboardHome().data?.volumeByCategory as CatVolData | undefined;
+  const fetchedVolume = useOnceQuery(
+    api.dashboard.getRentalVolumeByCategory,
+    days === 30 ? "skip" : { accountSlug, days },
+  ) as CatVolData | undefined;
+  const rawData = days === 30 ? homeVolume : fetchedVolume;
 
   // Always-subscribe so toggling Earned↔Missed is instant (no skeleton flash).
-  const rawMissedData = useQuery(
+  const homeMissed = useDashboardHome().data?.missedByCategory as MissedData | undefined;
+  const fetchedMissed = useOnceQuery(
     api.revenue.getMissedAndDeniedByCategory,
-    { accountSlug, days },
+    days === 30 ? "skip" : { accountSlug, days },
   ) as MissedData | undefined;
+  const rawMissedData = days === 30 ? homeMissed : fetchedMissed;
 
   // Phase 11 — keep previous data visible during timeframe refetches so the
   // expanded widget doesn't visually collapse to a 0-height skeleton (which

@@ -3,6 +3,7 @@ import { api } from "../../../convex/_generated/api";
 import { makeFunctionReference } from "convex/server";
 import { useStableQuery } from "@/lib/dashboard/use-stable-query";
 import { useAccount } from "@/lib/account-context";
+import { useDashboardHome } from "@/lib/dashboard/home-snapshot";
 import { useRouter } from "next/navigation";
 import { NotificationBell } from "@/components/dashboard/NotificationBell";
 
@@ -74,6 +75,7 @@ function AllAvatars({ metas }: { metas: AccountMeta[] | undefined }) {
 
 export function HeaderBar() {
   const router = useRouter();
+  const { refresh } = useDashboardHome();
   const { activeAccountSlug, setActiveAccountSlug } = useAccount();
   const settings = useStableQuery(api.settings.get);
   // Per-account profile pictures (Hygglo avatars seeded into the accounts table).
@@ -175,6 +177,15 @@ export function HeaderBar() {
               Read-only
             </span>
           )}
+          <button
+            type="button"
+            onClick={refresh}
+            className="rounded-md px-1.5 py-1 text-[#8b8fa3] transition-colors hover:bg-white/[0.06] hover:text-[#e4e6eb]"
+            aria-label="Refresh slow panels"
+            title="Refresh revenue, stock and recommendation panels"
+          >
+            Refresh
+          </button>
           <NotificationBell />
           <button
             type="button"

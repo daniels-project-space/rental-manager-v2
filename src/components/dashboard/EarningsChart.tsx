@@ -1,6 +1,7 @@
 "use client";
 import { api } from "../../../convex/_generated/api";
-import { useStableQuery } from "@/lib/dashboard/use-stable-query";
+import { useOnceQuery } from "@/lib/dashboard/use-once-query";
+import { useDashboardHome } from "@/lib/dashboard/home-snapshot";
 import { useAccount } from "@/lib/account-context";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { SkeletonBlock } from "@/components/ui/SkeletonBlock";
@@ -52,11 +53,14 @@ export function EarningsChart() {
   const [months, setMonths] = useState<Period>(12);
   const periods: Period[] = [3, 6, 12];
 
-  const raw = useStableQuery(api.revenue.getEarningsByPeriod, {
-    accountSlug: activeAccountSlug,
-    granularity,
-    months,
-  });
+  const homeEarnings = useDashboardHome().data?.earnings;
+  const otherEarnings = useOnceQuery(
+    api.revenue.getEarningsByPeriod,
+    granularity === "monthly" && months === 12
+      ? "skip"
+      : { accountSlug: activeAccountSlug, granularity, months },
+  );
+  const raw = (granularity === "monthly" && months === 12 ? homeEarnings : otherEarnings) as typeof otherEarnings;
 
   const data = raw?.map((d) => ({
     ...d,

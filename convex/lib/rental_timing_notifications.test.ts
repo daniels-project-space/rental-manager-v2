@@ -117,7 +117,7 @@ describe("owner rental schedule alerts", () => {
       ? row.active && row.due_at <= Date.now() ? [row] : [] : [row] }) }),
     get: async () => ({ ...websiteRental, booking_status: "active", order_step: "DELIVERED" }),
     patch: async (_id: string, fields: object) => Object.assign(row, fields),
-  }, scheduler: { runAfter: vi.fn() } };
+  }, scheduler: { runAfter: vi.fn(), runAt: vi.fn() } };
   const check = () => (checkPickups as any)._handler(ctx, {});
   expect(await check()).toEqual({ checked: 1, inserted: 0 });
   expect(queueNotificationEvents).not.toHaveBeenCalled();
@@ -146,7 +146,7 @@ describe("owner rental schedule alerts", () => {
         return { page: [websiteRental], continueCursor: "next-page", isDone: false };
       }, take: async () => [entry] };
     } }), patch, insert,
-  }, scheduler: { runAfter } };
+  }, scheduler: { runAfter, runAt: vi.fn() } };
   const scope = { accountSlug: "dbcinema_web" };
   expect(await (seedUpcoming as any)._handler(ctx, scope)).toEqual({ checked: 1, done: false });
   expect(calls.slice(0, 3)).toEqual([["reservations", "by_account_status"], ["account_slug", "dbcinema_web"], ["status", "confirmed"]]);

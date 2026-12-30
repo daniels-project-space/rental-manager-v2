@@ -26,6 +26,7 @@ import { PANEL_WIDGETS, panelLayoutClass } from "@/lib/dashboard/widget-registry
 import { useEditMode } from "@/lib/dashboard/edit-mode-context";
 import { DeferredMount } from "@/lib/dashboard/deferred-mount";
 import { DashboardHydrationProvider } from "@/lib/dashboard/hydration-context";
+import { DashboardHomeProvider } from "@/lib/dashboard/home-snapshot";
 import { CalendarStrip } from "@/components/dashboard/CalendarStrip";
 import { CalendarOverlayProvider } from "@/lib/dashboard/calendar-overlay-context";
 
@@ -127,6 +128,7 @@ export default function DashboardPage() {
 
   return (
     <DashboardHydrationProvider>
+      <DashboardHomeProvider>
       <CalendarOverlayProvider>
         <div style={{ background: "#070910", minHeight: "100dvh" }}>
         <HeaderBar />
@@ -184,6 +186,7 @@ export default function DashboardPage() {
         <AddWidgetDrawer />
         </div>
       </CalendarOverlayProvider>
+      </DashboardHomeProvider>
     </DashboardHydrationProvider>
   );
 }

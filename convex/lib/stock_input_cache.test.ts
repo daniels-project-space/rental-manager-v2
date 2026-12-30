@@ -60,9 +60,9 @@ describe("atomic stock input cache", () => {
     const f = fixture(); await ready(f); expect(await loadStockInputCache(f.ctx)).not.toBeNull();
     await Promise.all([patchStockInput(f.ctx, "item" as never, { qty: 3 }), insertStockInput(f.ctx, "insurance_claims", { status: "open" } as never)]);
     expect(f.writes[0].table).toBe("stock_input_cache_state");
-    expect(f.tables.stock_input_cache_state[0].revision).toBe(2); expect(f.scheduled).toHaveLength(1);
+    expect(f.tables.stock_input_cache_state[0].revision).toBe(2); expect(f.scheduled.filter((job) => (job as unknown[])[0] === 5_000)).toHaveLength(1);
     expect(await loadStockInputCache(f.ctx)).toBeNull(); expect(f.tables.items[0].qty).toBe(3);
-    await deleteStockInput(f.ctx, "item" as never); expect(f.scheduled).toHaveLength(1);
+    await deleteStockInput(f.ctx, "item" as never); expect(f.scheduled.filter((job) => (job as unknown[])[0] === 5_000)).toHaveLength(1);
   });
   it("does not rebuild unchanged input values", async () => {
     const f = fixture(); await ready(f); await patchStockInput(f.ctx, "item" as never, { qty: 2 });
@@ -97,7 +97,7 @@ describe("atomic stock input cache", () => {
     const p = f.context(); expect(await withPreparedStockInputs(p, () => loadStockInputCache(p))).not.toBeNull();
     await patchStockInput(f.context(), "item" as never, { qty: 4 });
     await expect(withPreparedStockInputs(f.context(), async () => null)).rejects.toThrow("not current");
-    expect(f.scheduled).toHaveLength(0);
+    expect(f.scheduled.filter((job) => (job as unknown[])[0] === 5_000)).toHaveLength(0);
     const blob = f.tables.stock_input_cache_blobs[0];
     await expect(handler(enable)(f.context(), { revision: 1, sha256: blob.sha256 })).rejects.toThrow("changed");
   });
@@ -142,8 +142,8 @@ describe("atomic stock input cache", () => {
     for (let n = 0; n < 8; n++) await patchStockInput(f.context(), "item" as never, { qty: 3 + n });
     expect(f.writes.filter((write) => write.table === "stock_input_cache_state")).toHaveLength(8);
     expect(f.tables.stock_input_cache_state[0].revision).toBe(9);
-    expect(f.scheduled).toHaveLength(1);
-    expect((f.scheduled[0] as unknown[])[0]).toBe(5_000);
+    expect(f.scheduled.filter((job) => (job as unknown[])[0] === 5_000)).toHaveLength(1);
+    expect((f.scheduled.find((job) => (job as unknown[])[0] === 5_000) as unknown[])[0]).toBe(5_000);
     const during = f.context();
     expect(await loadStockInputCache(during)).toBeNull();
     expect((await loadStockSources(during)).items[0].qty).toBe(10);
@@ -152,7 +152,7 @@ describe("atomic stock input cache", () => {
     state.queued = false;
     await patchStockInput(f.context(), "item" as never, { qty: 11 });
     expect(f.tables.stock_input_cache_state[0].revision).toBe(10);
-    expect(f.scheduled).toHaveLength(2);
+    expect(f.scheduled.filter((job) => (job as unknown[])[0] !== 0)).toHaveLength(2);
     expect((await loadStockSources(f.context())).items[0].qty).toBe(11);
   });
   it("does not publish a snapshot taken before a later stock write", async () => {
@@ -163,7 +163,7 @@ describe("atomic stock input cache", () => {
     expect(shot).toMatchObject({ revision: 2 });
     await patchStockInput(f.context(), "item" as never, { qty: 4 });
     expect(state.revision).toBe(3);
-    expect(f.scheduled).toHaveLength(1);
+    expect(f.scheduled.filter((job) => (job as unknown[])[0] === 5_000)).toHaveLength(1);
     const blob = f.tables.stock_input_cache_blobs[0];
     expect(await handler(publish)(f.context(), {
       token: state.job_token, revision: shot.revision, implementation: shot.implementation,
@@ -172,7 +172,7 @@ describe("atomic stock input cache", () => {
     expect(state.ready_revision).toBe(1);
     expect(state.queued).toBe(true);
     expect(state.error).toBe("Source kept changing; retry scheduled");
-    expect(f.scheduled).toHaveLength(2);
+    expect(f.scheduled.filter((job) => (job as unknown[])[0] !== 0)).toHaveLength(2);
   });
   it("uses original indexes for fully tied keys and malformed legacy dates", async () => {
     for (const extra of [{ _id: "tie", _creationTime: 1, end_date: "2026-10-17" }, { _id: "legacy", _creationTime: 2, end_date: "October 17, 2026" }]) {

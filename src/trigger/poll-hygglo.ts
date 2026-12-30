@@ -742,16 +742,8 @@ export const pollHyggloInbox = schedules.task({
           // produces an empty array, so skip the Convex round-trip entirely.
           let totalInserted = 0;
           let totalSkipped = 0;
-          for (let i = 0; i < messages.length; i += 50) {
-            const batch = messages.slice(i, i + 50);
-            const r = await convex.mutation(api.hygglo.upsertMessages, {
-              account_slug: account.slug,
-              messages: batch,
-            });
-            totalInserted += r.inserted;
-            totalSkipped += r.skipped;
-          }
-          totalHyggloMessagesUpserted += totalInserted;
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const allOrderArgs: any[] = [];
 
           // Upsert reservations in a single mutation per chunk. Convex cost rule
           // (CLAUDE.md): "one mutation per cron run, not per row". We chunk at 50
@@ -859,46 +851,48 @@ export const pollHyggloInbox = schedules.task({
               };
             });
 
-            const batchResults = await convex.mutation(
-              api.hygglo.upsertOrdersAsReservationsBatch,
-              { orders: orderArgs },
-            );
-            for (let j = 0; j < batchResults.length; j++) {
-              const resResult = batchResults[j];
-              const payload = batch[j];
-              if (resResult.action === "inserted") {
-                resInserted++;
-                if (resResult.reservation_id) {
-                  const firstItem = payload.items[0];
-                  newlyInserted.push({
-                    reservation_id: resResult.reservation_id,
-                    hygglo_order_id: payload.hygglo_order_id,
-                    hygglo_title: firstItem?.item_name ?? payload.hygglo_order_id,
-                    hygglo_description: payload.notes,
-                    // B2 — use the always-populated detail blob (corePoll strips
-                    // `order` to {} on non-denial rows). Fall back to `order` for
-                    // safety. Fixes empty `hygglo_detail_payload` on new listings.
-                    hygglo_detail_payload: payload.detail_payload ?? payload.order,
-                    image_url: firstItem?.image?.fullSizeUrl ?? firstItem?.image?.largeUrl ?? firstItem?.image?.url,
+            allOrderArgs.push(...orderArgs);
+          }
+          const pollWrite = await convex.mutation(api.hygglo.applyAccountPollBatch, {
+            account_slug: account.slug,
+            messages,
+            orders: allOrderArgs,
+            renters,
+            conversations,
+            mark_success: isFullPoll,
+          });
+          totalInserted = pollWrite.messages.inserted;
+          totalSkipped = pollWrite.messages.skipped;
+          totalHyggloMessagesUpserted += totalInserted;
+          for (let j = 0; j < pollWrite.orders.length; j++) {
+            const resResult = pollWrite.orders[j];
+            const payload = reservations[j];
+            if (resResult.action === "inserted") {
+              resInserted++;
+              if (resResult.reservation_id) {
+                const firstItem = payload.items[0];
+                newlyInserted.push({
+                  reservation_id: resResult.reservation_id,
+                  hygglo_order_id: payload.hygglo_order_id,
+                  hygglo_title: firstItem?.item_name ?? payload.hygglo_order_id,
+                  hygglo_description: payload.notes,
+                  hygglo_detail_payload: payload.detail_payload ?? payload.order,
+                  image_url: firstItem?.image?.fullSizeUrl ?? firstItem?.image?.largeUrl ?? firstItem?.image?.url,
+                });
+                for (const it of payload.items) {
+                  if (!it || it.type === "INSURANCE") continue;
+                  if (typeof it.product_id !== "number") continue;
+                  if (!it.item_name) continue;
+                  const key = `${account.slug}#${it.product_id}`;
+                  if (infoPoolTargets.has(key)) continue;
+                  infoPoolTargets.set(key, {
+                    account_slug: account.slug,
+                    product_id: it.product_id,
+                    raw_title: it.item_name,
                   });
-                  // Harvest per-item info-pool targets. One pool row per
-                  // (account, product_id); skip INSURANCE rows and items
-                  // without a product_id (Hygglo "manual" items).
-                  for (const it of payload.items) {
-                    if (!it || it.type === "INSURANCE") continue;
-                    if (typeof it.product_id !== "number") continue;
-                    if (!it.item_name) continue;
-                    const key = `${account.slug}#${it.product_id}`;
-                    if (infoPoolTargets.has(key)) continue;
-                    infoPoolTargets.set(key, {
-                      account_slug: account.slug,
-                      product_id: it.product_id,
-                      raw_title: it.item_name,
-                    });
-                  }
                 }
-              } else if (resResult.action === "updated") resUpdated++;
-            }
+              }
+            } else if (resResult.action === "updated") resUpdated++;
           }
           totalReservationsUpserted += resInserted + resUpdated;
 
@@ -1018,25 +1012,9 @@ export const pollHyggloInbox = schedules.task({
             }
           }
 
-          // Phase 6.1: upsert renters first, then conversations
-          let rentersUpserted = 0;
-          if (renters.length > 0) {
-            const rr = await convex.mutation(api.hygglo.upsertRentersBatch, {
-              account_slug: account.slug,
-              renters,
-            });
-            rentersUpserted = rr.upserted;
-          }
+          const rentersUpserted = pollWrite.renters.upserted;
           totalRentersUpserted += rentersUpserted;
-
-          let convsUpserted = 0;
-          if (conversations.length > 0) {
-            const cr = await convex.mutation(api.hygglo.upsertConversationsBatch, {
-              account_slug: account.slug,
-              conversations,
-            });
-            convsUpserted = cr.upserted;
-          }
+          const convsUpserted = pollWrite.conversations.upserted;
           totalConversationsUpserted += convsUpserted;
 
           console.log(
@@ -1055,14 +1033,6 @@ export const pollHyggloInbox = schedules.task({
             conversations_upserted: convsUpserted,
           });
 
-          // ── account_state: success ────────────────────────────
-          if (isFullPoll) {
-            try {
-              await convex.mutation(api.account_state.upsert, { account: account.slug, succeeded: true });
-            } catch (asErr) {
-              console.error(`[poll-hygglo] account_state.upsert (success) failed for ${account.slug}:`, asErr);
-            }
-          }
           if (isFullPoll) reconciliationSlugs.push(account.slug);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);

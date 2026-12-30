@@ -1,6 +1,7 @@
 "use client";
 import { useMutation } from "convex/react";
-import { useStableQuery } from "@/lib/dashboard/use-stable-query";
+import { useOnceQuery } from "@/lib/dashboard/use-once-query";
+import { useDashboardHome } from "@/lib/dashboard/home-snapshot";
 import { api } from "../../../convex/_generated/api";
 import { useAccount } from "@/lib/account-context";
 import { Card, CardHeader } from "@/components/ui/Card";
@@ -14,10 +15,10 @@ export function PriceRecommendations() {
   const [dismissing, setDismissing] = useState<Set<string>>(new Set());
   const [localErrors, setLocalErrors] = useState<Record<string, string>>({});
 
-  const data = useStableQuery(api.items.getPriceRecommendations, {
-    accountSlug: activeAccountSlug,
-  });
-  const jobs = useStableQuery(api.pricing_catalog.getRecommendationPriceApplyJobs, {
+  // Same payload the previous live subscription returned.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const data = useDashboardHome().data?.priceRecommendations as any[] | undefined;
+  const jobs = useOnceQuery(api.pricing_catalog.getRecommendationPriceApplyJobs, {
     accountSlug: activeAccountSlug,
   });
 

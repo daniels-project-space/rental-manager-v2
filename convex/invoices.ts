@@ -440,12 +440,16 @@ export const fail = internalMutation({
   handler: async (ctx, args) => {
     const row = await ctx.db.get(args.id);
     if (!row || row.lease_until !== args.lease) return;
+    const retryDelay = Math.min(3600000, 60000 * 2 ** row.attempts);
     await patchInvoice(ctx, args.id, {
       status: row.attempts >= 5 ? "failed" : "queued",
       error: args.message,
-      next_retry: Date.now() + Math.min(3600000, 60000 * 2 ** row.attempts),
+      next_retry: Date.now() + retryDelay,
       lease_until: 0,
       updated_at: Date.now(),
     });
+    if (row.attempts < 5) {
+      await ctx.scheduler.runAfter(retryDelay, internal.invoice_sync.drain, {});
+    }
   },
 });
