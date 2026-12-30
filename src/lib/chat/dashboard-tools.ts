@@ -579,10 +579,10 @@ export function buildDashboardTools(convex: ConvexHttpClient): Record<string, To
           polling_interval_ms: z
             .number()
             .int()
-            .min(120_000)
+            .min(300_000)
             .max(3_600_000)
             .optional()
-            .describe("Poll interval in ms. Must be 120000 (2 min) to 3600000 (1 hour)."),
+            .describe("Poll interval in ms. Must be 300000 (5 min) to 3600000 (1 hour)."),
           escalate_to_sonnet: z.boolean().optional(),
           availability_include_pending: z.boolean().optional(),
           hub_max_km: z.number().min(0).max(500).optional().describe("Max delivery radius, km."),

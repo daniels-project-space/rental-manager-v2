@@ -4,11 +4,13 @@ import { internal } from "./_generated/api";
 import { queueNotificationEvents } from "./notifications";
 import { rentalReminderEvent, rentalReminderSchedule } from "./lib/rental_timing_notifications";
 import { syncRentalReminders } from "./lib/rental_timing_notifications";
+import { isLiveRentalDeployment } from "./lib/live_deployment";
 
 /** One clock, only due projected rows. No recurring rental/history scan. */
 export const checkPickups = internalMutation({
   args: {},
   handler: async (ctx) => {
+    if (!isLiveRentalDeployment()) return { checked: 0, inserted: 0 };
     const now = Date.now();
     const due = await ctx.db.query("rental_pickup_reminders").withIndex("by_active_due", q => q.eq("active", true).lte("due_at", now)).take(100);
     let inserted = 0;

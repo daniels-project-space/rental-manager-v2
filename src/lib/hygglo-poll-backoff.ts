@@ -4,7 +4,7 @@
  * Pure, dependency-free helpers for the Hygglo poller's adaptive polling
  * backoff. The poller (`src/trigger/poll-hygglo.ts`) already resolves an
  * EFFECTIVE poll interval from the human-set `settings.polling_interval_ms`
- * dial (clamped to a hard 2-60 minute range —
+ * dial (clamped to a hard 5-60 minute range —
  * MIN_EFFECTIVE_POLL_INTERVAL_MS / MAX_EFFECTIVE_POLL_INTERVAL_MS there).
  * This module adds an independent, automatic WIDENING on top of that dial
  * when consecutive FULL poll cycles find nothing changed across every
@@ -17,7 +17,7 @@
  * gate how often a scheduled run does real work; it never rewrites the
  * stored `polling_interval_ms` value a human dialled in from Settings/WallE
  * chat, and it can never push the effective interval past the pre-existing
- * hard 2-60 minute bounds a human could already reach manually.
+ * hard 5-60 minute bounds a human could already reach manually.
  *
  * CHOSEN CURVE (documented here so it's easy to find and adjust):
  *
@@ -50,7 +50,7 @@ export const HYGGLO_BACKOFF_GROWTH_FACTOR = 1.5;
  * (too loose, which is exactly the billed-no-op waste the clock exists to
  * remove). One definition, imported by both.
  */
-export const MIN_EFFECTIVE_POLL_INTERVAL_MS = 2 * 60 * 1000;
+export const MIN_EFFECTIVE_POLL_INTERVAL_MS = 5 * 60 * 1000;
 export const MAX_EFFECTIVE_POLL_INTERVAL_MS = 60 * 60 * 1000;
 
 /**
@@ -60,7 +60,7 @@ export const MAX_EFFECTIVE_POLL_INTERVAL_MS = 60 * 60 * 1000;
  *
  * Both inputs are read from untyped Convex documents, so everything is
  * defensively coerced here rather than at each call site. Non-finite/missing
- * values fall back to the 2-minute floor — the historical behaviour of the
+ * values fall back to the 5-minute floor — the historical behaviour of the
  * inline gate this replaces.
  */
 export function resolveEffectivePollInterval(
@@ -113,7 +113,7 @@ export function isPollIntervalElapsed(
 /**
  * Widen `baseIntervalMs` by `HYGGLO_BACKOFF_GROWTH_FACTOR` per consecutive
  * quiet cycle, hard-clamped to [minIntervalMs, maxIntervalMs] — pass the
- * SAME 2-60 minute bounds the human-set dial is already clamped to
+ * SAME 5-60 minute bounds the human-set dial is already clamped to
  * (MIN_EFFECTIVE_POLL_INTERVAL_MS / MAX_EFFECTIVE_POLL_INTERVAL_MS in
  * poll-hygglo.ts). The auto-backoff can never push the effective interval
  * outside a range a human could already reach manually, in either

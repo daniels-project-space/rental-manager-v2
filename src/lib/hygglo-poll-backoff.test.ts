@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   HYGGLO_BACKOFF_GROWTH_FACTOR,
+  MIN_EFFECTIVE_POLL_INTERVAL_MS,
   computeBackoffIntervalMs,
   nextQuietStreak,
+  resolveEffectivePollInterval,
 } from "./hygglo-poll-backoff";
 
 const MIN_MS = 2 * 60 * 1000;
@@ -178,5 +180,14 @@ describe("integration: full backoff lifecycle", () => {
       });
     }
     expect(computeBackoffIntervalMs(MIN_MS, streak, MIN_MS, MAX_MS)).toBe(MAX_MS);
+  });
+});
+
+describe("resolveEffectivePollInterval", () => {
+  it("floors a missing or sub-five-minute dial at five minutes", () => {
+    expect(MIN_EFFECTIVE_POLL_INTERVAL_MS).toBe(5 * 60 * 1000);
+    expect(resolveEffectivePollInterval(undefined, 0).baseIntervalMs).toBe(MIN_EFFECTIVE_POLL_INTERVAL_MS);
+    expect(resolveEffectivePollInterval(120_000, 0).baseIntervalMs).toBe(MIN_EFFECTIVE_POLL_INTERVAL_MS);
+    expect(resolveEffectivePollInterval(300_000, 0).effectiveIntervalMs).toBe(300_000);
   });
 });

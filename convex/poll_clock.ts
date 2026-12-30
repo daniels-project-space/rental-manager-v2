@@ -49,6 +49,7 @@ import {
   isPollIntervalElapsed,
   resolveEffectivePollInterval,
 } from "../src/lib/hygglo-poll-backoff";
+import { isLiveRentalDeployment } from "./lib/live_deployment";
 
 export type PollClockResult = {
   /** True only when a Trigger.dev run was actually enqueued. */
@@ -106,6 +107,9 @@ async function enqueuePoll(mode: "full" | "operational"): Promise<{ ok: boolean;
 export const tickPollClock = internalAction({
   args: {},
   handler: async (ctx): Promise<PollClockResult> => {
+    if (!isLiveRentalDeployment()) {
+      return { invoked: false, reason: "not_configured", detail: "non-live Convex deployment" };
+    }
     // ── Gate A — clock only, zero reads ────────────────────────────────
     // `manual = false`: this is a scheduled tick, never an operator repair.
     const mode = hyggloPollMode(new Date(), false);

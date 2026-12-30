@@ -34,6 +34,7 @@ import { refreshHandoffsWidget } from "./widgets";
 import {currentQuickReplyCache} from "../lib/quick_reply_cache";
 import { readReplyQueueRow, storeReplyQueueTiles } from "../lib/reply_queue_storage";
 import { canonicalCacheJson, cacheValueDigest } from "../lib/lossless_cache_codec";
+import { isLiveRentalDeployment } from "../lib/live_deployment";
 import {
   REPLY_MV_WITHIN_DAYS,
   REPLY_MV_MESSAGES_WITHIN_DAYS,
@@ -56,6 +57,7 @@ export const refresh = internalAction({
     ctx,
     { force },
   ): Promise<{ ok: true; written: number; skipped: number; durationMs: number }> => {
+    if (!isLiveRentalDeployment()) return { ok: true, written: 0, skipped: 1, durationMs: 0 };
     return await refreshAll(ctx, force ?? false);
   },
 });

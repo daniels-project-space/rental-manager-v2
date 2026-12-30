@@ -53,11 +53,12 @@ describe("change_settings is a closed allowlist", () => {
     expect(ok.success).toBe(true);
   });
 
-  it("enforces the poll-interval bounds Convex enforces (2 min - 1 hour)", () => {
+  it("enforces the poll-interval bounds Convex enforces (5 min - 1 hour)", () => {
     const s = schemaOf("change_settings");
     expect(s.safeParse({ polling_interval_ms: 60_000 }).success).toBe(false);
     expect(s.safeParse({ polling_interval_ms: 3_600_001 }).success).toBe(false);
-    expect(s.safeParse({ polling_interval_ms: 120_000 }).success).toBe(true);
+    expect(s.safeParse({ polling_interval_ms: 120_000 }).success).toBe(false);
+    expect(s.safeParse({ polling_interval_ms: 300_000 }).success).toBe(true);
   });
 });
 

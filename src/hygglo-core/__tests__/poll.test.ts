@@ -526,4 +526,13 @@ describe("source return reconciliation",()=>{
   const result=await corePoll("test-account",{core,fetchedAt:1,getStoredActivity:async()=>({"1":{latest_activity:1000,has_order_step:true}})});
   expect(core.getOrder).toHaveBeenCalledWith(1);expect(result.reservations[0].order_step_extracted).toBe("REVIEWED");
  });
+
+ it("lets an operational poll skip an unchanged current order until the next full poll",async()=>{
+  const core=makeMockCore({ordersByFilter:{current:[{id:1,sourceFilter:"current",latest_activity:1000}]},details:{}});
+  const result=await corePoll("test-account",{core,fetchedAt:1,mode:"operational",getStoredActivity:async()=>({"1":{latest_activity:1000,has_order_step:true}})});
+  expect(core.getOrder).not.toHaveBeenCalled();
+  expect(result.meta.orders_skipped_unchanged).toBe(1);
+  expect(result.reservations).toHaveLength(0);
+  expect(result.presentOrderIds).toEqual([{id:"1",sourceFilter:"current"}]);
+ });
 });

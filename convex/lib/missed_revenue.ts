@@ -31,6 +31,7 @@ import { loadCanonicalListingAllocation } from "./canonical_listing_allocation";
 import type { QueryCtx } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import { OWNER_SHARE } from "./revenue_attribution";
+import { readFullInventory } from "./inventory_read";
 import { classifyRow } from "../demand_loss";
 import {
   reservationItemUnits,
@@ -415,7 +416,7 @@ export async function computeMissedRevenue(
   const capacityTo = capacityWindows.length ? capacityWindows.reduce((a, b) => a > b ? a : b) : null;
 
   const [items, productIndexRows, overrideRows, confirmed] = await Promise.all([
-    pre?.items ?? ctx.db.query("items").collect(),
+    pre?.items ?? readFullInventory(ctx),
     pre?.productIndexRows ?? ctx.db.query("hygglo_product_index").collect(),
     pre?.overrideRows ?? ctx.db.query("listing_resolution_override").collect(),
     capacityFrom && capacityTo

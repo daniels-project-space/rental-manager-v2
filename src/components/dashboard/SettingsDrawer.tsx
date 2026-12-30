@@ -1504,14 +1504,14 @@ export function SettingsWorkspace({ onBack }: SettingsWorkspaceProps) {
     }
   }
 
-  const polling = Math.max(settings?.polling_interval_ms ?? 300000, 120000);
+  const polling = Math.max(settings?.polling_interval_ms ?? 300000, 300000);
   const displayPolling =
-    pollingInput !== "" ? pollingInput : String(Math.max(2, Math.round(polling / 60000)));
+    pollingInput !== "" ? pollingInput : String(Math.max(5, Math.round(polling / 60000)));
 
   async function handlePollingBlur() {
     const mins = parseInt(pollingInput || String(Math.round(polling / 60000)));
     if (isNaN(mins)) return;
-    const ms = Math.max(120000, Math.min(3600000, mins * 60000));
+    const ms = Math.max(300000, Math.min(3600000, mins * 60000));
     await applyField({ polling_interval_ms: ms });
     setPollingInput("");
   }
@@ -1636,7 +1636,7 @@ export function SettingsWorkspace({ onBack }: SettingsWorkspaceProps) {
         <div className="py-1">
           <label className="text-sm text-[#e4e6eb] block mb-1">Polling interval</label>
           <p className="text-xs mb-2" style={{ color: "#8b8fa3" }}>
-            Effective Hygglo polling cadence (minutes, 2-60). Trigger checks every two minutes and skips work until this interval has elapsed.
+            Effective Hygglo polling cadence (minutes, 5-60). The clock checks every five minutes and skips work until this interval has elapsed.
           </p>
           <div className="flex items-center gap-2">
             <input

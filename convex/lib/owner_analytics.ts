@@ -40,13 +40,15 @@ async function enqueueOwnerAnalytics(ctx: MutationCtx) {
   if (!lease) await ctx.scheduler.runAfter(OWNER_ANALYTICS_LAG_MS, anyApi.mv.owner_analytics.refreshQueued, {});
 }
 
-/** The stored row is served only when it was built from the current revision. */
+/**
+ * Serve the last published row even when a later write has bumped the revision.
+ * Rebuilds are already coalesced to OWNER_ANALYTICS_LAG_MS, and falling through
+ * to the live scan on every mismatch is what made the dashboard re-read the
+ * reservation window on each poller write. Cold start (no row) still computes live.
+ */
 export async function readOwnerAnalytics<T>(ctx: Pick<QueryCtx, "db">, key: string): Promise<T | null> {
-  const rev = await ctx.db.query("mv_widgets").withIndex("by_key", (q) => q.eq("key", OWNER_ANALYTICS_REV_KEY)).first();
-  const revision = (rev?.payload as RevState | undefined)?.revision;
-  if (revision === undefined) return null;
   const row = await ctx.db.query("mv_widgets").withIndex("by_key", (q) => q.eq("key", key)).first();
   const payload = row?.payload as { revision?: number; value?: T } | undefined;
-  if (!payload || payload.revision !== revision || !Object.prototype.hasOwnProperty.call(payload, "value")) return null;
+  if (!payload || !Object.prototype.hasOwnProperty.call(payload, "value")) return null;
   return payload.value as T;
 }

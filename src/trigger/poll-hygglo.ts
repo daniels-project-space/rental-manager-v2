@@ -738,7 +738,8 @@ export const pollHyggloInbox = schedules.task({
             if (quietMeta.hadErrors) cycleHadErrors = true;
           }
 
-          // Upsert chat messages (batched 50)
+          // Upsert chat messages (batched 50). An unchanged operational cycle
+          // produces an empty array, so skip the Convex round-trip entirely.
           let totalInserted = 0;
           let totalSkipped = 0;
           for (let i = 0; i < messages.length; i += 50) {

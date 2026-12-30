@@ -470,8 +470,13 @@ export async function corePoll(
   // 2-4. Per-order detail fetch → mappers → batch-level field append.
   const skipDetail = (order: (typeof selectedOrders)[number]) => {
     const stored = storedActivity[String(order.id)];
+    // Full polls still re-read current workflows: a silent return can leave
+    // the list-endpoint chat stamp unchanged. Operational polls only refresh
+    // messages and payment transitions, so an unchanged current stamp is safe
+    // to skip until the next full poll.
+    const currentMustRefresh = mode !== "operational" && order.sourceFilter === "current";
     return (
-      order.sourceFilter !== "current" && !custodyReconciliation.has(order.id) && stored?.has_order_step === true &&
+      !currentMustRefresh && !custodyReconciliation.has(order.id) && stored?.has_order_step === true &&
       activityStampUnchanged(stored.latest_activity, order.latest_activity)
     );
   };
@@ -481,9 +486,9 @@ export async function corePoll(
   const details = prefetchInOrder(selectedOrders, async order => skipDetail(order) ? undefined : core.getOrder(order.id));
   for await (const { input: order, result } of details) {
     if (skipDetail(order)) {
-      // Current rentals must always re-read their workflow: an external return
+      // Full polls still re-read current workflows: an external return
       // may leave the list endpoint's chat activity timestamp unchanged.
-      // Other buckets retain the unchanged-activity optimisation.
+      // Operational polls skip an unchanged current stamp until the next full poll.
       // Hygglo's own list-endpoint activity stamp matches what we stored the
       // last time we fetched this order's detail, AND that stored row already
       // has an order_step (so we are not backfilling a legacy pre-Phase-18.2

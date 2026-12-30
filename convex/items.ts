@@ -1,5 +1,15 @@
 
 import { startDateWindow, type ItemAnalyticsInputs, type PricingAnalyticsInputs } from "./lib/analytics_source_order";
+import { computeLiveOutOfStockItems } from "./lib/oos_live";
+import { computeLivePriceRecommendations, overlayCachedPriceRecommendations, type PriceRecoResult } from "./lib/price_recommendations_live";
+import {
+  OOS_CANONICAL_LOOKAHEAD_DAYS as OOS_LOOKAHEAD,
+  type OosPanelRow as OosPanelRowType,
+  type OosPoolComponents as OosPoolComponentsType,
+  buildOosPoolComponents as buildOosPool,
+  computeOosForSlug as computeOos,
+} from "./lib/oos_compute";
+import { computePriceRecommendations as computePriceReco, type PriceRecoRow as PriceRecoRowType } from "./lib/price_reco_compute";
 import { ownerAnalyticsCovers, priceAnalyticsKey, readOwnerAnalytics } from "./lib/owner_analytics";
 import { readFullInventory } from "./lib/inventory_read";
 import { loadPricingRows } from "./lib/pricing_input_cache";
@@ -19,8 +29,6 @@ import {
   widgetSlugKey,
 } from "./lib/widget_mv";
 import type { Doc, Id } from "./_generated/dataModel";
-import { isConfirmedWithDates, isPaidWithV1Legacy } from "./lib/reservations/predicates";
-import { hasOwnerPinnedDailyRate } from "./lib/pricing_recommendation_target";
 // Attribution engine (was gated by `use_new_attribution_engine` — Phase 6 cutover).
 import {
   attributeRevenue,
@@ -360,16 +368,8 @@ export const getItemCycles = query({
  * W13 Out-of-Stock Panel - items fully booked within look-ahead window
  */
 
-/** The lookAheadDays the dashboard panel always passes (OutOfStockPanel.tsx). */
-export const OOS_CANONICAL_LOOKAHEAD_DAYS = 14;
-
-export type OosPanelRow = {
-  itemId: string;
-  name: string;
-  image: string | null;
-  nextAvailableDate: string | null;
-  activeReservationCount: number;
-};
+export const OOS_CANONICAL_LOOKAHEAD_DAYS = OOS_LOOKAHEAD;
+export type OosPanelRow = OosPanelRowType;
 
 export type SellRecoRow = {
   itemId: string;
@@ -381,126 +381,11 @@ export type SellRecoRow = {
   reason: string;
 };
 
-export type PriceRecoRow = {
-  pricingRowId: Id<"pricing_catalog">;
-  itemId: string | undefined;
-  accountSlug: string;
-  name: string;
-  currentRate: number;
-  suggestedRate: number;
-  pctChange: number;
-  demandSignal: string;
-  demandCount: number;
-  demandSignature: string;
-};
-
-export type OosPoolComponents = Map<string, Array<{ item_id: string; qty: number }>>;
-
-/**
- * Pool bundle-components per `${slug}#${product_id}` — extracted verbatim from
- * the live handler so the mv/widgets refresher shares one build across slugs.
- */
-export function buildOosPoolComponents(
-  poolRows: Array<Doc<"listing_info_pool">>,
-  poolEnabledAccounts: Set<string>,
-): OosPoolComponents {
-  const poolComponentsByProduct: OosPoolComponents = new Map();
-  for (const pr of poolRows) {
-    if (!poolEnabledAccounts.has(pr.account_slug)) continue;
-    const mo = pr.manual_override;
-    const moComps = mo?.bundle_components;
-    const comps: Array<{ item_id: string; qty: number }> = [];
-    if (moComps && moComps.length > 0) {
-      for (const c of moComps) comps.push({ item_id: String(c.item_id), qty: c.qty });
-    } else {
-      for (const c of pr.bundle_components) {
-        if (!c.item_id) continue;
-        if (c.source_kind === "comparison_reference") continue;
-        if (c.source_kind === "standard_included") continue;
-        comps.push({ item_id: String(c.item_id), qty: c.qty });
-      }
-    }
-    if (comps.length > 0) poolComponentsByProduct.set(`${pr.account_slug}#${pr.product_id}`, comps);
-  }
-  return poolComponentsByProduct;
-}
-
-/**
- * Pure per-slug OOS counting — the exact hold-count loop from the live
- * handler, taking pre-collected inputs so the hourly mv/widgets refresher
- * computes all 5 slugs from ONE reservation read. `reservations` must
- * already be filtered to confirmed-with-dates ∩ start<=endStr ∩ end>=today
- * (cross-account); the slug filter happens here to mirror the live order.
- */
-export function computeOosForSlug(opts: {
-  reservations: Array<Doc<"reservations">>;
-  activeItems: Array<Doc<"items">>;
-  poolEnabledAccounts: Set<string>;
-  poolComponentsByProduct: OosPoolComponents;
-  accountSlug: string | null;
-  endStr: string;
-}): {
-  oos: Array<Doc<"items">>;
-  holdCounts: Map<string, number>;
-  nextAvailMap: Map<string, string>;
-} {
-  const { activeItems, poolEnabledAccounts, poolComponentsByProduct, accountSlug, endStr } = opts;
-  const reservations = accountSlug
-    ? opts.reservations.filter((r) => r.account_slug === accountSlug)
-    : opts.reservations;
-
-  const itemIdToCanonical = new Map<string, string>();
-  for (const i of activeItems) itemIdToCanonical.set(String(i._id), i.name_canonical);
-  const canonSet = new Set<string>(activeItems.map((i) => i.name_canonical));
-
-  const holdCounts = new Map<string, number>();
-  const nextAvailMap = new Map<string, string>();
-  for (const r of reservations) {
-    // Pool path — when ANY hygglo_items[].product_id has a pool entry,
-    // tally those components and skip the resolved_items fallback for
-    // this reservation (the pool is authoritative). Listings without a
-    // pool match still get the legacy path.
-    const hItems = (r as { hygglo_items?: Array<{ product_id?: number; qty?: number }> }).hygglo_items ?? [];
-    const slug = r.account_slug ?? "";
-    let usedPool = false;
-    if (hItems.length > 0 && poolEnabledAccounts.has(slug)) {
-      for (const h of hItems) {
-        if (typeof h.product_id !== "number") continue;
-        const comps = poolComponentsByProduct.get(`${slug}#${h.product_id}`);
-        if (!comps || comps.length === 0) continue;
-        const lineQty = typeof h.qty === "number" && h.qty > 0 ? h.qty : 1;
-        for (const c of comps) {
-          const canon = itemIdToCanonical.get(c.item_id);
-          if (!canon || !canonSet.has(canon)) continue;
-          holdCounts.set(canon, (holdCounts.get(canon) ?? 0) + c.qty * lineQty);
-          const existing = nextAvailMap.get(canon);
-          if (!existing || (r.end_date && r.end_date > existing)) {
-            nextAvailMap.set(canon, r.end_date ?? endStr);
-          }
-          usedPool = true;
-        }
-      }
-    }
-    if (usedPool) continue;
-    // Legacy path (flag OFF, no pool row, or pool components all dropped).
-    const resolved = (r as { resolved_items?: Array<{ item_name_canonical: string }> }).resolved_items ?? [];
-    for (const x of resolved) {
-      if (!canonSet.has(x.item_name_canonical)) continue;
-      holdCounts.set(x.item_name_canonical, (holdCounts.get(x.item_name_canonical) ?? 0) + 1);
-      const existing = nextAvailMap.get(x.item_name_canonical);
-      if (!existing || (r.end_date && r.end_date > existing)) {
-        nextAvailMap.set(x.item_name_canonical, r.end_date ?? endStr);
-      }
-    }
-  }
-
-  const oos = activeItems.filter(
-    (i) =>
-      holdCounts.has(i.name_canonical) &&
-      (holdCounts.get(i.name_canonical) ?? 0) >= i.qty,
-  );
-  return { oos, holdCounts, nextAvailMap };
-}
+export type PriceRecoRow = PriceRecoRowType;
+export type OosPoolComponents = OosPoolComponentsType;
+export const buildOosPoolComponents = buildOosPool;
+export const computeOosForSlug = computeOos;
+export const computePriceRecommendations = computePriceReco;
 
 export const getOutOfStockItems = query({
   args: {
@@ -508,11 +393,6 @@ export const getOutOfStockItems = query({
     lookAheadDays: v.number(),
   },
   handler: async (ctx, { accountSlug, lookAheadDays }) => {
-    // 2026-07-12 cost audit: MV fast path. The panel always asks for the
-    // canonical 14-day window; serve the hourly mv_widgets row so the tab
-    // subscribes to one small doc instead of re-scanning the reservations
-    // window + full items table on every poller write. Non-canonical
-    // windows (none in the UI today) fall through to live.
     if (lookAheadDays === OOS_CANONICAL_LOOKAHEAD_DAYS) {
       const cached = await readWidgetMv(
         ctx,
@@ -521,89 +401,7 @@ export const getOutOfStockItems = query({
       );
       if (cached !== null) return cached as OosPanelRow[];
     }
-    const today = new Date().toISOString().slice(0, 10);
-    const endDate = new Date();
-    endDate.setDate(endDate.getDate() + lookAheadDays);
-    const endStr = endDate.toISOString().slice(0, 10);
-
-    // Include ongoing (start<=today, end>=today) + upcoming (start<=endStr) confirmed reservations.
-    // PERF: push the `start_date <= endStr` bound into the by_start_date index so we read only
-    // the relevant prefix instead of the whole table. Result-equivalent: the full predicate
-    // already requires start_date <= endStr, and rows with undefined start_date (excluded from
-    // a lte index range) are also dropped by isConfirmedWithDates. The remaining JS filters
-    // (isConfirmedWithDates, end_date >= today, account_slug) are applied verbatim afterwards.
-    // PERF: also LOWER-bound the scan. `.lte(endStr)` alone matches ALL history
-    // (every past row has start_date <= a future date) → the entire reservations
-    // table was read on every reactive re-run. The only output is currently-active/
-    // upcoming rentals (guarded by `end_date >= today` below), which cannot have
-    // started more than one rental-length ago; 400d is beyond any real Hygglo rental,
-    // so the row set is unchanged.
-    const oosLookbackDate = new Date();
-    oosLookbackDate.setDate(oosLookbackDate.getDate() - 400);
-    const oosLookbackStr = oosLookbackDate.toISOString().slice(0, 10);
-    let reservations = await ctx.db
-      .query("reservations")
-      .withIndex("by_start_date", (q) =>
-        q.gte("start_date", oosLookbackStr).lte("start_date", endStr))
-      .collect();
-    reservations = reservations.filter(
-      (r) =>
-        isConfirmedWithDates(r as any) &&
-        (r.start_date as string) <= endStr &&
-        (r.end_date as string) >= today
-    );
-    if (accountSlug) {
-      reservations = reservations.filter((r) => r.account_slug === accountSlug);
-    }
-
-    // Build hold counts using fuzzy canonical name matching
-    // (Hygglo item_name is the full listing title; items table uses short canonical names)
-    const allItems = await ctx.db.query("items").collect();
-    const activeItems = allItems.filter((i) => i.status === "active" && !i.is_marketing_only);
-
-    // 2026-05-24: listing info pool components — gated per-account.
-    // When the flag is ON for an account, the pool's bundle_components
-    // are summed per item_id (lens + body each count toward their own
-    // capacity). When OFF, the legacy resolved_items strict-canonical-
-    // name match runs verbatim. Components flagged as comparison_reference
-    // or standard_included never contribute to OOS counts.
-    const candidateSlugs = Array.from(new Set(
-      reservations.map((r) => r.account_slug).filter((s): s is string => !!s)
-    ));
-    const poolEnabledAccounts = await infoPoolEnabledAccounts(ctx, candidateSlugs);
-    let poolComponentsByProduct: OosPoolComponents = new Map();
-    if (poolEnabledAccounts.size > 0) {
-      const poolRows = await ctx.db.query("listing_info_pool").collect();
-      poolComponentsByProduct = buildOosPoolComponents(poolRows, poolEnabledAccounts);
-    }
-
-    // accountSlug already applied above — pass null so the core doesn't re-filter.
-    const { oos, holdCounts, nextAvailMap } = computeOosForSlug({
-      reservations,
-      activeItems,
-      poolEnabledAccounts,
-      poolComponentsByProduct,
-      accountSlug: null,
-      endStr,
-    });
-    // Listing thumbnail per OOS item (indexed by_master_item lookup, only the
-    // few out-of-stock rows).
-    const imageByItem = new Map<string, string>();
-    for (const i of oos) {
-      const prod = await ctx.db
-        .query("hygglo_products")
-        .withIndex("by_master_item", (q) => q.eq("masterItemId", i._id))
-        .first();
-      const img = prod?.images?.[0]?.fullSizeUrl ?? prod?.images?.[0]?.thumbnailUrl;
-      if (img) imageByItem.set(String(i._id), img);
-    }
-    return oos.map((i) => ({
-      itemId: i._id,
-      name: shortItemName(i),
-      image: imageByItem.get(String(i._id)) ?? null,
-      nextAvailableDate: nextAvailMap.get(i.name_canonical) ?? null,
-      activeReservationCount: holdCounts.get(i.name_canonical) ?? 0,
-    }));
+    return computeLiveOutOfStockItems(ctx, accountSlug, lookAheadDays);
   },
 });
 
@@ -729,114 +527,6 @@ export const getSellRecommendations = query({
   },
 });
 
-/**
- * W17 Price Recommendations - demand-signal based price suggestions
- */
-export function computePriceRecommendations(
-  input: PricingAnalyticsInputs & { accountSlugById?: ReadonlyMap<string, string> },
-  accountSlug: string | null,
-  now = Date.now(),
-) {
-  const LOOKBACK_DAYS = 30;
-  const cutoff = new Date(now);
-  cutoff.setDate(cutoff.getDate() - LOOKBACK_DAYS);
-  const cutoffStr = cutoff.toISOString().slice(0, 10);
-
-  // Preserve the daily analytics snapshot contract for existing internal
-  // consumers. The live dashboard passes the account map and uses the
-  // account-exact path below.
-  if (!input.accountSlugById) {
-    let rows = startDateWindow(input.reservations, cutoffStr);
-    if (accountSlug) rows = rows.filter((r) => r.account_slug === accountSlug);
-    const counts = new Map<string, number>();
-    for (const r of rows) {
-      const seen = new Set<string>();
-      for (const x of readResolverItems(r)) {
-        if (seen.has(x.item_name_canonical)) continue;
-        seen.add(x.item_name_canonical);
-        counts.set(x.item_name_canonical, (counts.get(x.item_name_canonical) ?? 0) + 1);
-      }
-    }
-    const bestByName = new Map<string, typeof input.pricing[number]>();
-    for (const p of input.pricing) {
-      if (p.is_bundle || p.marketing_only) continue;
-      const old = bestByName.get(p.item_name_canonical);
-      if (!old || p.created_at > old.created_at) bestByName.set(p.item_name_canonical, p);
-    }
-    return Array.from(bestByName.values()).map((p) => {
-      const bookings = counts.get(p.item_name_canonical) ?? 0;
-      const currentRate = p.daily_price_min;
-      if (bookings >= 3) return { itemId: p.item_id, name: p.item_name_canonical, currentRate, suggestedRate: parseFloat((currentRate * 1.15).toFixed(2)), pctChange: 15, demandSignal: bookings + " bookings this month" };
-      if (bookings <= 1) return { itemId: p.item_id, name: p.item_name_canonical, currentRate, suggestedRate: parseFloat((currentRate * 0.9).toFixed(2)), pctChange: -10, demandSignal: bookings === 0 ? "No bookings this month" : "Low demand" };
-      return null;
-    }).filter((r): r is NonNullable<typeof r> => r !== null);
-  }
-
-  const todayStr = new Date(now).toISOString().slice(0, 10);
-  let reservations = startDateWindow(input.reservations, cutoffStr)
-    .filter((r) => (r.start_date ?? "") <= todayStr && ["confirmed", "completed", "active"].includes(r.status));
-  if (accountSlug) {
-    reservations = reservations.filter((r) => r.account_slug === accountSlug);
-  }
-
-  // Count bookings per CANONICAL item name. Was keyed on the RAW Hygglo
-  // item_name but looked up below by item_name_canonical → the lookup almost
-  // always returned 0, so nearly every item was told to "cut price 10%".
-  // readResolverItems resolves raw listings → canonical (bundle-expanded),
-  // exactly like getSellRecommendations. One rental counts once per item.
-  const freqMap = new Map<string, { count: number; ids: string[] }>();
-  for (const r of reservations) {
-    const seen = new Set<string>();
-    for (const x of readResolverItems(r)) {
-      if (seen.has(x.item_name_canonical)) continue;
-      seen.add(x.item_name_canonical);
-      const slug = r.account_slug ?? "";
-      const key = `${slug}\u0000${x.item_name_canonical}`;
-      const entry = freqMap.get(key) ?? { count: 0, ids: [] };
-      entry.count += 1;
-      entry.ids.push(String(r._id));
-      freqMap.set(key, entry);
-    }
-  }
-
-  const allPricingRows = input.pricing;
-
-  const eligibleRows = allPricingRows.filter((p) =>
-    !p.is_bundle && !p.marketing_only && p.account_id !== undefined && input.accountSlugById!.has(String(p.account_id)),
-  );
-  const scopedRows = accountSlug
-    ? eligibleRows.filter((p) => input.accountSlugById?.get(String(p.account_id)) === accountSlug)
-    : eligibleRows;
-
-  return scopedRows.map((p) => {
-    const rowAccountSlug = input.accountSlugById?.get(String(p.account_id));
-    const demand = freqMap.get(`${rowAccountSlug ?? ""}\u0000${p.item_name_canonical}`) ?? { count: 0, ids: [] };
-    const bookings = demand.count;
-    const currentRate = p.daily_price_min;
-    const common = {
-      pricingRowId: p._id, itemId: p.item_id, accountSlug: rowAccountSlug!,
-      name: p.item_name_canonical, currentRate, demandCount: bookings,
-      demandSignature: demand.ids.sort().join(","),
-    };
-    if (bookings >= 3) {
-      return {
-        ...common,
-        suggestedRate: parseFloat((currentRate * 1.15).toFixed(2)),
-        pctChange: 15,
-        demandSignal: bookings + " bookings this month",
-      };
-    } else if (bookings <= 1) {
-      return {
-        ...common,
-        suggestedRate: parseFloat((currentRate * 0.9).toFixed(2)),
-        pctChange: -10,
-        demandSignal: bookings === 0 ? "No bookings this month" : "Low demand",
-      };
-    }
-    return null;
-  }).filter((r): r is NonNullable<typeof r> => r !== null);
-}
-
 export const getPriceRecommendations = query({
   args: {
     accountSlug: v.union(v.string(), v.null()),
@@ -844,77 +534,10 @@ export const getPriceRecommendations = query({
   },
   handler: async (ctx, { accountSlug, _bypassMv }) => {
     if (!_bypassMv && ownerAnalyticsCovers(accountSlug)) {
-      const cached = await readOwnerAnalytics<Array<PriceRecoRow & { listingTargetStatus: "ready" | "ambiguous" | "unmapped" }>>(ctx, priceAnalyticsKey(accountSlug));
-      if (cached) return cached;
+      const cached = await readOwnerAnalytics<PriceRecoResult[]>(ctx, priceAnalyticsKey(accountSlug));
+      if (cached) return overlayCachedPriceRecommendations(ctx, accountSlug, cached);
     }
-    const now = Date.now();
-    const cutoff = new Date(now); cutoff.setDate(cutoff.getDate() - 30);
-    const start = cutoff.toISOString().slice(0, 10), end = new Date(now).toISOString().slice(0, 10);
-    let reservations, pricing, accounts;
-    if (accountSlug) {
-      const account = await ctx.db.query("accounts").withIndex("by_slug", q => q.eq("slug", accountSlug)).unique();
-      if (!account) return [];
-      const statusRows = await Promise.all(["confirmed", "completed", "active"].map(status =>
-        ctx.db.query("reservations").withIndex("by_account_status_start_date", q => q.eq("account_slug", accountSlug).eq("status", status).gte("start_date", start).lte("start_date", end)).collect(),
-      ));
-      reservations = statusRows.flat();
-      pricing = await ctx.db.query("pricing_catalog").withIndex("by_account", q => q.eq("account_id", account._id)).collect();
-      accounts = [account];
-    } else {
-      [reservations, pricing, accounts] = await Promise.all([
-        ctx.db.query("reservations").withIndex("by_start_date", q => q.gte("start_date", start).lte("start_date", end)).collect(),
-        ctx.db.query("pricing_catalog").collect(),
-        ctx.db.query("accounts").collect(),
-      ]);
-    }
-    const accountSlugById = new Map(accounts.map((a) => [String(a._id), a.slug]));
-    const candidates = computePriceRecommendations({ reservations, pricing, accountSlugById }, accountSlug, now) as PriceRecoRow[];
-    const dismissals = accountSlug
-      ? await ctx.db.query("recommendation_dismissals").withIndex("by_account", q => q.eq("account_slug", accountSlug)).collect()
-      : await ctx.db.query("recommendation_dismissals").collect();
-    const dismissed = new Map(dismissals.filter(d => d.pricing_row_id).map(d => [String(d.pricing_row_id), d.demand_signature]));
-    const visible = candidates.filter(row => dismissed.get(row.pricingRowId) !== row.demandSignature);
-    // The Apply button is only actionable when the recommendation resolves to
-    // one deterministic Hygglo product on the same account. A fallback needs
-    // owner-pinned identity plus a unique matching published daily rate.
-    // Similar titles and fuzzy masterItemId links are never sufficient.
-    return Promise.all(visible.map(async row => {
-      if (!row.itemId || !row.accountSlug) {
-        return { ...row, listingTargetStatus: "unmapped" as const };
-      }
-      const mappings = await ctx.db.query("hygglo_product_index")
-        .withIndex("by_item_id", q => q.eq("item_id", row.itemId as Id<"items">))
-        .take(101);
-      const overrides = await ctx.db.query("listing_resolution_override")
-        .withIndex("by_stock_item", q => q.eq("stock_item_id", row.itemId as Id<"items">))
-        .take(101);
-      const productIds = [...new Set([
-        ...mappings
-        .filter(mapping => mapping.account_slug === row.accountSlug)
-        .map(mapping => mapping.product_id),
-        ...overrides
-          .filter(mapping => mapping.account_slug === row.accountSlug && mapping.components.length === 1 && mapping.components[0].item_id === row.itemId && mapping.components[0].qty === 1)
-          .map(mapping => mapping.product_id),
-      ])];
-      let ownerPinnedRateMatches: Doc<"hygglo_products">[] = [];
-      let ownerPinnedCandidateOverflow = false;
-      if (productIds.length === 0 && mappings.length <= 100 && overrides.length <= 100) {
-        const candidates = await ctx.db.query("hygglo_products")
-          .withIndex("by_master_item", q => q.eq("masterItemId", row.itemId as Id<"items">))
-          .take(101);
-        ownerPinnedCandidateOverflow = candidates.length > 100;
-        if (!ownerPinnedCandidateOverflow) {
-          ownerPinnedRateMatches = candidates.filter(product => product.accountSlug === row.accountSlug && hasOwnerPinnedDailyRate(product, row.itemId as Id<"items">, row.currentRate));
-        }
-      }
-      const listingTargetStatus = mappings.length > 100 || overrides.length > 100 || ownerPinnedCandidateOverflow || productIds.length > 1 || ownerPinnedRateMatches.length > 1
-        ? "ambiguous" as const
-        : productIds.length === 1 || ownerPinnedRateMatches.length === 1
-          ? "ready" as const
-          : "unmapped" as const;
-      return { ...row, listingTargetStatus };
-    }));
-
+    return computeLivePriceRecommendations(ctx, accountSlug);
   },
 });
 
