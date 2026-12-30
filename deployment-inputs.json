@@ -1054,6 +1054,8 @@
       "src/trigger/competitor-intel-sync.ts",
       "src/trigger/derive-listing-info-pool.ts",
       "src/trigger/extract-booking-times.ts",
+      "src/trigger/maintenance-dispatch.ts",
+      "src/trigger/maintenance-schedule.ts",
       "src/trigger/model-auto-upgrade.ts",
       "src/trigger/poll-hygglo.ts",
       "src/trigger/render-listing.ts",

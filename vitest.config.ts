@@ -328,6 +328,7 @@ export default defineConfig({
       "src/lib/hygglo-poll-backoff.test.ts",
       "src/lib/ai-models.chat-lanes.test.ts",
       "src/trigger/hygglo-ui-action.gate.test.ts",
+      "src/trigger/maintenance-schedule.test.ts",
       "src/hygglo-core/__tests__/competitor-aggregate.test.ts",
       "src/hygglo-core/__tests__/shape.test.ts",
       "src/hygglo-core/__tests__/poll.test.ts",

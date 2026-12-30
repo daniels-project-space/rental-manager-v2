@@ -1,8 +1,7 @@
 /**
  * Wave 4.7 — monthly Grok model auto-upgrade scanner.
  *
- * Cron: `23 9 1 * *` (1st of each month at 09:23 UTC — off-the-minute
- * per Daniel's token-efficient scheduling guidance).
+ * Enqueued by daily-maintenance on the 1st of each month (04:37 UTC).
  *
  * Steps:
  *   1. Read currently pinned chat model from src/lib/ai-models.ts
@@ -27,7 +26,7 @@
  *   - GITHUB_REPO   (optional; default 'daniels-project-space/rental-manager-v2')
  *   - GITHUB_BASE_BRANCH (optional; default 'main')
  */
-import { schedules, logger } from "@trigger.dev/sdk/v3";
+import { task, logger } from "@trigger.dev/sdk/v3";
 import { createConvexServiceClient } from "../lib/convex-service";
 import { api } from "../../convex/_generated/api";
 import {
@@ -220,9 +219,8 @@ async function openAutoBumpPr(
 
 // ── Task ──────────────────────────────────────────────────────
 
-export const modelAutoUpgradeScan = schedules.task({
+export const modelAutoUpgradeScan = task({
   id: "model-auto-upgrade-scan",
-  cron: "23 9 1 * *",
   maxDuration: 120,
   retry: { maxAttempts: 2 },
   run: async () => {

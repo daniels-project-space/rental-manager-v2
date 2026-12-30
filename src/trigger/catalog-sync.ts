@@ -14,7 +14,7 @@
  * wired into any dashboard widget — it is data ingest only.
  *
  * Two entry points:
- *   - catalogSyncTask        : daily off-peak schedule (cron "37 4 * * *").
+ *   - catalogSyncTask        : daily off-peak run, enqueued by daily-maintenance.
  *   - catalogSyncOnDemandTask : manual / on-demand trigger, supports dryRun.
  *
  * Credentials/auth/vault are resolved inside `createHyggloCore` →
@@ -22,7 +22,7 @@
  * uses. No secrets are handled in this file.
  */
 
-import { schedules, task, logger } from "@trigger.dev/sdk/v3";
+import { task, logger } from "@trigger.dev/sdk/v3";
 import { createConvexServiceClient } from "../lib/convex-service";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
@@ -206,10 +206,9 @@ async function runCatalogSync(
 
 // ── Tasks ────────────────────────────────────────────────────────────────────
 
-/** Daily off-peak full catalog sync. */
-export const catalogSyncTask = schedules.task({
+/** Daily off-peak full catalog sync. Enqueued by daily-maintenance. */
+export const catalogSyncTask = task({
   id: "catalog-sync",
-  cron: "37 4 * * *",
   maxDuration: 300,
   retry: { maxAttempts: 2 },
   run: async () => {
