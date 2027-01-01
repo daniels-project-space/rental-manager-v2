@@ -26,9 +26,18 @@ import { PANEL_WIDGETS, panelLayoutClass } from "@/lib/dashboard/widget-registry
 import { useEditMode } from "@/lib/dashboard/edit-mode-context";
 import { DeferredMount } from "@/lib/dashboard/deferred-mount";
 import { DashboardHydrationProvider } from "@/lib/dashboard/hydration-context";
-import { DashboardHomeProvider } from "@/lib/dashboard/home-snapshot";
+import { DashboardHomeProvider, useDashboardHome } from "@/lib/dashboard/home-snapshot";
 import { CalendarStrip } from "@/components/dashboard/CalendarStrip";
 import { CalendarOverlayProvider } from "@/lib/dashboard/calendar-overlay-context";
+
+function DashboardStatsNotice() {
+  const { data, error, refresh } = useDashboardHome();
+  if (!error) return null;
+  return <div role="status" className="mx-auto max-w-[1440px] px-4 pt-3 text-sm text-amber-300">
+    Dashboard statistics could not be refreshed.{data ? " Showing the last available values." : ""} Retrying automatically.
+    <button type="button" className="ml-2 underline" onClick={refresh}>Try again</button>
+  </div>;
+}
 
 // CRITICAL panels — mount eagerly so they paint in the first frame. The live
 // rental KPIs are editable cards in Stats Grid; these panels contain the
@@ -132,6 +141,7 @@ export default function DashboardPage() {
       <CalendarOverlayProvider>
         <div style={{ background: "#070910", minHeight: "100dvh" }}>
         <HeaderBar />
+        <DashboardStatsNotice />
         <Suspense fallback={null}>
           <NotificationDeepLink />
         </Suspense>

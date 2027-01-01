@@ -317,6 +317,7 @@
       "src/lib/dashboard/home-snapshot.tsx",
       "src/lib/dashboard/hydration-context.tsx",
       "src/lib/dashboard/layout-order.ts",
+      "src/lib/dashboard/query-lifecycle.ts",
       "src/lib/dashboard/smart-query.tsx",
       "src/lib/dashboard/use-once-query.ts",
       "src/lib/dashboard/use-reporting-month.ts",

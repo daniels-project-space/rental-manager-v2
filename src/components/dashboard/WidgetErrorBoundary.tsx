@@ -42,7 +42,7 @@ export class WidgetErrorBoundary extends Component<Props, State> {
           <div className="font-semibold mb-1" style={{ color: "#ef4444" }}>
             {this.props.label} failed to render
           </div>
-          <div className="opacity-80">{this.state.error.message}</div>
+          <div className="opacity-80">This widget is temporarily unavailable.</div>
           <button type="button" className="mt-2 underline" onClick={this.retry}>
             Try again
           </button>
