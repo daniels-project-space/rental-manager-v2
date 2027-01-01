@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyAcceptedTravelCompensation, applyChange, applyAdditionBasket, quoteAdditionBasket, applyReplacementBasket, applyAcceptedCompleteBasketOffer, __service_acceptedAdditionCandidate, quoteDateChange, __service_acceptedDateChangeCandidate } from "./renter_bot_lab_order";
 import { clearlyAcceptsTravelCompensation } from "./lib/travel_compensation";
 import { amendedDraftContext, draftContextKey } from "./lib/draft_review";
@@ -8,6 +8,11 @@ import { renterToolReceipts } from "../src/lib/renter-tool-evidence";
 import { renterPriceEvidence } from "../src/lib/renter-price-evidence";
 import { quoteCompleteBasketAmendment } from "./renter_bot_lab_order";
 import { londonToday } from "./lib/effectiveDates";
+
+// These booking fixtures take place in October 2026; keep the clock before
+// pickup so they continue to exercise amendments rather than past bookings.
+beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-10-05T12:00:00Z")); });
+afterEach(() => { vi.useRealTimers(); });
 
 function fixture() {
   const tables: Record<string, any[]> = {
