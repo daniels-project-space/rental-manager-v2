@@ -1,6 +1,6 @@
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
-import { loadPricingRows } from "./pricing_input_cache";
+import { loadAccountPricingRows, loadPricingRows } from "./pricing_input_cache";
 import { hasOwnerPinnedDailyRate } from "./pricing_recommendation_target";
 import { computePriceRecommendations, type PriceRecoRow } from "./price_reco_compute";
 
@@ -79,7 +79,7 @@ export async function computeLivePriceRecommendations(
       ctx.db.query("reservations").withIndex("by_account_status_start_date", (q) => q.eq("account_slug", accountSlug).eq("status", status).gte("start_date", start).lte("start_date", end)).collect(),
     ));
     reservations = statusRows.flat();
-    pricing = (await loadPricingRows(ctx)).filter((row) => row.account_id === account._id);
+    pricing = await loadAccountPricingRows(ctx, account._id);
     accounts = [account];
   } else {
     const [reservationRows, pricingRows, accountRows] = await Promise.all([

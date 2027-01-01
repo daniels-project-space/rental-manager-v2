@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { getFunctionName } from "convex/server";
 import { jsonToConvex } from "convex/values";
 import type { MutationCtx } from "../_generated/server";
-import { PRICING_INPUT_KEY, capturePricingInputs, sourcePricingRows, loadPricingRows, loadPricingSnapshot, withSourcePricingInputs, withPreparedPricingInputs, patchPricingInput, insertPricingInput, deletePricingInput } from "./pricing_input_cache";
+import { PRICING_INPUT_KEY, capturePricingInputs, sourcePricingRows, loadPricingRows, loadAccountPricingRows, loadPricingSnapshot, withSourcePricingInputs, withPreparedPricingInputs, patchPricingInput, insertPricingInput, deletePricingInput } from "./pricing_input_cache";
 import { cacheByteDigest, cacheValueDigest, packCacheValue } from "./lossless_cache_codec";
 import { loadPriceIndex } from "../replyInbox";
 import { upsertPricingRow, applyRecommendation } from "../pricing_catalog";
@@ -56,6 +56,22 @@ describe("lossless pricing inputs", () => {
     const [a, b] = await Promise.all([loadPricingRows(ctx), loadPricingRows(ctx)]);
     expect(a).toEqual(await sourcePricingRows(f.context())); a[0].daily_price_min = 999; expect(b[0].daily_price_min).toBe(20.25);
     expect(f.reads.filter(table => table === "pricing_input_cache_blobs")).toHaveLength(1);
+  });
+  it("returns only the requested account in both cached and all source fallback modes", async () => {
+    for (const mode of ["absent", "ready", "disabled", "dirty", "damaged", "source-only"]) {
+      const f = fixture();
+      if (mode !== "absent") await ready(f, mode !== "disabled");
+      if (mode === "dirty") f.tables.pricing_input_cache_state[0].revision++;
+      if (mode === "damaged") f.tables.pricing_input_cache_blobs[0].packed_sha256 = "wrong";
+      const ctx = f.context();
+      const expected = f.tables.pricing_catalog.filter(row => row.account_id === "owner-a");
+      const load = () => loadAccountPricingRows(ctx, "owner-a" as any);
+      const result = mode === "source-only" ? await withSourcePricingInputs(ctx, load) : await load();
+      expect(result, mode).toEqual(expected);
+      expect(await loadAccountPricingRows(f.context(), "missing" as any), mode).toEqual([]);
+      result[0].daily_price_min = 999;
+      expect(f.tables.pricing_catalog[0].daily_price_min, mode).toBe(20.25);
+    }
   });
   it("preserves IEEE numeric values and never rounds money inputs", async () => {
     const f = fixture(); Object.assign(f.tables.pricing_catalog[0], { daily_price_min: -0, daily_price_max: NaN }); Object.assign(f.tables.pricing_catalog[1], { daily_price_min: 0.1 + 0.2, daily_price_max: Infinity }); await ready(f);
