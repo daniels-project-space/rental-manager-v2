@@ -98,7 +98,13 @@ export async function computeLivePriceRecommendations(
     accounts = [account];
   } else {
     const [reservationRows, pricingRows, accountRows] = await Promise.all([
-      ctx.db.query("reservations").withIndex("by_start_date", (q) => q.gte("start_date", start).lte("start_date", end)).collect(),
+      // The reducer only counts these statuses. The three index partitions are
+      // disjoint; its counts and sorted demand signatures do not depend on the
+      // order in which the reservation groups arrive.
+      Promise.all(["confirmed", "completed", "active"].map((status) =>
+        ctx.db.query("reservations").withIndex("by_status_start_date", (q) =>
+          q.eq("status", status).gte("start_date", start).lte("start_date", end)).collect(),
+      )).then((groups) => groups.flat()),
       loadPricingRows(ctx),
       ctx.db.query("accounts").collect(),
     ]);

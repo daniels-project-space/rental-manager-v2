@@ -4,7 +4,7 @@ import { computeLiveOutOfStockItems } from "./lib/oos_live";
 import { computeLivePriceRecommendations } from "./lib/price_recommendations_live";
 import { cacheByteDigest, packCacheValue } from "./lib/lossless_cache_codec";
 
-function database(seed: Record<string, any[]> = {}) {
+function database(seed: Record<string, any[]> = {}, options: { legacyPriceRange?: boolean; reservationReadLimit?: number; failStatus?: string } = {}) {
   const tables: Record<string, any[]> = {
     reservations: [], items: [], listing_info_pool: [], hygglo_products: [], feature_flags: [],
     accounts: [], pricing_catalog: [], recommendation_dismissals: [], hygglo_product_index: [],
@@ -17,19 +17,33 @@ function database(seed: Record<string, any[]> = {}) {
   const db = {
     query(table: string) {
       const filters: Array<(row: any) => boolean> = [];
+      let activeIndex = "";
       const rows = () => (tables[table] ?? []).filter((row) => filters.every((test) => test(row)));
       const query: any = {
         withIndex(name: string, build?: (range: any) => void) {
           indexes.push(`${table}:${name}`);
+          activeIndex = name;
           const range = {
-            eq(key: string, value: unknown) { filters.push((row) => row[key] === value); return range; },
+            eq(key: string, value: unknown) {
+              if (table === "reservations" && activeIndex === "by_status_start_date" && key === "status") {
+                if (value === options.failStatus) throw Error("injected status index failure");
+                if (options.legacyPriceRange) { if (value !== "confirmed") filters.push(() => false); return range; }
+              }
+              filters.push((row) => row[key] === value); return range;
+            },
             gte(key: string, value: any) { filters.push((row) => row[key] !== undefined && row[key] >= value); return range; },
             lte(key: string, value: any) { filters.push((row) => row[key] !== undefined && row[key] <= value); return range; },
           };
           build?.(range);
           return query;
         },
-        async collect() { reads.push(table); const selected = rows(); returned.push({ table, count: selected.length }); return structuredClone(selected); },
+        async collect() {
+          reads.push(table); const selected = rows(); returned.push({ table, count: selected.length });
+          if (table === "reservations" && options.reservationReadLimit !== undefined &&
+              returned.filter(r => r.table === "reservations").reduce((n, r) => n + r.count, 0) > options.reservationReadLimit)
+            throw Error("reservation read budget exceeded");
+          return structuredClone(selected);
+        },
         async take(count: number) { reads.push(table); return structuredClone(rows()).slice(0, count); },
         async first() { const [row] = await query.take(1); return row ?? null; },
         async unique() { const found = await query.take(2); if (found.length > 1) throw Error("Duplicate"); return found[0] ?? null; },
@@ -181,5 +195,73 @@ describe("cheap dashboard query fallbacks", () => {
     expect(f.indexes).toContain("reservations:by_account_status_start_date");
     expect(f.reads).toContain("pricing_catalog");
     vi.useRealTimers();
+  });
+});
+
+describe("aggregate price status-index feasibility (test only)", () => {
+  it("keeps full reducer results across status-group reorderings and tied creation times", async () => {
+    const { computePriceRecommendations } = await import("./lib/price_reco_compute");
+    const now = Date.parse("2026-06-15T12:00:00Z");
+    const accounts = new Map([["account-a", "a"], ["account-b", "b"]]);
+    const pricing = ["a", "b"].flatMap((slug, index) => ["Camera", "Lens"].map((name, n) => ({
+      _id: `p-${slug}-${n}`, account_id: `account-${slug}`, item_id: `item-${name}`, item_name_canonical: name,
+      daily_price_min: 100 + index * 10, is_bundle: false, marketing_only: false, created_at: 1,
+    })));
+    const statuses: any[] = ["confirmed", "completed", "active", "cancelled", "declined", null, undefined, "unexpected"];
+    const reservations = statuses.flatMap((status, i) => ["a", "b"].map((slug, n) => ({
+      _id: `r-${i}-${n}`, _creationTime: 123, account_slug: slug, status,
+      start_date: "2026-06-01", resolved_items: [{ item_id: "item-Camera", item_name_canonical: "Camera", qty: 1 }],
+    })));
+    reservations.push({ _id: "future", _creationTime: 123, account_slug: "a", status: "confirmed", start_date: "2026-06-16", resolved_items: [{ item_id: "item-Camera", item_name_canonical: "Camera", qty: 1 }] });
+    reservations.push({ _id: "old", _creationTime: 123, account_slug: "b", status: "active", start_date: "2026-05-01", resolved_items: [{ item_id: "item-Camera", item_name_canonical: "Camera", qty: 1 }] });
+    const eligible = reservations.filter(r => ["confirmed", "completed", "active"].includes(r.status));
+    for (const scope of [null, "a", "b"]) {
+      const baseline = computePriceRecommendations({ reservations, pricing, accountSlugById: accounts } as any, scope, now);
+      expect(baseline.length).toBeGreaterThan(0);
+      for (let shift = 0; shift < eligible.length; shift++) {
+        const shuffled = [...eligible.slice(shift), ...eligible.slice(0, shift)].reverse();
+        expect(computePriceRecommendations({ reservations: shuffled, pricing, accountSlugById: accounts } as any, scope, now)).toEqual(baseline);
+      }
+    }
+  });
+});
+
+describe("aggregate live price status indexes", () => {
+  it("matches the complete legacy result under tied timestamps, duplicates and multiple accounts", async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date("2026-06-15T12:00:00Z"));
+    try {
+      const accounts = [{ _id: "account-a", slug: "a" }, { _id: "account-b", slug: "b" }];
+      const pricing = accounts.flatMap(a => ["Camera", "Lens"].map((name, n) => ({
+        _id: `${a.slug}-p-${n}`, account_id: a._id, item_id: `item-${name}`, item_name_canonical: name,
+        daily_price_min: n ? 29.99 : 99.99, daily_price_max: 120, is_bundle: false, marketing_only: false, created_at: 1,
+      })));
+      const statuses: any[] = ["active", "cancelled", null, "confirmed", undefined, "completed", "declined", "unexpected"];
+      const reservations = statuses.flatMap((status, i) => accounts.map(a => ({
+        _id: `${a.slug}-r-${i}`, _creationTime: 123, status, account_slug: a.slug, start_date: "2026-06-01",
+        resolved_items: [{ item_id: "item-Camera", item_name_canonical: "Camera", qty: 1 }, { item_id: "item-Camera", item_name_canonical: "Camera", qty: 1 }],
+      })));
+      for (let shift = 0; shift < statuses.length; shift++) {
+        const shuffled = [...reservations.slice(shift), ...reservations.slice(0, shift)].reverse();
+        const seed = { accounts, pricing_catalog: pricing, reservations: shuffled };
+        const legacy = database(seed, { legacyPriceRange: true });
+        const next = database(seed);
+        expect(await computeLivePriceRecommendations(next.ctx as never, null)).toEqual(await computeLivePriceRecommendations(legacy.ctx as never, null));
+        expect(next.returned.filter(r => r.table === "reservations").reduce((n, r) => n + r.count, 0)).toBe(6);
+        expect(legacy.returned.filter(r => r.table === "reservations").reduce((n, r) => n + r.count, 0)).toBe(16);
+        expect(next.indexes.filter(x => x === "reservations:by_status_start_date")).toHaveLength(3);
+      }
+    } finally { vi.useRealTimers(); }
+  });
+  it("respects a read budget when excluded statuses dominate and propagates an index failure", async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date("2026-06-15T12:00:00Z"));
+    try {
+      const reservations = Array.from({ length: 300 }, (_, n) => ({ _id: `r${n}`, status: n < 3 ? ["confirmed", "completed", "active"][n] : "cancelled", start_date: "2026-06-01" }));
+      const next = database({ reservations }, { reservationReadLimit: 3 });
+      const old = database({ reservations }, { legacyPriceRange: true, reservationReadLimit: 3 });
+      await expect(computeLivePriceRecommendations(next.ctx as never, null)).resolves.toEqual([]);
+      await expect(computeLivePriceRecommendations(old.ctx as never, null)).rejects.toThrow("reservation read budget exceeded");
+      const failing = database({ reservations }, { failStatus: "completed" });
+      await expect(computeLivePriceRecommendations(failing.ctx as never, null)).rejects.toThrow("injected status index failure");
+    } finally { vi.useRealTimers(); }
   });
 });
