@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { BACKEND_URL, sourceCommit, runInstalledTool } from "./backend-publisher.mjs";
 import { syncRenterBotLabBackendRevision } from "../src/lib/renter-bot-lab-backend-revision.mjs";
 import { hostedRenterBotLabRuntimeConfig } from "./renter-bot-lab-api-base.mjs";
+import { publishRenterBotLabUnlessPaused } from "./renter-bot-lab-paused.mjs";
 
 // Preview builds and the hosted Lab release build the website without
 // publishing functions to the live rental backend.
@@ -65,22 +66,24 @@ if (production) {
     throw new Error("The Lab deploy key must be scoped directly to the isolated Lab dev deployment.");
   }
 
-  // Keep the Lab's functions and prepared-item facts in step with the page.
-  // Let the deployment-scoped key select the backend. Passing --deployment
-  // forces a management API lookup and bypasses the build's deploy-key auth.
-  const labEnv = { ...process.env, CONVEX_DEPLOY_KEY: labDeployKey };
-  delete labEnv.CONVEX_DEPLOYMENT;
-  const labRuntimeConfig = hostedRenterBotLabRuntimeConfig(process.env);
-  // Stamp the exact Convex source snapshot that is about to be published to
-  // the isolated Lab backend so the page can reject stale backend code.
-  syncRenterBotLabBackendRevision(process.cwd());
-  await runInstalledTool("convex", ["env", "set", "RENTER_BOT_LAB_SCENARIO_SEEDING", "enabled"], labEnv);
-  for (const [key, value] of Object.entries(labRuntimeConfig)) {
-    await runInstalledTool("convex", ["env", "set", key, value], labEnv);
+  // A deliberately paused isolated Lab must not prevent the main dashboard
+  // from publishing. Lab readiness still rejects unavailable/stale backends.
+  const labRelease = await publishRenterBotLabUnlessPaused(labUrl, async () => {
+    // Let the deployment-scoped key select the isolated Lab backend.
+    const labEnv = { ...process.env, CONVEX_DEPLOY_KEY: labDeployKey };
+    delete labEnv.CONVEX_DEPLOYMENT;
+    const labRuntimeConfig = hostedRenterBotLabRuntimeConfig(process.env);
+    // Stamp the exact backend snapshot so readiness rejects stale Lab code.
+    syncRenterBotLabBackendRevision(process.cwd());
+    await runInstalledTool("convex", ["env", "set", "RENTER_BOT_LAB_SCENARIO_SEEDING", "enabled"], labEnv);
+    for (const [key, value] of Object.entries(labRuntimeConfig)) {
+      await runInstalledTool("convex", ["env", "set", key, value], labEnv);
+    }
+    console.log("Synchronized isolated Lab mode, disabled-send guard, API endpoint, and auth config.");
+    await runInstalledTool("convex", ["deploy", "--typecheck", "disable", "--codegen", "disable", "--message", `Renter Bot Lab ${sourceCommit()}`], labEnv);
+    await runInstalledTool("convex", ["run", "renter_bot_lab_actions:seedLabLocationPolicy"], labEnv);
+  });
+  if (labRelease === "paused") {
+    console.warn("The isolated Renter Bot Lab is paused; publishing the dashboard while Lab remains unavailable.");
   }
-  console.log("Synchronized isolated Lab mode, disabled-send guard, API endpoint, and auth config.");
-  await runInstalledTool("convex", ["deploy", "--typecheck", "disable", "--codegen", "disable", "--message", `Renter Bot Lab ${sourceCommit()}`], labEnv);
-  // Reconcile legacy-imported policy rows after deploying the function code.
-  // This mutation is guarded inside Convex and can target only the isolated Lab.
-  await runInstalledTool("convex", ["run", "renter_bot_lab_actions:seedLabLocationPolicy"], labEnv);
 }
