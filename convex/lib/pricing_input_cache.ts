@@ -85,3 +85,10 @@ export async function loadPricingRows(ctx: Pick<QueryCtx, "db">) {
   const rows = await loadPricingSnapshot(ctx);
   return rows ? cloneCacheValue(rows) : sourcePricingRows(ctx);
 }
+
+/** Account-specific fallback must not scan other accounts when no valid cache exists. */
+export async function loadAccountPricingRows(ctx: Pick<QueryCtx, "db">, accountId: Id<"accounts">) {
+  const rows = await loadPricingSnapshot(ctx);
+  if (rows) return cloneCacheValue(rows.filter(row => row.account_id === accountId));
+  return ctx.db.query("pricing_catalog").withIndex("by_account", q => q.eq("account_id", accountId)).collect();
+}

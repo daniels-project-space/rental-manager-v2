@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { getOutOfStockItems } from "./items";
 import { computeLiveOutOfStockItems } from "./lib/oos_live";
 import { computeLivePriceRecommendations } from "./lib/price_recommendations_live";
+import { cacheByteDigest, packCacheValue } from "./lib/lossless_cache_codec";
 
 function database(seed: Record<string, any[]> = {}) {
   const tables: Record<string, any[]> = {
@@ -12,6 +13,7 @@ function database(seed: Record<string, any[]> = {}) {
   };
   const reads: string[] = [];
   const indexes: string[] = [];
+  const returned: Array<{ table: string; count: number }> = [];
   const db = {
     query(table: string) {
       const filters: Array<(row: any) => boolean> = [];
@@ -27,7 +29,7 @@ function database(seed: Record<string, any[]> = {}) {
           build?.(range);
           return query;
         },
-        async collect() { reads.push(table); return structuredClone(rows()); },
+        async collect() { reads.push(table); const selected = rows(); returned.push({ table, count: selected.length }); return structuredClone(selected); },
         async take(count: number) { reads.push(table); return structuredClone(rows()).slice(0, count); },
         async first() { const [row] = await query.take(1); return row ?? null; },
         async unique() { const found = await query.take(2); if (found.length > 1) throw Error("Duplicate"); return found[0] ?? null; },
@@ -36,7 +38,7 @@ function database(seed: Record<string, any[]> = {}) {
     },
     async get(id: string) { return structuredClone(Object.values(tables).flat().find((row) => row._id === id) ?? null); },
   };
-  return { tables, reads, indexes, ctx: { db } };
+  return { tables, reads, indexes, returned, ctx: { db } };
 }
 
 const handler = (fn: unknown, ctx: unknown, args: Record<string, unknown>) =>
@@ -73,6 +75,36 @@ describe("cheap dashboard query fallbacks", () => {
     vi.useRealTimers();
   });
 
+  it("avoids reading other accounts pricing rows when an account cache is unavailable", async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date("2026-06-15T12:00:00Z"));
+    const own = { _id: "own", _creationTime: 1, account_id: "account", item_id: "item", item_name_canonical: "Camera", daily_price_min: 40, daily_price_max: 40, is_bundle: false, marketing_only: false, created_at: 1 };
+    const other = Array.from({ length: 100 }, (_, i) => ({ ...own, _id: `other-${i}`, _creationTime: i + 2, account_id: "different-account", item_name_canonical: `Other ${i}` }));
+    const f = database({ accounts: [{ _id: "account", _creationTime: 1, slug: "leo" }], pricing_catalog: [own, ...other] });
+    const result = await computeLivePriceRecommendations(f.ctx as never, "leo");
+    expect(result).toHaveLength(1);
+    expect(result[0].pricingRowId).toBe("own");
+    expect(f.indexes).toContain("pricing_catalog:by_account");
+    expect(f.returned.filter(r => r.table === "pricing_catalog")).toEqual([{ table: "pricing_catalog", count: 1 }]);
+    vi.useRealTimers();
+  });
+  it("keeps account recommendations identical with a valid cache and indexed fallback", async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date("2026-06-15T12:00:00Z"));
+    const price = (id: string, account: string, name: string) => ({ _id: id, _creationTime: id === "own" ? 1 : 2, account_id: account, item_id: id + "-item", item_name_canonical: name, daily_price_min: 40, daily_price_max: 40, is_bundle: false, marketing_only: false, created_at: 1 });
+    const prices = [price("own", "account", "Camera"), price("other", "other-account", "Lens")];
+    const base = { accounts: [{ _id: "account", slug: "leo" }, { _id: "other-account", slug: "other" }], pricing_catalog: prices };
+    const uncached = database(base);
+    const data = packCacheValue(prices);
+    const cached = database({ ...base,
+      pricing_input_cache_state: [{ _id: "state", key: "all:v1", revision: 1, ready_revision: 1, enabled: true }],
+      pricing_input_cache_blobs: [{ _id: "blob", key: "all:v1", revision: 1, version: 1, data, packed_sha256: await cacheByteDigest(data) }],
+    });
+    const fallbackResult = await computeLivePriceRecommendations(uncached.ctx as never, "leo");
+    const cachedResult = await computeLivePriceRecommendations(cached.ctx as never, "leo");
+    expect(fallbackResult).toEqual(cachedResult);
+    expect(fallbackResult.map(row => row.pricingRowId)).toEqual(["own"]);
+    expect((await computeLivePriceRecommendations(database(base).ctx as never, null)).map(row => row.pricingRowId).sort()).toEqual(["other", "own"]);
+    vi.useRealTimers();
+  });
   it("loads price recommendations from the account pricing index and 30-day reservations", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-06-15T12:00:00Z"));
