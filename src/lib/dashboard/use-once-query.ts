@@ -4,7 +4,7 @@ import { useConvex } from "convex/react";
 import { getFunctionName, makeFunctionReference, type FunctionArgs, type FunctionReference, type FunctionReturnType } from "convex/server";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { stableQueryArgsKey } from "./use-stable-query";
-import { startDashboardQuery } from "./query-lifecycle";
+import { scheduleVisibleRefresh, startDashboardQuery } from "./query-lifecycle";
 
 const TTL_MS = 10 * 60 * 1000;
 type Entry = { at: number; value: unknown };
@@ -60,15 +60,15 @@ export function useOnceQuery<Query extends FunctionReference<"query">>(
   useEffect(() => {
     if (skipped) return;
     const cache = clientCache(convex);
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelRefresh: (() => void) | undefined;
     const scheduleRefresh = (at: number) => {
-      timer = setTimeout(() => setGeneration(n => n + 1), Math.max(1, TTL_MS - (Date.now() - at)));
+      cancelRefresh = scheduleVisibleRefresh(() => setGeneration(n => n + 1), Math.max(1, TTL_MS - (Date.now() - at)));
     };
     const hit = cache.get(key);
     if (hit && Date.now() - hit.at < TTL_MS) {
       setState({ client: convex, key, value: hit.value as FunctionReturnType<Query> });
       scheduleRefresh(hit.at);
-      return () => { if (timer) clearTimeout(timer); };
+      return () => { cancelRefresh?.(); };
     }
     setState({ client: convex, key });
     const cancel = startDashboardQuery(
@@ -81,7 +81,7 @@ export function useOnceQuery<Query extends FunctionReference<"query">>(
       },
       error => setState({ client: convex, key, error }),
     );
-    return () => { cancel(); if (timer) clearTimeout(timer); };
+    return () => { cancel(); cancelRefresh?.(); };
   }, [convex, stableQuery, stableArgs, key, skipped, generation]);
 
   if (skipped) return undefined;

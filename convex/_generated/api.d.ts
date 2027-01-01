@@ -491,6 +491,7 @@ import type * as renter_reviews from "../renter_reviews.js";
 import type * as renter_trust from "../renter_trust.js";
 import type * as renters from "../renters.js";
 import type * as renters_admin from "../renters_admin.js";
+import type * as handoff_window from "../handoff_window.js";
 import type * as replyInbox from "../replyInbox.js";
 import type * as replyInbox_actions from "../replyInbox_actions.js";
 import type * as reservation_activity_admin from "../reservation_activity_admin.js";
@@ -1026,6 +1027,7 @@ declare const fullApi: ApiFromModules<{
   renter_trust: typeof renter_trust;
   renters: typeof renters;
   renters_admin: typeof renters_admin;
+  handoff_window: typeof handoff_window;
   replyInbox: typeof replyInbox;
   replyInbox_actions: typeof replyInbox_actions;
   reservation_activity_admin: typeof reservation_activity_admin;
