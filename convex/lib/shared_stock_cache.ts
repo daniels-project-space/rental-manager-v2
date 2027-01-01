@@ -4,6 +4,7 @@ import { loadStockSources } from "./renter_stock";
 import { loadStockInputCacheState, withSourceStockInputs } from "./stock_input_cache";
 import { cacheByteDigest, unpackCacheValue } from "./lossless_cache_codec";
 import { sharedStockImplementation } from "./shared_stock_version";
+import { assertWebsiteStockFresh } from "./website_stock_freshness";
 
 export const SHARED_STOCK_KEY = "shared-stock:v2" as const;
 export type SharedStock = ReturnType<typeof sharedStockSnapshot>;
@@ -36,7 +37,7 @@ export async function readSharedStock(ctx: QueryCtx): Promise<SharedStock> {
   // deliberately excluded from this projection, but freshness remains live.
   if (process.env.REQUIRE_WEBSITE_STOCK_HOLDS_SYNC === "true") {
     const checkout = await ctx.db.query("storefront_checkout_stock").withIndex("by_key", q => q.eq("key", "website")).first();
-    if (!checkout || Date.now() - checkout.receivedAt > 180_000) throw Error("Website checkout stock snapshot needs refresh; availability cannot be confirmed.");
+    assertWebsiteStockFresh(checkout);
   }
   return { ...value, checkedAt: Date.now() };
 }

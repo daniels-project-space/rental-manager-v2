@@ -325,6 +325,7 @@ export default defineConfig({
       "src/lib/item-resolution.test.ts",
       "src/lib/quiet-hours.test.ts",
       "src/lib/dashboard/use-once-query.test.ts",
+      "src/components/dashboard/WidgetErrorBoundary.test.tsx",
       "src/lib/pickup-hours.test.ts",
       "src/lib/hygglo-poll-backoff.test.ts",
       "src/lib/ai-models.chat-lanes.test.ts",

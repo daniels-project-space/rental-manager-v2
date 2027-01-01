@@ -11,6 +11,7 @@ import { createDefaultAdapterIndex, defaultAdapterUnits, type DefaultAdapterInde
 import type { ProductContextCache } from "./product_context";
 import { loadStockInputCache, stockReservationStatuses, type StockInputSnapshot } from "./stock_input_cache";
 import { cloneCacheValue } from "./lossless_cache_codec";
+import { assertWebsiteStockFresh } from "./website_stock_freshness";
 
 export type StockRequest = {
   item_name: string;
@@ -265,7 +266,7 @@ export async function loadStockSources(ctx: QueryCtx, window?: StockDateWindow):
     ctx.db.query("dbcinema_shared_stock_claims").withIndex("by_holds_stock",q=>q.eq("holds_stock",true)).take(2001),
   ]);
   if(sharedStockClaims.length>2000)throw Error("Shared stock claim limit exceeded; authoritative inventory cannot be confirmed.");
-  if(process.env.REQUIRE_WEBSITE_STOCK_HOLDS_SYNC==="true" && (!checkoutStock || Date.now()-checkoutStock.receivedAt>180000))throw Error("Website checkout stock snapshot needs refresh; availability cannot be confirmed.");
+  assertWebsiteStockFresh(checkoutStock);
   const reservations=dedupByLogicalRental([...confirmed,...ongoing,...websitePending.filter(r=>r.order_step==="VERIFIED")].filter(r=>!r.is_obsolete&&!r.hygglo_order_id?.startsWith("__probe__")));
   const productContextCache: ProductContextCache=new Map();
   const productIndex=buildProductIndexMap(index),allocation=await loadCanonicalListingAllocation(ctx,items,overrides,reservations,productContextCache);

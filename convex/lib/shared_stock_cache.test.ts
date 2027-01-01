@@ -98,7 +98,9 @@ describe("qualified shared-stock cache lifecycle", () => {
   it("keeps checkout heartbeat expiry live on the actual cached path", async () => {
     vi.useFakeTimers(); vi.setSystemTime(1000); vi.stubEnv("REQUIRE_WEBSITE_STOCK_HOLDS_SYNC","true");
     const f = workerFixture(); f.tables.storefront_checkout_stock.push({_id:"hold-source",key:"website",receivedAt:1000,rows:[]}); await ready(f);
-    f.reads.length = 0; vi.setSystemTime(181001);
+    f.reads.length = 0; vi.setSystemTime(601000);
+    await expect(readSharedStock(f.context())).resolves.toBeDefined();
+    vi.setSystemTime(901001);
     await expect(readSharedStock(f.context())).rejects.toThrow("needs refresh");
     expect(f.reads).not.toContain("items"); expect(f.reads).toContain("storefront_checkout_stock");
   });

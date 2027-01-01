@@ -6,6 +6,7 @@ type State = { error: Error | null };
 
 export class WidgetErrorBoundary extends Component<Props, State> {
   state: State = { error: null };
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
 
   static getDerivedStateFromError(error: Error): State {
     return { error };
@@ -13,7 +14,19 @@ export class WidgetErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error) {
     console.error(`[widget:${this.props.label}]`, error);
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(this.retry, 60_000);
   }
+
+  componentWillUnmount() {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+  }
+
+  private retry = () => {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.setState({ error: null });
+  };
 
   render() {
     if (this.state.error) {
@@ -30,6 +43,10 @@ export class WidgetErrorBoundary extends Component<Props, State> {
             {this.props.label} failed to render
           </div>
           <div className="opacity-80">{this.state.error.message}</div>
+          <button type="button" className="mt-2 underline" onClick={this.retry}>
+            Try again
+          </button>
+          <div className="mt-1 opacity-70">This widget will also retry automatically.</div>
         </div>
       );
     }

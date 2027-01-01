@@ -45,7 +45,10 @@ describe("actual private shared-stock snapshot",()=>{
   const f=fixture();const value={version:2,turnaroundBufferMinutes:60,checkedAt:1,units:[]};const data=packCacheValue(value);
   f.tables.stock_input_cache_state.push({_id:"state",_creationTime:1,key:"inputs:v1",implementation:await sharedStockImplementation(),revision:7,ready_revision:7,enabled:true,queued:false,job_token:4,attempts:0,updated_at:1});
   f.tables.stock_shared_snapshot_cache.push({_id:"shared",_creationTime:1,key:"shared-stock:v2",version:2,implementation:await sharedStockImplementation(),enabled:true,revision:7,data,sha256:"unused-by-reader",packed_sha256:await cacheByteDigest(data),generated_at:1});
-  f.tables.storefront_checkout_stock.push({key:"website",receivedAt:Date.now()-180_001,revision:1,rows:[]});
+  const hold={key:"website",receivedAt:Date.now()-600_000,revision:1,rows:[]};
+  f.tables.storefront_checkout_stock.push(hold);
+  await expect(f.run()).resolves.toBeDefined();
+  hold.receivedAt=Date.now()-900_001;
   await expect(f.run()).rejects.toThrow("Website checkout stock snapshot needs refresh");
  });
  it.each(["2026-08-22","2026-07-13"])("projects booked days when historical pickup contradicts return (%s)",async date=>{
