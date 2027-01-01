@@ -6,17 +6,32 @@ import { computePriceRecommendations, type PriceRecoRow } from "./price_reco_com
 
 export type PriceRecoResult = PriceRecoRow & { listingTargetStatus: "ready" | "ambiguous" | "unmapped" };
 
+type ListingReadCache = {
+  mappings: Map<string, Promise<Doc<"hygglo_product_index">[]>>;
+  overrides: Map<string, Promise<Doc<"listing_resolution_override">[]>>;
+  products: Map<string, Promise<Doc<"hygglo_products">[]>>;
+};
+
+/** Memoize raw item-scoped reads only for this invocation's consistent snapshot. */
+function readOnce<T>(cache: Map<string, Promise<T>>, key: string, load: () => Promise<T>): Promise<T> {
+  let value = cache.get(key);
+  if (!value) { value = load(); cache.set(key, value); }
+  return value;
+}
+
 async function listingTargetStatus(
   ctx: QueryCtx,
   row: PriceRecoRow,
+  reads: ListingReadCache,
 ): Promise<PriceRecoResult["listingTargetStatus"]> {
   if (!row.itemId || !row.accountSlug) return "unmapped";
-  const mappings = await ctx.db.query("hygglo_product_index")
-    .withIndex("by_item_id", (q) => q.eq("item_id", row.itemId as Id<"items">))
-    .take(101);
-  const overrides = await ctx.db.query("listing_resolution_override")
-    .withIndex("by_stock_item", (q) => q.eq("stock_item_id", row.itemId as Id<"items">))
-    .take(101);
+  const itemId = row.itemId as Id<"items">;
+  const mappings = await readOnce(reads.mappings, itemId, () => ctx.db.query("hygglo_product_index")
+    .withIndex("by_item_id", (q) => q.eq("item_id", itemId))
+    .take(101));
+  const overrides = await readOnce(reads.overrides, itemId, () => ctx.db.query("listing_resolution_override")
+    .withIndex("by_stock_item", (q) => q.eq("stock_item_id", itemId))
+    .take(101));
   const productIds = [...new Set([
     ...mappings.filter((mapping) => mapping.account_slug === row.accountSlug).map((mapping) => mapping.product_id),
     ...overrides
@@ -26,9 +41,9 @@ async function listingTargetStatus(
   let ownerPinnedRateMatches: Doc<"hygglo_products">[] = [];
   let ownerPinnedCandidateOverflow = false;
   if (productIds.length === 0 && mappings.length <= 100 && overrides.length <= 100) {
-    const candidates = await ctx.db.query("hygglo_products")
-      .withIndex("by_master_item", (q) => q.eq("masterItemId", row.itemId as Id<"items">))
-      .take(101);
+    const candidates = await readOnce(reads.products, itemId, () => ctx.db.query("hygglo_products")
+      .withIndex("by_master_item", (q) => q.eq("masterItemId", itemId))
+      .take(101));
     ownerPinnedCandidateOverflow = candidates.length > 100;
     if (!ownerPinnedCandidateOverflow) {
       ownerPinnedRateMatches = candidates.filter((product) => product.accountSlug === row.accountSlug && hasOwnerPinnedDailyRate(product, row.itemId as Id<"items">, row.currentRate));
@@ -94,5 +109,6 @@ export async function computeLivePriceRecommendations(
   const accountSlugById = new Map(accounts.map((a) => [String(a._id), a.slug]));
   const candidates = computePriceRecommendations({ reservations, pricing, accountSlugById }, accountSlug, now) as PriceRecoRow[];
   const visible = await visibleAfterDismissals(ctx, accountSlug, candidates);
-  return Promise.all(visible.map(async (row) => ({ ...row, listingTargetStatus: await listingTargetStatus(ctx, row) })));
+  const reads: ListingReadCache = { mappings: new Map(), overrides: new Map(), products: new Map() };
+  return Promise.all(visible.map(async (row) => ({ ...row, listingTargetStatus: await listingTargetStatus(ctx, row, reads) })));
 }

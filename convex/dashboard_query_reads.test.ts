@@ -105,6 +105,63 @@ describe("cheap dashboard query fallbacks", () => {
     expect((await computeLivePriceRecommendations(database(base).ctx as never, null)).map(row => row.pricingRowId).sort()).toEqual(["other", "own"]);
     vi.useRealTimers();
   });
+  it("reuses item lookup reads within a query without mixing account or rate decisions", async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date("2026-06-15T12:00:00Z"));
+    const price = (id: string, account: string, item: string, rate: number) => ({
+      _id: id, _creationTime: 1, account_id: account, item_id: item, item_name_canonical: item,
+      daily_price_min: rate, daily_price_max: rate, is_bundle: false, marketing_only: false, created_at: 1,
+    });
+    const f = database({
+      accounts: [{ _id: "account-a", slug: "leo" }, { _id: "account-b", slug: "daniel" }],
+      pricing_catalog: [
+        price("shared-a", "account-a", "shared", 40), price("shared-b", "account-b", "shared", 40),
+        price("shared-b-other-rate", "account-b", "shared", 55), price("missing-a", "account-a", "missing", 40),
+        price("missing-b", "account-b", "missing", 40), price("ambiguous-a", "account-a", "ambiguous", 40),
+        price("ambiguous-b", "account-b", "ambiguous", 40),
+      ],
+      hygglo_product_index: [
+        { _id: "shared-map", item_id: "shared", account_slug: "leo", product_id: 1 },
+        { _id: "a-map-1", item_id: "ambiguous", account_slug: "leo", product_id: 2 },
+        { _id: "a-map-2", item_id: "ambiguous", account_slug: "leo", product_id: 3 },
+        { _id: "b-map", item_id: "ambiguous", account_slug: "daniel", product_id: 4 },
+      ],
+      hygglo_products: [{ _id: "b-pinned", masterItemId: "shared", accountSlug: "daniel", isPublished: true, stockIdentityOverride: { itemId: "shared" }, prices: [{ pricePerDay: 40 }] }],
+    });
+    const rows = await computeLivePriceRecommendations(f.ctx as never, null);
+    expect(Object.fromEntries(rows.map(row => [row.pricingRowId, row.listingTargetStatus]))).toEqual({
+      "shared-a": "ready", "shared-b": "ready", "shared-b-other-rate": "unmapped",
+      "missing-a": "unmapped", "missing-b": "unmapped", "ambiguous-a": "ambiguous", "ambiguous-b": "ready",
+    });
+    expect(f.reads.filter(table => table === "hygglo_product_index")).toHaveLength(3);
+    expect(f.reads.filter(table => table === "listing_resolution_override")).toHaveLength(3);
+    expect(f.reads.filter(table => table === "hygglo_products")).toHaveLength(2);
+    // A separate invocation must observe newer mapping state, not reuse an old result.
+    f.tables.hygglo_product_index.splice(f.tables.hygglo_product_index.findIndex(row => row._id === "b-map"), 1);
+    const second = await computeLivePriceRecommendations(f.ctx as never, null);
+    expect(second.find(row => row.pricingRowId === "ambiguous-b")?.listingTargetStatus).toBe("unmapped");
+    expect(f.reads.filter(table => table === "hygglo_product_index")).toHaveLength(6);
+    vi.useRealTimers();
+  });
+  it("preserves overflow and missing-item semantics with repeated items", async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date("2026-06-15T12:00:00Z"));
+    const price = (id: string, account: string, item?: string) => ({
+      _id: id, _creationTime: 1, account_id: account, item_id: item, item_name_canonical: id,
+      daily_price_min: 40, daily_price_max: 40, is_bundle: false, marketing_only: false, created_at: 1,
+    });
+    const f = database({
+      accounts: [{ _id: "account-a", slug: "leo" }, { _id: "account-b", slug: "daniel" }],
+      pricing_catalog: [price("over-a", "account-a", "over"), price("over-b", "account-b", "over"), price("no-item", "account-a")],
+      hygglo_product_index: Array.from({ length: 101 }, (_, i) => ({ _id: `mapping-${i}`, item_id: "over", account_slug: "leo", product_id: i })),
+    });
+    const rows = await computeLivePriceRecommendations(f.ctx as never, null);
+    expect(Object.fromEntries(rows.map(row => [row.pricingRowId, row.listingTargetStatus]))).toEqual({
+      "over-a": "ambiguous", "over-b": "ambiguous", "no-item": "unmapped",
+    });
+    expect(f.reads.filter(table => table === "hygglo_product_index")).toHaveLength(1);
+    expect(f.reads.filter(table => table === "listing_resolution_override")).toHaveLength(1);
+    expect(f.reads.filter(table => table === "hygglo_products")).toHaveLength(0);
+    vi.useRealTimers();
+  });
   it("loads price recommendations from the account pricing index and 30-day reservations", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-06-15T12:00:00Z"));
