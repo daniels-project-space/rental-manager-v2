@@ -1,20 +1,11 @@
 import type { Doc } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { websiteCalendarPeriods, websiteWindowUnits } from "./reservations/itemUnits";
+import { calendarMinute, handoffLondonClock, nearbyCalendarDates, type ImminentHandoffCandidate } from "./imminent_handoffs_pure";
 
-type HandoffGear = { name: string; qty: number; image_url: string | null };
+export { calendarMinute, filterImminentHandoffs, handoffLondonClock, nearbyCalendarDates } from "./imminent_handoffs_pure";
+export type { HandoffGear, ImminentHandoff, ImminentHandoffCandidate } from "./imminent_handoffs_pure";
 export const HANDOFF_SCHEDULE_VERSION = 2;
-
-export type ImminentHandoffCandidate = {
-  thread_id: string | null;
-  account_slug: string | null;
-  renter_name: string;
-  items: string[];
-  gear?: HandoffGear[];
-  kind: "pickup" | "return";
-  date: string;
-  time: string;
-};
 
 function handoffCandidates(row: Doc<"reservations">, dates?: Set<string>): ImminentHandoffCandidate[] {
   const website = row.account_slug === "dbcinema_web";
@@ -70,62 +61,64 @@ export async function loadImminentHandoffCandidates(ctx: QueryCtx, dates?: Set<s
   return groups.flatMap(rows => rows.flatMap(row => handoffCandidates(row, dates)));
 }
 
-export type ImminentHandoff = ImminentHandoffCandidate & {
-  minutes_away: number;
-};
+export const HANDOFF_SNAPSHOT_MAX_AGE_MS = 45 * 60_000;
 
-function ymdDay(date: string): number | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
-  const parsed = Date.parse(`${date}T00:00:00Z`);
-  return Number.isNaN(parsed) ? null : Math.floor(parsed / 86_400_000);
-}
-
-function hmMinutes(time: string): number | null {
-  const match = /^(\d{1,2}):(\d{2})$/.exec(time.trim());
-  if (!match) return null;
-  const hour = Number(match[1]);
-  const minute = Number(match[2]);
-  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59
-    ? hour * 60 + minute
-    : null;
-}
-
-export function calendarMinute(date: string, time: string): number | null {
-  const day = ymdDay(date);
-  const minute = hmMinutes(time);
-  return day === null || minute === null ? null : day * 1440 + minute;
-}
-
-export function nearbyCalendarDates(date: string): Set<string> {
-  const day = ymdDay(date);
-  if (day === null) return new Set([date]);
-  return new Set([-1, 0, 1].map((offset) =>
-    new Date((day + offset) * 86_400_000).toISOString().slice(0, 10),
-  ));
-}
-
-/** Filter and sort date-aware handoffs, including windows crossing midnight. */
-export function filterImminentHandoffs(
-  candidates: ImminentHandoffCandidate[],
+/** Shared cache/fallback policy for legacy and deadline-bounded readers. */
+export async function loadHandoffCandidateSnapshot(
+  ctx: QueryCtx,
   nowDate: string,
-  nowTime: string,
-  windowMin = 60,
+  nowMs: number,
   accountSlug?: string,
-): ImminentHandoff[] {
-  const now = calendarMinute(nowDate, nowTime);
-  if (now === null) return [];
-  return candidates
-    .flatMap((candidate) => {
-      if (accountSlug && candidate.account_slug !== accountSlug) return [];
-      const event = calendarMinute(candidate.date, candidate.time);
-      if (event === null) return [];
-      const minutes_away = event - now;
-      return Math.abs(minutes_away) <= windowMin
-        ? [{ ...candidate, minutes_away }]
-        : [];
-    })
-    .sort((a, b) =>
-      Math.abs(a.minutes_away) - Math.abs(b.minutes_away) ||
-      a.minutes_away - b.minutes_away,
-    );
+  windowMin = 60,
+): Promise<{ candidates: ImminentHandoffCandidate[]; cacheExpiresAt: number | null }> {
+  const nearby = windowMin <= 1440 ? nearbyCalendarDates(nowDate) : undefined;
+  if (nearby) {
+    const row = await ctx.db.query("mv_widgets").withIndex("by_key", (q) => q.eq("key", "handoffs")).first();
+    const payload = row?.payload as { version?: number; date?: string; candidates?: ImminentHandoffCandidate[] } | null | undefined;
+    if (row && Number.isFinite(row.generatedAt) && nowMs - row.generatedAt <= HANDOFF_SNAPSHOT_MAX_AGE_MS &&
+        payload?.version === HANDOFF_SCHEDULE_VERSION && payload.date === nowDate && Array.isArray(payload.candidates)) {
+      // The old reader expires only once age is strictly greater than maxAge.
+      return { candidates: payload.candidates, cacheExpiresAt: row.generatedAt + HANDOFF_SNAPSHOT_MAX_AGE_MS + 1 };
+    }
+  }
+  return { candidates: await loadImminentHandoffCandidates(ctx, nearby, accountSlug), cacheExpiresAt: null };
+}
+
+/**
+ * Earliest instant at which this window's membership could change, capped at
+ * 15 minutes. A clock discontinuity or London date rollover is itself a
+ * boundary. We compare candidate membership by index, without returning any
+ * candidate that is outside the visible window.
+ */
+export function nextHandoffWindowBoundary(
+  candidates: ImminentHandoffCandidate[],
+  nowMs: number,
+  accountSlug?: string,
+): number {
+  const cap = nowMs + 15 * 60_000;
+  const initial = handoffLondonClock(nowMs);
+  const initialMinute = calendarMinute(initial.date, initial.time);
+  if (initialMinute === null) return Math.min(cap, nowMs + 60_000);
+
+  const candidateMinutes = candidates.map((candidate) =>
+    accountSlug && candidate.account_slug !== accountSlug
+      ? null
+      : calendarMinute(candidate.date, candidate.time),
+  );
+  const visible = candidateMinutes.map((minute) =>
+    minute !== null && Math.abs(minute - initialMinute) <= 60,
+  );
+  let previousDate = initial.date;
+  let previousMinute = initialMinute;
+  for (let instant = Math.floor(nowMs / 60_000) * 60_000 + 60_000; instant <= cap; instant += 60_000) {
+    const clock = handoffLondonClock(instant);
+    const minute = calendarMinute(clock.date, clock.time);
+    if (minute === null || clock.date !== previousDate || minute !== previousMinute + 1) return instant;
+    if (candidateMinutes.some((candidateMinute, index) =>
+      (candidateMinute !== null && Math.abs(candidateMinute - minute) <= 60) !== visible[index],
+    )) return instant;
+    previousDate = clock.date;
+    previousMinute = minute;
+  }
+  return cap;
 }

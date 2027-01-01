@@ -42,6 +42,8 @@ import { makeFunctionReference } from "convex/server";
 import type { Id } from "../../../convex/_generated/dataModel";
 import type { DraftEvidence } from "../../../convex/lib/renter_draft_evidence";
 import { useStableQuery } from "@/lib/dashboard/use-stable-query";
+import { useHandoffVisibility } from "@/lib/dashboard/handoff-visibility";
+import { useHandoffWindow } from "@/lib/dashboard/use-handoff-window";
 import { useAccount } from "@/lib/account-context";
 import {
   accountAccent,
@@ -4591,24 +4593,17 @@ export function ReplyInbox() {
   const [hiddenThrough,setHiddenThrough] = useState<Record<string,number>>({});
   const [replyReceipts,setReplyReceipts] = useState<Record<string,ReplyReceipt>>({});
   const [queueNotice,setQueueNotice] = useState<string|null>(null);
-  const [now, setNow] = useState(() => Date.now());
-  // Renters with a pickup/return within ±60 min — the pinned current-rental bar. Bump
-  // `_tick` each minute (via `now`) so the time-window query re-runs live.
-  const handoffs = useQuery(api.replyInbox.getImminentHandoffs, {
-    _tick: Math.floor(now / 60000),
-  }) as
-    | Array<{
-        thread_id: string | null;
-        account_slug?: string | null;
-        renter_name: string;
-        items: string[];
-        gear?: Array<{ name: string; qty: number; image_url: string | null }>;
-        kind: "pickup" | "return";
-        date: string;
-        time: string;
-        minutes_away: number;
-      }>
-    | undefined;
+  const [clock, setClock] = useState(() => ({ now: Date.now(), revision: 0 }));
+  const now = clock.now;
+  const handoffVisibility = useHandoffVisibility();
+  const handoffNow = clock.revision === handoffVisibility.revision
+    ? now : handoffVisibility.resumedAt;
+  useEffect(() => {
+    if (handoffVisibility.visible && clock.revision !== handoffVisibility.revision) {
+      setClock({ now: handoffVisibility.resumedAt, revision: handoffVisibility.revision });
+    }
+  }, [clock.revision, handoffVisibility.visible, handoffVisibility.revision, handoffVisibility.resumedAt]);
+  const { rows: handoffs, unavailable: handoffsUnavailable } = useHandoffWindow(handoffVisibility, handoffNow);
   const stateIds=[...new Set([...(queue??[]).map(t=>t.thread_id),...dbCinemaRows.map(t=>t.thread_id),...emailRows.map(t=>t.thread_id),...(handoffs??[]).flatMap(h=>h.thread_id?[h.thread_id]:[]),...(openId?[openId]:[])])].sort();
   const remoteHidden=useQuery(threadStateRef,{thread_ids:stateIds}) as Record<string,number|null>|undefined;
   const watermark=(id:string)=>Math.max(hiddenThrough[id]??-1,remoteHidden?.[id]??-1);
@@ -4669,9 +4664,9 @@ export function ReplyInbox() {
     };
   }, []);
   useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), 30_000);
+    const id = setInterval(() => setClock({ now: Date.now(), revision: handoffVisibility.revision }), 30_000);
     return () => clearInterval(id);
-  }, []);
+  }, [handoffVisibility.revision]);
 
   const onActed = (event:QueueEvent) => {
     if(event.kind==="replied") {
@@ -4920,6 +4915,7 @@ export function ReplyInbox() {
           className={`${styles.split} ${styles.withDock} ${styles.expandedChat}`}
         >
           <div className={styles.inbox}>
+            {handoffsUnavailable && <div role="status">Handoffs temporarily unavailable — reconnecting or refreshing.</div>}
             {currentHandoffs.length > 0 && (
               <div className={styles.handoffRail}>
                 <div className={styles.handoffIntro}>

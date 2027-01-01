@@ -3,7 +3,7 @@
 import { getFunctionName } from "convex/server";
 import { useCallback, useSyncExternalStore } from "react";
 import * as base from "./transport";
-export { usePaginatedQuery, useConvexAuth } from "./transport";
+export { usePaginatedQuery, useConvexAuth, useQuery_experimental, useConvexConnectionState } from "./transport";
 let revision = 0;
 const listeners = new Set<() => void>();
 const changed = () => { revision++; listeners.forEach(fn => fn()); };

@@ -57,6 +57,77 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
         );
       };
       await check("queue");
+      if (width === 390) {
+        // Exercise the real mounted widget with a fixture-only Convex transport.
+        // Notification events still open the thread while the rail is hidden.
+        await c.evaluate(`(()=>{
+          window.__qaVisibility="hidden";
+          Object.defineProperty(document,"visibilityState",{configurable:true,get:()=>window.__qaVisibility});
+          document.dispatchEvent(new Event("visibilitychange"));
+        })()`);
+        await pause(150);
+        assert.equal(await c.evaluate(`!!document.querySelector('[class*="handoffRail"]')`), false, "Hidden tab must skip the handoff rail query");
+        await c.evaluate(`window.dispatchEvent(new CustomEvent("rm-open-thread",{detail:"fixture-0"}))`);
+        await c.evaluate(`(()=>{window.__qaVisibility="visible";document.dispatchEvent(new Event("visibilitychange"));})()`);
+        await pause(250);
+        assert(await c.evaluate(`!!document.querySelector('[aria-label="Conversation with Marcus Lee"]')`), "Notification deep link must survive a hidden tab");
+        assert(await c.evaluate(`!!document.querySelector('[class*="handoffRail"]')`), "Handoff rail must return immediately after visibility resumes");
+        // A WebSocket-only reconnect must invalidate the old server clock, even without an online event.
+        const beforeReconnect = await c.evaluate(`window.__fixture.handoffTokens.at(-1)`);
+        await c.evaluate(`window.__fixture.connected=false;window.__fixture.changed()`);
+        await pause(100);
+        assert.equal(await c.evaluate(`!!document.querySelector('[class*="handoffRail"]')`), false, "Disconnected data must not be presented as confirmed");
+        await c.evaluate(`window.__fixture.connected=true;window.__fixture.changed()`);
+        await pause(200);
+        assert(await c.evaluate(`!!document.querySelector('[class*="handoffRail"]')`), "WebSocket reconnection restores handoffs");
+        assert.notEqual(await c.evaluate(`window.__fixture.handoffTokens.at(-1)`), beforeReconnect, "WebSocket reconnect must use a fresh token");
+        const beforeReactive = await c.evaluate(`window.__fixture.handoffTokens.at(-1)`);
+        await c.evaluate(`window.__fixture.reactiveAdvance=600000;window.__fixture.changed()`);
+        await pause(200);
+        assert.notEqual(await c.evaluate(`window.__fixture.handoffTokens.at(-1)`), beforeReactive, "A reactive result must acquire a new clock anchor");
+        assert(await c.evaluate(`!!document.querySelector('[class*="handoffRail"]')`), "Freshly reanchored rows remain visible");
+        await c.evaluate(`window.__fixture.reactiveAdvance=0;window.__fixture.changed()`);
+        await pause(200);
+        await c.evaluate(`window.__fixture.expiredHandoffs=true;window.__fixture.changed()`);
+        await pause(300);
+        assert.equal(await c.evaluate(`!!document.querySelector('[class*="handoffRail"]')`), false, "Expired data must not be displayed");
+        const expiredCount = await c.evaluate(`window.__fixture.handoffTokens.length`);
+        await pause(2200);
+        assert.equal(await c.evaluate(`window.__fixture.handoffTokens.length`), expiredCount + 1, "Expired response receives one delayed retry");
+        await c.evaluate(`window.__fixture.expiredHandoffs=false`);
+        await pause(4300);
+        assert(await c.evaluate(`!!document.querySelector('[class*="handoffRail"]')`), "Fresh data recovers automatically after repeated expired responses");
+        await c.evaluate(`window.__fixture.handoffError='network timeout';window.__fixture.changed()`);
+        await pause(200);
+        assert.equal(await c.evaluate(`!!document.querySelector('[class*="handoffRail"]')`), false, "Transient errors hide the rail");
+        await c.evaluate(`window.__fixture.handoffError=null`);
+        await pause(2200);
+        assert(await c.evaluate(`!!document.querySelector('[class*="handoffRail"]')`), "Transient failures recover after delayed retry");
+        await c.evaluate(`window.__fixture.handoffError='network timeout';window.__fixture.changed()`);
+        await pause(100);
+        await c.evaluate(`window.__qaVisibility='hidden';document.dispatchEvent(new Event('visibilitychange'))`);
+        const hiddenCount = await c.evaluate(`window.__fixture.handoffTokens.length`);
+        await pause(2200);
+        assert.equal(await c.evaluate(`window.__fixture.handoffTokens.length`), hiddenCount, "Hidden tab cancels scheduled retries");
+        await c.evaluate(`window.__fixture.handoffError=null;window.__qaVisibility='visible';document.dispatchEvent(new Event('visibilitychange'))`);
+        await pause(200);
+        assert(await c.evaluate(`!!document.querySelector('[class*="handoffRail"]')`), "Visibility resume recovers after retry cancellation");
+        await c.evaluate(`window.__fixture.handoffError='Unauthorized 503';window.__fixture.changed()`);
+        await pause(200);
+        const permanentCount = await c.evaluate(`window.__fixture.handoffTokens.length`);
+        await pause(2200);
+        assert.equal(await c.evaluate(`window.__fixture.handoffTokens.length`), permanentCount, "Permanent authorization errors must not retry");
+        await c.evaluate(`window.__fixture.handoffError=null;window.dispatchEvent(new Event('online'))`);
+        await pause(200);
+        await c.evaluate(`window.__fixture.missingHandoffWindow=true;window.__fixture.changed()`);
+        await pause(150);
+        assert(await c.evaluate(`!!document.querySelector('[class*="handoffRail"]')`), "Legacy endpoint remains usable during rollout");
+        await c.evaluate(`window.__fixture.missingHandoffWindow=false;window.__fixture.changed()`);
+        await pause(150);
+        await c.evaluate(`document.querySelector('[aria-label="Close conversation"]').click()`);
+        await pause(100);
+        await check("visibility-resume");
+      }
       await c.evaluate(
         `document.querySelector('[aria-label="pickup with Marcus Lee"]').click()`,
       );

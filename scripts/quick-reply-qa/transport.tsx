@@ -174,8 +174,8 @@ export function useQuery(ref, args) {
   if (name === "settings:get") return settings;
   if (name === "hygglo:listByThread") return messages;
   if (name === "hygglo_history:state") return window.__fixture.history?.[args.thread_id] ? {ready:true,count:window.__fixture.history[args.thread_id].length,error:null}:null;
-  if (name === "replyInbox:getImminentHandoffs")
-    return window.__fixture.handoffCases ?? [
+  if (name === "replyInbox:getImminentHandoffs" || name === "handoff_window:getImminentHandoffWindow") {
+    const handoffs = window.__fixture.handoffCases ?? [
       {
         thread_id: rows[0].thread_id,
         renter_name: names[0],
@@ -195,6 +195,17 @@ export function useQuery(ref, args) {
         minutes_away: -42,
       },
     ];
+    if (name === "replyInbox:getImminentHandoffs") return handoffs;
+    window.__fixture.handoffTokens ??= [];
+    if (!window.__fixture.handoffTokens.includes(args.refreshToken)) window.__fixture.handoffTokens.push(args.refreshToken);
+    const serverNow = Date.parse("2026-10-05T13:15:00Z") + (window.__fixture.reactiveAdvance ?? 0);
+    const candidates = handoffs.map((entry) => {
+      if (entry.date === "2026-10-05") return { account_slug: null, ...entry };
+      const minute = 14 * 60 + 15 + entry.minutes_away;
+      return { account_slug: null, ...entry, date: "2026-10-05", time: `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}` };
+    });
+    return { rows: candidates, serverNow, nextRequeryAt: serverNow + (window.__fixture.expiredHandoffs ? 1 : 900_000) };
+  }
   if (name === "canned_responses:list")
     return canned.filter((c) => c.account_slug === args.account_slug);
   if (name === "online_listings:list")
@@ -563,4 +574,15 @@ export function usePaginatedQuery(ref,args,options) {
 }
 export function useConvexAuth() {
   return { isAuthenticated: true, isLoading: false };
+}
+
+export function useQuery_experimental({query, args}: any) {
+  const data = useQuery(query, args);
+  if (args !== "skip" && getFunctionName(query) === "handoff_window:getImminentHandoffWindow" && window.__fixture.handoffError) return { status: "error", error: new Error(window.__fixture.handoffError) };
+  if (args !== "skip" && getFunctionName(query) === "handoff_window:getImminentHandoffWindow" && window.__fixture.missingHandoffWindow) return { status: "error", error: new Error("Could not find public function 'handoff_window:getImminentHandoffWindow'") };
+  return data === undefined ? { status: "pending" } : { status: "success", data };
+}
+export function useConvexConnectionState() {
+  useSyncExternalStore(subscribe, snapshot, snapshot);
+  return { isWebSocketConnected: window.__fixture.connected !== false };
 }

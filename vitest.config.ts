@@ -52,6 +52,8 @@ export default defineConfig({
       "src/lib/quick-reply-queue-state.test.ts",
       "src/lib/dashboard/layout-order.test.ts",
       "src/lib/dashboard/use-stable-query.test.ts",
+      "src/lib/dashboard/handoff-visibility.test.ts",
+      "src/lib/dashboard/use-handoff-window.test.ts",
       "src/lib/rental-calendar-time.test.ts",
       "src/lib/provider-return-evidence.test.ts",
       "convex/lib/replacement_sets.test.ts",
