@@ -261,6 +261,34 @@ describe("Manager shared stock claim authority", () => {
     expect(await f.send({ operation: "beginExecution", args: { ...execution, executionKey: "different-execution" } })).toMatchObject({ status: "request_conflict" });
   });
 
+  it("keeps the original booking in occupancy when rechecking an execution delta", async () => {
+    const f = fixture();
+    f.tables.items[0].qty = 3;
+    f.tables.reservations.push({
+      _id: "original-booking", _creationTime: 50, account_slug: "dbcinema_web",
+      hygglo_order_id: "booking-1", status: "confirmed", order_step: "APPROVED",
+      start_date: "2035-01-01", end_date: "2035-01-01",
+      resolved_items: [{ item_id: "camera", item_name_canonical: "Sony FX3", confidence: 1, qty: 1 }],
+    });
+    const acquired = await f.send(acquire("swap-race-delta", lines, "booking-1"));
+    expect(acquired).toMatchObject({ status: "confirmed", result: { state: "prepared" } });
+    const execution = { id: "swap-race-delta", fingerprint: acquired.result.fingerprint, executionKey: "swap-race-execution" };
+    expect(await f.send({ operation: "beginExecution", args: execution })).toMatchObject({ status: "confirmed" });
+    f.tables.reservations.push({
+      _id: "competing-booking", _creationTime: 51, account_slug: "other",
+      hygglo_order_id: "external-order", status: "confirmed", order_step: "APPROVED",
+      start_date: "2035-01-01", end_date: "2035-01-01",
+      resolved_items: [{ item_id: "camera", item_name_canonical: "Sony FX3", confidence: 1, qty: 2 }],
+    });
+    // Negative control: omitting the original booking recreates the old
+    // undercount, so the same capacity check would incorrectly pass.
+    const [original] = f.tables.reservations.splice(0, 1);
+    expect(await f.send({ operation: "checkExecution", args: execution })).toMatchObject({ status: "confirmed" });
+    f.tables.reservations.unshift(original);
+    expect(await f.send({ operation: "checkExecution", args: execution })).toEqual({ status: "capacity_conflict" });
+    expect(f.tables.dbcinema_shared_stock_claims[0].status).toBe("execution_started");
+  });
+
   it("keeps the authority disabled by default and authenticates before calling its internal mutation", async () => {
     const route = http.lookup("/dbcinema/shared-stock", "POST")?.[0] as any;
     expect(route).toBeTruthy();
