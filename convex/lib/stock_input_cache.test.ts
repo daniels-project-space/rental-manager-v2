@@ -125,7 +125,9 @@ describe("atomic stock input cache", () => {
     f.tables.storefront_checkout_stock = [{ _id: "checkout", key: "website", receivedAt: 1000, rows: [{ bookingId: "hold", expiresAt: 2000 }] }];
     expect((await loadStockSources(f.context())).checkoutHolds).toHaveLength(1);
     vi.setSystemTime(2001); expect((await loadStockSources(f.context())).checkoutHolds).toHaveLength(0);
-    vi.stubEnv("REQUIRE_WEBSITE_STOCK_HOLDS_SYNC", "true"); vi.setSystemTime(182000);
+    vi.stubEnv("REQUIRE_WEBSITE_STOCK_HOLDS_SYNC", "true"); vi.setSystemTime(601000);
+    await expect(loadStockSources(f.context())).resolves.toBeDefined();
+    vi.setSystemTime(901001);
     await expect(loadStockSources(f.context())).rejects.toThrow("needs refresh");
   });
   it("preserves negotiated return and absolute website window index unions", async () => {
