@@ -28,6 +28,18 @@ import { getFunctionName } from "convex/server";
 const TOKEN = "fixture-token-0123456789abcdef0123456789abcdef";
 const DIGEST = createHash("sha256").update(TOKEN).digest("hex");
 const LEAK = "MUST NOT LEAK";
+// Preserve whole-JSON leak checks, while excluding just the exact timestamp
+// field verified by this fixture. Other numeric values and object keys remain
+// subject to the original substring checks.
+const COLLISION_TIMESTAMP = 1798840999893;
+function assertPrivateFixtureValuesAbsent(value: unknown): void {
+  const sanitized = structuredClone(value) as any;
+  if (sanitized?.freshness?.websiteHoldsReceivedAt === COLLISION_TIMESTAMP) {
+    sanitized.freshness.websiteHoldsReceivedAt = null;
+  }
+  const text = JSON.stringify(sanitized);
+  for (const sentinel of ["999", "888", "1234567"]) expect(text).not.toContain(sentinel);
+}
 const request = (body: unknown, token: string | null = TOKEN) => new Request("https://fixture.convex.site/hygglo-manager/stock-read", {
   method: "POST", headers: token ? { authorization: `Bearer ${token}`, "content-type": "application/json" } : { "content-type": "application/json" },
   body: typeof body === "string" ? body : JSON.stringify(body),
@@ -158,11 +170,15 @@ describe("POST /hygglo-manager/stock-read", () => {
 describe("internal read query", () => {
   const run = (args: any) => (read as any)._handler({ db: fakeDb(fixtureRows()) }, args);
   it("snapshot is account-scoped, complete for stock, and free of private data", async () => {
-    const value = await run({ op: "snapshot", account: "leo" });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(COLLISION_TIMESTAMP);
+    let value;
+    try { value = await run({ op: "snapshot", account: "leo" }); }
+    finally { clock.mockRestore(); }
+    expect(value.freshness.websiteHoldsReceivedAt).toBe(COLLISION_TIMESTAMP);
     expect(() => assertAllowlisted(value)).not.toThrow();
     const text = JSON.stringify(value);
-    expect(text).not.toContain(LEAK); expect(text).not.toContain("999"); expect(text).not.toContain("888");
-    expect(text).not.toContain("1234567"); expect(text).not.toContain("Diogo only listing");
+    expect(text).not.toContain(LEAK); expect(text).not.toContain("Diogo only listing");
+    assertPrivateFixtureValuesAbsent(value);
     expect(value.listings.map((l: any) => l.productId)).toEqual([101]);
     expect(value.listings[0]).toMatchObject({ components: [{ masterItemId: "cam", qty: 1 }], mappingComplete: true, mappingGaps: null, kitContents: ["3x batteries", "128GB card"], priceTiers: [{ days: 1, pricePerDay: 80 }, { days: 3, pricePerDay: 66.67 }] });
     const cam = value.items.find((i: any) => i.masterItemId === "cam"), lens = value.items.find((i: any) => i.masterItemId === "lens");
@@ -182,6 +198,14 @@ describe("internal read query", () => {
     const otherAccount = await run({ op: "quote", account: "leo", start: "2027-01-05", end: "2027-01-06", lines: [{ productId: 202, qty: 1 }] });
     expect(otherAccount.lines[0].found).toBe(false); expect(otherAccount.basketAvailable).toBeNull();
     expect(JSON.stringify([free, busy, blackout, otherAccount])).not.toContain(LEAK);
+  });
+  it("detects fixture private amounts and order ids without mistaking a timestamp for one", () => {
+    expect(() => assertPrivateFixtureValuesAbsent({ freshness: { websiteHoldsReceivedAt: COLLISION_TIMESTAMP } })).not.toThrow();
+    for (const value of [999, 1999, 888, 1234567, "£999.00", "888", "order 1234567"]) {
+      expect(() => assertPrivateFixtureValuesAbsent({ nested: [{ value }] })).toThrow();
+    }
+    expect(() => assertPrivateFixtureValuesAbsent({ nested: { "order-1234567": true } })).toThrow();
+    expect(() => assertPrivateFixtureValuesAbsent({ otherTimestamp: COLLISION_TIMESTAMP })).toThrow();
   });
   it("booking returns only the named account's booking, without renter or money fields", async () => {
     const own = await run({ op: "booking", account: "leo", hyggloOrderId: "1234567" });
