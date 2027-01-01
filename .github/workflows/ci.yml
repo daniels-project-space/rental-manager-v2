@@ -52,6 +52,7 @@ jobs:
         run: |
           node scripts/deployment-inputs.mjs
           node --test scripts/deployment-impact.test.mjs scripts/backend-publisher.test.mjs .github/scripts/backup-to-r2.test.mjs
+          node --test scripts/renter-bot-lab-paused.test.mjs
       - name: Classify changed deployment inputs
         id: impact
         env:

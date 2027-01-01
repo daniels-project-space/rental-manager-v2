@@ -1,77 +1,95 @@
 "use client";
 
 import { useConvex } from "convex/react";
-import type { FunctionArgs, FunctionReference, FunctionReturnType } from "convex/server";
-import { useCallback, useEffect, useState } from "react";
+import { getFunctionName, makeFunctionReference, type FunctionArgs, type FunctionReference, type FunctionReturnType } from "convex/server";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { stableQueryArgsKey } from "./use-stable-query";
+import { startDashboardQuery } from "./query-lifecycle";
 
 const TTL_MS = 10 * 60 * 1000;
-const cache = new Map<string, { at: number; value: unknown }>();
+type Entry = { at: number; value: unknown };
+let caches = new WeakMap<object, Map<string, Entry>>();
 const listeners = new Set<() => void>();
 
-function cacheKey(query: FunctionReference<"query">, args: unknown): string {
-  const reference = query as FunctionReference<"query"> & {
-    _functionPath?: string;
-    _path?: string;
-    _name?: string;
-  };
-  const identity = reference._functionPath ?? reference._path ?? reference._name ?? "query";
-  return `${String(identity)}:${stableQueryArgsKey(args)}`;
+function clientCache(client: object): Map<string, Entry> {
+  let cache = caches.get(client);
+  if (!cache) { cache = new Map(); caches.set(client, cache); }
+  return cache;
+}
+
+export function dashboardQueryKey(query: FunctionReference<"query">, args: unknown): string {
+  return `${getFunctionName(query)}:${stableQueryArgsKey(args)}`;
 }
 
 /** Drop cached one-shot dashboard reads so the next render refetches. */
 export function refreshOnceQueries(): void {
-  cache.clear();
+  caches = new WeakMap();
   for (const listener of listeners) listener();
 }
 
-/**
- * One-shot Convex read with a 10-minute in-memory cache.
- * Slow dashboard panels use this so poller writes do not re-run ~45 subscriptions.
- */
+/** Clear private cached data when the dashboard session unmounts. */
+export function clearOnceQueryCache(): void {
+  caches = new WeakMap();
+}
+
+/** One-shot Convex read, scoped to the client, query and arguments. */
 export function useOnceQuery<Query extends FunctionReference<"query">>(
   query: Query,
   args: FunctionArgs<Query> | "skip",
 ): FunctionReturnType<Query> | undefined {
   const convex = useConvex();
   const skipped = args === "skip";
-  const key = skipped ? "skip" : cacheKey(query, args);
-  const cached = !skipped ? cache.get(key) : undefined;
+  const name = getFunctionName(query);
+  const key = skipped ? "skip" : dashboardQueryKey(query, args);
+  // Generated Convex references and argument objects can be recreated each render.
+  const stableQuery = useMemo(() => makeFunctionReference<"query">(name) as Query, [name]);
+  const stableArgs = useMemo(() => args, [key]);
+  const cached = !skipped ? clientCache(convex).get(key) : undefined;
   const fresh = cached && Date.now() - cached.at < TTL_MS ? cached.value : undefined;
-  const [data, setData] = useState<FunctionReturnType<Query> | undefined>(
-    fresh as FunctionReturnType<Query> | undefined,
-  );
+  const [state, setState] = useState<{ client: object; key: string; value?: FunctionReturnType<Query>; error?: Error }>({
+    client: convex, key, value: fresh as FunctionReturnType<Query> | undefined,
+  });
   const [generation, setGeneration] = useState(0);
 
   useEffect(() => {
-    const bump = () => setGeneration((n) => n + 1);
+    const bump = () => setGeneration(n => n + 1);
     listeners.add(bump);
-    return () => {
-      listeners.delete(bump);
-    };
+    return () => { listeners.delete(bump); };
   }, []);
 
   useEffect(() => {
-    if (skipped) {
-      setData(undefined);
-      return;
-    }
+    if (skipped) return;
+    const cache = clientCache(convex);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleRefresh = (at: number) => {
+      timer = setTimeout(() => setGeneration(n => n + 1), Math.max(1, TTL_MS - (Date.now() - at)));
+    };
     const hit = cache.get(key);
     if (hit && Date.now() - hit.at < TTL_MS) {
-      setData(hit.value as FunctionReturnType<Query>);
-      return;
+      setState({ client: convex, key, value: hit.value as FunctionReturnType<Query> });
+      scheduleRefresh(hit.at);
+      return () => { if (timer) clearTimeout(timer); };
     }
-    let cancelled = false;
-    void convex.query(query, args as FunctionArgs<Query>).then((value) => {
-      cache.set(key, { at: Date.now(), value });
-      if (!cancelled) setData(value);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [convex, query, key, skipped, generation, args]);
+    setState({ client: convex, key });
+    const cancel = startDashboardQuery(
+      () => convex.query(stableQuery, stableArgs as FunctionArgs<Query>),
+      value => {
+        const at = Date.now();
+        cache.set(key, { at, value });
+        setState({ client: convex, key, value });
+        scheduleRefresh(at);
+      },
+      error => setState({ client: convex, key, error }),
+    );
+    return () => { cancel(); if (timer) clearTimeout(timer); };
+  }, [convex, stableQuery, stableArgs, key, skipped, generation]);
 
-  return data;
+  if (skipped) return undefined;
+  if (state.client === convex && state.key === key) {
+    if (state.error) throw state.error;
+    return state.value;
+  }
+  return fresh as FunctionReturnType<Query> | undefined;
 }
 
 export function useRefreshOnceQueries(): () => void {
