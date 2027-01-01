@@ -341,6 +341,10 @@ describe("missed-revenue capacity reservation reads", () => {
               (filters[field] ??= []).push({ op: "eq", value });
               return builder;
             },
+            gt(field: string, value: unknown) {
+              (filters[field] ??= []).push({ op: "gt", value });
+              return builder;
+            },
             gte(field: string, value: unknown) {
               (filters[field] ??= []).push({ op: "gte", value });
               return builder;
@@ -354,9 +358,14 @@ describe("missed-revenue capacity reservation reads", () => {
             entries.every(({ op, value }) => {
               const cell = row[field];
               if (op === "eq") return cell === value;
-              if (cell === undefined) return false;
-              if (op === "gte") return cell >= (value as string | number);
-              return cell <= (value as string | number);
+              // Convex orders missing values before null and stored strings.
+              const cmp = cell === value ? 0
+                : cell === undefined ? -1 : value === undefined ? 1
+                : cell === null ? -1 : value === null ? 1
+                : cell < (value as string | number) ? -1 : 1;
+              if (op === "gt") return cmp > 0;
+              if (op === "gte") return cmp >= 0;
+              return cmp <= 0;
             })));
           const query = {
             withIndex(name: string, range?: (q: typeof builder) => unknown) {

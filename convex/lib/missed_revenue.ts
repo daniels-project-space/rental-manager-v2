@@ -139,12 +139,15 @@ async function tailDay(
   day: string,
   to: string,
 ): Promise<Doc<"reservations">[]> {
+  // Missing fields sort before strings in Convex. A missing pickup falls
+  // back to start, which the first index already reads with its own bound.
+  // Excluding missing pickups avoids rereading unrelated future starts.
   if (kind === "return") {
     const [byStart, byPickup] = await Promise.all([
       ctx.db.query("reservations").withIndex("by_status_return_start", (q) =>
         q.eq("status", "confirmed").eq("return_date", day).lte("start_date", to)).collect(),
       ctx.db.query("reservations").withIndex("by_status_return_pickup", (q) =>
-        q.eq("status", "confirmed").eq("return_date", day).lte("pickup_date", to)).collect(),
+        q.eq("status", "confirmed").eq("return_date", day).gt("pickup_date", undefined).lte("pickup_date", to)).collect(),
     ]);
     return [...byStart, ...byPickup];
   }
@@ -152,7 +155,7 @@ async function tailDay(
     ctx.db.query("reservations").withIndex("by_status_open_end_start", (q) =>
       q.eq("status", "confirmed").eq("return_date", undefined).eq("end_date", day).lte("start_date", to)).collect(),
     ctx.db.query("reservations").withIndex("by_status_open_end_pickup", (q) =>
-      q.eq("status", "confirmed").eq("return_date", undefined).eq("end_date", day).lte("pickup_date", to)).collect(),
+      q.eq("status", "confirmed").eq("return_date", undefined).eq("end_date", day).gt("pickup_date", undefined).lte("pickup_date", to)).collect(),
   ]);
   return [...byStart, ...byPickup];
 }

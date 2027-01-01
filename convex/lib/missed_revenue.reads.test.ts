@@ -27,6 +27,9 @@ const INDEX_FIELDS: Record<string, string[]> = {
   by_status_open_end_pickup: ["status", "return_date", "end_date", "pickup_date"],
   by_status_start_date: ["status", "start_date"],
   by_status_pickup_date: ["status", "pickup_date", "start_date"],
+  by_account_obsolete_start: ["account_slug", "is_obsolete", "start_date"],
+  by_account_status_start_date: ["account_slug", "status", "start_date"],
+  by_account_created_at: ["account_id", "created_at"],
   by_is_obsolete_start_date: ["is_obsolete", "start_date"],
   by_created_at: ["created_at"],
   by_account_product: ["account_slug", "product_id"],
@@ -36,14 +39,16 @@ const INDEX_FIELDS: Record<string, string[]> = {
 
 function compareField(left: unknown, right: unknown) {
   if (left === right) return 0;
-  if (left == null) return -1;
-  if (right == null) return 1;
+  if (left === undefined) return -1;
+  if (right === undefined) return 1;
+  if (left === null) return -1;
+  if (right === null) return 1;
   return (left as string | number) < (right as string | number) ? -1 : 1;
 }
 
 type Read = { table: string; index: string; count: number; ids: string[] };
 
-function database(tables: Record<string, any[]>) {
+function database(tables: Record<string, any[]>, options: { previousTailRanges?: boolean } = {}) {
   const reads: Read[] = [];
   const db = {
     query(table: string) {
@@ -66,8 +71,16 @@ function database(tables: Record<string, any[]>) {
           index = name;
           const range = {
             eq(key: string, value: unknown) { filters.push((row) => row[key] === value); return range; },
-            gte(key: string, value: any) { filters.push((row) => row[key] !== undefined && row[key] >= value); return range; },
-            lte(key: string, value: any) { filters.push((row) => row[key] !== undefined && row[key] <= value); return range; },
+            gt(key: string, value: any) {
+              // Reproduce the pre-fix tail ranges for full-result parity.
+              if (!(options.previousTailRanges && value === undefined && [
+                "by_status_return_start", "by_status_return_pickup",
+                "by_status_open_end_start", "by_status_open_end_pickup",
+              ].includes(index))) filters.push((row) => compareField(row[key], value) > 0);
+              return range;
+            },
+            gte(key: string, value: any) { filters.push((row) => compareField(row[key], value) >= 0); return range; },
+            lte(key: string, value: any) { filters.push((row) => compareField(row[key], value) <= 0); return range; },
           };
           build?.(range);
           return query;
@@ -291,6 +304,82 @@ function legacyResult(fixture: ReturnType<typeof largeFixture>, confirmed: any[]
 afterEach(() => { vi.useRealTimers(); });
 
 describe("all-accounts 90-day missed revenue reads", () => {
+  it("models Convex index ordering for absent, null and string values", async () => {
+    const { db } = database({ reservations: [
+      { _id: "missing", status: "confirmed", return_date: "2026-10-10" },
+      { _id: "null", status: "confirmed", return_date: "2026-10-10", pickup_date: null },
+      { _id: "before", status: "confirmed", return_date: "2026-10-10", pickup_date: "2026-09-01" },
+      { _id: "after", status: "confirmed", return_date: "2026-10-10", pickup_date: "2026-10-01" },
+    ] });
+    const query = () => db.query("reservations").withIndex("by_status_return_pickup", (q: any) =>
+      q.eq("status", "confirmed").eq("return_date", "2026-10-10").lte("pickup_date", "2026-09-30"));
+    expect((await query().collect()).map((row: any) => row._id)).toEqual(["missing", "null", "before"]);
+    const defined = await db.query("reservations").withIndex("by_status_return_pickup", (q: any) =>
+      q.eq("status", "confirmed").eq("return_date", "2026-10-10").gt("pickup_date", undefined).lte("pickup_date", "2026-09-30")).collect();
+    expect(defined.map((row: any) => row._id)).toEqual(["null", "before"]);
+  });
+
+  it("keeps cross-account overlaps while skipping future rows with missing pickup", async () => {
+    const base = { status: "confirmed", is_obsolete: false, _creationTime: 1 };
+    const reservations = [
+      { ...base, _id: "return-missing", account_slug: "leo", start_date: "2026-09-01", return_date: "2026-10-10" },
+      { ...base, _id: "return-null", account_slug: "dbcinema", start_date: "2026-09-02", pickup_date: null, return_date: "2026-10-10" },
+      { ...base, _id: "return-negotiated", account_slug: "diogo", start_date: "2026-10-05", pickup_date: "2026-09-10", return_date: "2026-10-10" },
+      { ...base, _id: "return-pickup-only", account_slug: "dbcinema_web", pickup_date: "2026-09-11", return_date: "2026-10-10" },
+      { ...base, _id: "return-after", account_slug: "leo", start_date: "2026-09-01", pickup_date: "2026-10-01", return_date: "2026-10-10" },
+      { ...base, _id: "return-future-missing", account_slug: "leo", start_date: "2026-10-02", return_date: "2026-10-10" },
+      { ...base, _id: "end-missing", account_slug: "diogo", start_date: "2026-09-03", end_date: "2026-10-11" },
+      { ...base, _id: "end-negotiated", account_slug: "dbcinema_web", start_date: "2026-10-05", pickup_date: "2026-09-12", end_date: "2026-10-11" },
+      { ...base, _id: "end-future-missing", account_slug: "dbcinema", start_date: "2026-10-02", end_date: "2026-10-11" },
+    ];
+    const { db, reads } = database({ reservations });
+    const rows = await confirmedForDemandWindow({ db } as any, "2026-09-01", "2026-09-30");
+    const previous = database({ reservations }, { previousTailRanges: true });
+    const previousRows = await confirmedForDemandWindow({ db: previous.db } as any, "2026-09-01", "2026-09-30");
+    expect(rows.map((row) => row._id)).toEqual(previousRows.map((row) => row._id));
+    expect(rows.map((row) => String(row._id)).sort()).toEqual([
+      "end-missing", "end-negotiated", "return-missing", "return-negotiated", "return-null", "return-pickup-only",
+    ]);
+    const tailReads = reads.filter((read) => read.index === "by_status_return_pickup" || read.index === "by_status_open_end_pickup");
+    expect(tailReads.flatMap((read) => read.ids)).not.toContain("return-future-missing");
+    expect(tailReads.flatMap((read) => read.ids)).not.toContain("end-future-missing");
+    expect(tailReads.flatMap((read) => read.ids)).not.toContain("return-missing");
+    expect(tailReads.flatMap((read) => read.ids)).not.toContain("end-missing");
+  });
+
+  it("preserves every result field for 30/90 days across all account scopes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const fixture = largeFixture();
+    const tables = {
+      reservations: fixture.reservations,
+      items: fixture.items,
+      hygglo_product_context: fixture.products,
+      hygglo_products: [],
+      online_listings: fixture.listings,
+      listing_resolution_override: fixture.overrides,
+      hygglo_product_index: [],
+      denial_records: fixture.denials,
+      accounts: ACCOUNTS.map((slug, index) => ({ _id: index === 0 ? "acc" : `acc-${slug}`, slug })),
+      pricing_catalog: [],
+    };
+    for (const account of [null, ...ACCOUNTS]) {
+      for (const days of [30, 90]) {
+        const previous = database(tables, { previousTailRanges: true });
+        const optimized = database(tables);
+        const expected = await computeMissedRevenue({ db: previous.db } as any, account, days);
+        const actual = await computeMissedRevenue({ db: optimized.db } as any, account, days);
+        expect(actual, `scope ${account ?? "all"}, ${days} days`).toEqual(expected);
+        const readCount = (reads: Read[]) => reads.filter((read) => read.table === "reservations").reduce((n, read) => n + read.count, 0);
+        expect(readCount(optimized.reads)).toBeLessThanOrEqual(readCount(previous.reads));
+        if (account === null && days === 90) {
+          console.log(JSON.stringify({ previousReservationReads: readCount(previous.reads), optimizedReservationReads: readCount(optimized.reads) }));
+          expect(readCount(optimized.reads)).toBeLessThan(readCount(previous.reads));
+        }
+      }
+    }
+  });
+
   it("matches the live computation and skips future confirmed rows", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
