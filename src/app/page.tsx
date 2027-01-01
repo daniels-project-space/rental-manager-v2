@@ -31,10 +31,10 @@ import { CalendarStrip } from "@/components/dashboard/CalendarStrip";
 import { CalendarOverlayProvider } from "@/lib/dashboard/calendar-overlay-context";
 
 function DashboardStatsNotice() {
-  const { data, error, refresh } = useDashboardHome();
+  const { data, error, retrying, refresh } = useDashboardHome();
   if (!error) return null;
   return <div role="status" className="mx-auto max-w-[1440px] px-4 pt-3 text-sm text-amber-300">
-    Dashboard statistics could not be refreshed.{data ? " Showing the last available values." : ""} Retrying automatically.
+    Dashboard statistics could not be refreshed.{data ? " Showing the last available values." : ""} {retrying ? "Retrying automatically." : "Automatic retries stopped."}
     <button type="button" className="ml-2 underline" onClick={refresh}>Try again</button>
   </div>;
 }

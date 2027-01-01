@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { anyApi } from "convex/server";
 import { dashboardQueryKey, refreshOnceQueries } from "./use-once-query";
 import { startDashboardQuery, startDashboardRefresh } from "./query-lifecycle";
+import { dashboardRetryDelay } from "./retry-policy";
 
 describe("one-shot dashboard query cache", () => {
   afterEach(() => vi.useRealTimers());
@@ -57,5 +58,23 @@ describe("one-shot dashboard query cache", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(refresh).toHaveBeenCalledOnce();
     cancel(); expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("backs off transient failures and stops automatic retries for permission errors or after three retries", async () => {
+    vi.useFakeTimers();
+    expect([0, 1, 2, 3].map(n => dashboardRetryDelay(new Error("unavailable"), n))).toEqual([60_000, 120_000, 240_000, null]);
+    expect(dashboardRetryDelay(new Error("Permission denied"), 0)).toBeNull();
+    const success = vi.fn(), failure = vi.fn(), refresh = vi.fn();
+    const stopPermission = startDashboardRefresh(() => Promise.reject(new Error("Unauthenticated")), success, failure, refresh);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failure).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    stopPermission();
+    const stopExhausted = startDashboardRefresh(() => Promise.reject(new Error("unavailable")), success, failure, refresh, 3);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failure).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(refresh).not.toHaveBeenCalled();
+    stopExhausted();
   });
 });
