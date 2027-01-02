@@ -61,6 +61,7 @@ import { londonToday } from "./lib/effectiveDates";
  * `replyInbox_actions.ts`.
  */
 import { query, mutation, internalQuery, internalMutation, internalQueryOf } from "./owner_functions";
+import { WebsiteStockFreshnessError } from "./lib/website_stock_freshness";
 import type { QueryCtx } from "./_generated/server";
 import { v } from "convex/values";
 import { draftEvidenceValidator } from "./lib/renter_draft_evidence";
@@ -2681,14 +2682,23 @@ export const getPendingReviewAvailability = query({
     const starts = dated.map((row) => row.pickup_date ?? row.start_date!).sort();
     const ends = dated.map((row) => row.return_date ?? row.end_date ?? row.start_date!).sort();
     const window: StockDateWindow = { start_date: starts[0], end_date: ends[ends.length - 1] };
-    const availabilityContext = await loadAvailCtx(ctx, false, window);
-    await extendAvailabilityMappings(ctx, availabilityContext, dated);
-    const availabilityByThread = new Map(dated.map((row) => [
-      row.hygglo_order_id!, computeAvailability(row, availabilityContext),
-    ]));
-    return uniqueThreadIds.map((thread_id) => ({
-      thread_id,
-      availability: availabilityByThread.get(thread_id) ?? null,
-    }));
+    try {
+      const availabilityContext = await loadAvailCtx(ctx, false, window);
+      await extendAvailabilityMappings(ctx, availabilityContext, dated);
+      const availabilityByThread = new Map(dated.map((row) => [
+        row.hygglo_order_id!, computeAvailability(row, availabilityContext),
+      ]));
+      return uniqueThreadIds.map((thread_id) => ({
+        thread_id,
+        availability: availabilityByThread.get(thread_id) ?? null,
+      }));
+    } catch (error) {
+      if (!(error instanceof WebsiteStockFreshnessError)) throw error;
+      return uniqueThreadIds.map((thread_id) => ({
+        thread_id,
+        availability: null,
+        stock_snapshot_stale: true,
+      }));
+    }
   },
 });
