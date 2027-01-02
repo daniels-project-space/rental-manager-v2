@@ -9,6 +9,7 @@
  *   → cutout (Replicate) + compose → store PNG in R2 → { ok, key, bytes }
  */
 import "server-only";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import { renderFromSource } from "@/lib/render/compose";
 import { putPng } from "@/mastra/lib/r2-client";
@@ -28,6 +29,17 @@ function slug(s: string): string {
 }
 
 export async function POST(req: Request) {
+  const expected = process.env.LISTING_RENDER_SERVICE_TOKEN;
+  if (!expected || expected.length < 32) {
+    return NextResponse.json({ ok: false, error: "render_service_unavailable" }, { status: 503 });
+  }
+  const authorization = req.headers.get("authorization") ?? "";
+  const provided = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
+  const actualHash = createHash("sha256").update(provided).digest();
+  const expectedHash = createHash("sha256").update(expected).digest();
+  if (!provided || !timingSafeEqual(actualHash, expectedHash)) {
+    return NextResponse.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  }
   const body = (await req.json().catch(() => ({}))) as {
     account?: string;
     sourceImageUrl?: string;
