@@ -42,7 +42,7 @@
  * set it in BOTH places — otherwise the clock and the task disagree about what
  * "due" means and the task silently discards runs the clock paid to enqueue.
  */
-import { internalAction } from "./_generated/server";
+import { internalAction, internalQuery } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { hyggloPollMode } from "../src/lib/quiet-hours";
 import {
@@ -101,8 +101,33 @@ async function enqueuePoll(mode: "full" | "operational"): Promise<{ ok: boolean;
 }
 
 /**
- * Runs every 2 minutes (see `convex/crons.ts`). Cheap by construction: the
- * common case is an early return after zero or two indexed reads.
+ * Fetches only the state needed for the poll cadence with two bounded database reads.
+ */
+export const readPollingState = internalQuery({
+  args: {},
+  handler: async (ctx) => {
+    const [settings, previous] = await Promise.all([
+      ctx.db.query("settings").first(),
+      ctx.db
+        .query("sync_state")
+        .withIndex("by_source", (q) => q.eq("source", "hygglo_poller"))
+        .first()
+        .catch((err) => {
+          console.error("[sync_state.get] Unexpected error:", err);
+          return null;
+        }),
+    ]);
+    return {
+      pollingIntervalMs: settings?.polling_interval_ms,
+      lastRunAt: previous?.lastRunAt ?? null,
+      storedQuietStreak: previous?.quietStreak,
+    };
+  },
+});
+
+/**
+ * Runs every 15 minutes (see `convex/crons.ts`). The common case exits after
+ * the active-window check and one compact state query.
  */
 export const tickPollClock = internalAction({
   args: {},
@@ -117,23 +142,20 @@ export const tickPollClock = internalAction({
       return { invoked: false, reason: "outside_poll_active_window" };
     }
 
-    // ── Gate B — local Convex reads only, still no network ─────────────
-    const [settings, previous] = await Promise.all([
-      ctx.runQuery(internal.settings.__service_get, {}),
-      ctx.runQuery(internal.sync_state.__service_get, { source: "hygglo_poller" }),
-    ]);
-
-    const { effectiveIntervalMs, quietStreak } = resolveEffectivePollInterval(
-      (settings as { polling_interval_ms?: number } | null)?.polling_interval_ms,
-      (previous as { quietStreak?: number } | null)?.quietStreak,
+    // ── Gate B — one compact local Convex query, still no network ──────
+    const { pollingIntervalMs, lastRunAt, storedQuietStreak } = await ctx.runQuery(
+      internal.poll_clock.readPollingState,
+      {},
     );
-    const lastRunAt = (previous as { lastRunAt?: number } | null)?.lastRunAt ?? null;
+    const { effectiveIntervalMs, quietStreak } = resolveEffectivePollInterval(
+      pollingIntervalMs,
+      storedQuietStreak,
+    );
     const now = Date.now();
     const elapsedMs = lastRunAt === null ? null : now - lastRunAt;
 
     if (!isPollIntervalElapsed(lastRunAt, now, effectiveIntervalMs)) {
-      // The whole point: this branch costs two Convex reads instead of a
-      // billed Trigger.dev run that would have returned `skipped`.
+      // This avoids enqueueing a billed Trigger.dev run that would return `skipped`.
       return {
         invoked: false,
         reason: "configured_interval_not_elapsed",

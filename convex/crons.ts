@@ -141,7 +141,7 @@ crons.weekly(
 // exposed by NEXT_PUBLIC_CONVEX_URL so the dashboard reads the refreshed data.
 crons.cron(
   "hygglo poll clock",
-  "*/5 * * * *",
+  "*/15 * * * *",
   internal.poll_clock.tickPollClock,
   {},
 );
