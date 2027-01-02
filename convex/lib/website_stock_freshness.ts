@@ -2,6 +2,13 @@
 export const WEBSITE_STOCK_MAX_AGE_MS = 15 * 60_000;
 
 /** Fail closed when the authoritative website feed is missing or stale. */
+export class WebsiteStockFreshnessError extends Error {
+  constructor() {
+    super("Website checkout stock snapshot needs refresh; availability cannot be confirmed.");
+    this.name = "WebsiteStockFreshnessError";
+  }
+}
+
 export function assertWebsiteStockFresh(
   checkout: { receivedAt: number } | null | undefined,
   now = Date.now(),
@@ -13,6 +20,6 @@ export function assertWebsiteStockFresh(
     checkout.receivedAt > now + 60_000 ||
     now - checkout.receivedAt > WEBSITE_STOCK_MAX_AGE_MS
   ) {
-    throw Error("Website checkout stock snapshot needs refresh; availability cannot be confirmed.");
+    throw new WebsiteStockFreshnessError();
   }
 }

@@ -205,8 +205,9 @@ function PendingReviewPanel({ rentals, otherAccountNewBookingCount }: { rentals:
     threadIds.length ? { thread_ids: threadIds } : "skip") as Array<{
       thread_id: string;
       availability: { status: "available" | "conflict" | "unknown"; items: Array<{ name: string; requested: number; total_units: number; free: number; available: boolean | null }> } | null;
-    }> | undefined;
+    } & { stock_snapshot_stale?: boolean }> | undefined;
   const availabilityPending = threadIds.length > 0 && availabilityRows === undefined;
+  const availabilitySnapshotStale = availabilityRows?.some((row) => row.stock_snapshot_stale) ?? false;
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 30_000);
     return () => window.clearInterval(timer);
@@ -255,7 +256,8 @@ function PendingReviewPanel({ rentals, otherAccountNewBookingCount }: { rentals:
         </div>
       )}
       {!showAll && availabilityPending && <p className="text-[10px] text-slate-500">Checking live availability…</p>}
-      {!showAll && !availabilityPending && !availablePreview.length && openRentals.length > 0 && <p className="text-[10px] text-slate-500">No confirmed available bookings need a reply right now.</p>}
+      {availabilitySnapshotStale && <p className="text-[10px] text-amber-300" role="status">Website stock data needs refresh; availability is unconfirmed. Refresh the dashboard after the source sync runs.</p>}
+      {!showAll && !availabilityPending && !availabilitySnapshotStale && !availablePreview.length && openRentals.length > 0 && <p className="text-[10px] text-slate-500">No confirmed available bookings need a reply right now.</p>}
       {visibleRentals.length > 0 && <div className="space-y-1">
         {visibleRentals.map((rental) => (
           <button key={rental.thread_id} type="button" onClick={() => window.dispatchEvent(new CustomEvent("rm-open-thread", { detail: rental.thread_id }))}
@@ -446,10 +448,14 @@ function StatsGridDetails() {
         ),
       };
       if (rentalPendingReview) {
-        fallbackCards.pending_review = <PendingReviewPanel
-          rentals={rentalPendingReview.rentals}
-          otherAccountNewBookingCount={rentalPendingReview.other_account_new_booking_count}
-        />;
+        fallbackCards.pending_review = (
+          <WidgetErrorBoundary label="Bookings awaiting confirmation">
+            <PendingReviewPanel
+              rentals={rentalPendingReview.rentals}
+              otherAccountNewBookingCount={rentalPendingReview.other_account_new_booking_count}
+            />
+          </WidgetErrorBoundary>
+        );
       }
       return fallbackCards;
     }
@@ -541,10 +547,14 @@ function StatsGridDetails() {
       setExpandedId((prev) => (prev === id ? null : id));
 
     return {
-      pending_review: <PendingReviewPanel
-        rentals={livePendingReviewRentals}
-        otherAccountNewBookingCount={rentalPendingReview?.other_account_new_booking_count ?? 0}
-      />,
+      pending_review: (
+        <WidgetErrorBoundary label="Bookings awaiting confirmation">
+          <PendingReviewPanel
+            rentals={livePendingReviewRentals}
+            otherAccountNewBookingCount={rentalPendingReview?.other_account_new_booking_count ?? 0}
+          />
+        </WidgetErrorBoundary>
+      ),
       channel_response_rates: <ChannelResponseRateCard />,
       conversation_funnel: <ConversationFunnel compact />,
       active: (
