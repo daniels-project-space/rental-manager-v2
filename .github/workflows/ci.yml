@@ -83,6 +83,8 @@ jobs:
           sudo -E env PATH="$PATH" unshare -n sh -c 'ip link set lo up && RM_QA_MARKETING=1 node scripts/dashboard-layout-qa/run.cjs'
       - name: Guard London booking-time transcripts
         run: node scripts/check-booking-time-extractors.mjs
+      - name: Guard backend credential destination
+        run: node --test scripts/verify-backend-key.test.mjs
       - name: Verify the private main-branch backend credential
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_backend == true))
         run: node scripts/verify-backend-key.mjs
