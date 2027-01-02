@@ -24,6 +24,7 @@ export default defineConfig({
     environment: "node",
     globals: false,
     include: [
+      "src/app/api/render/route.test.ts",
       "convex/lib/checkout_delivery_quote.test.ts",
       "convex/lib/renter_stock_prompt.test.ts",
       "convex/lib/renter_bot_lab_alternative_snapshot.test.ts",
