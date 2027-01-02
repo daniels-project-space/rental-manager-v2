@@ -1822,17 +1822,17 @@ export const getStatsDrawerData = query({
       // weekly operational-loss snapshot expires. The older indexed complement
       // includes undated legacy rows (undefined sorts before strings), so old
       // bookings that failed later remain represented.
-      const recentObsoleteRes = await ctx.db
-        .query("reservations")
-        .withIndex("by_is_obsolete_start_date", (q) =>
-          q.eq("is_obsolete", true).gte("start_date", dashCutoff),
-        )
+      const recentObsoleteRes = await (accountSlug
+        ? ctx.db.query("reservations").withIndex("by_account_obsolete_start", (q) =>
+            q.eq("account_slug", accountSlug).eq("is_obsolete", true).gte("start_date", dashCutoff))
+        : ctx.db.query("reservations").withIndex("by_is_obsolete_start_date", (q) =>
+            q.eq("is_obsolete", true).gte("start_date", dashCutoff)))
         .collect();
-      const olderObsoleteRes = await ctx.db
-        .query("reservations")
-        .withIndex("by_is_obsolete_start_date", (q) =>
-          q.eq("is_obsolete", true).lt("start_date", dashCutoff),
-        )
+      const olderObsoleteRes = await (accountSlug
+        ? ctx.db.query("reservations").withIndex("by_account_obsolete_start", (q) =>
+            q.eq("account_slug", accountSlug).eq("is_obsolete", true).lt("start_date", dashCutoff))
+        : ctx.db.query("reservations").withIndex("by_is_obsolete_start_date", (q) =>
+            q.eq("is_obsolete", true).lt("start_date", dashCutoff)))
         .collect();
       allObsoleteRes = [...recentObsoleteRes, ...olderObsoleteRes];
       if (accountSlug) allObsoleteRes = allObsoleteRes.filter((r) => r.account_slug === accountSlug);
