@@ -9,9 +9,10 @@ import { confirmedForDemandWindow } from "./lib/missed_revenue";
 
 type FilterSet = Record<string, Array<{ op: string; value: unknown }>>;
 
-function makeEmptyContext(reservationRows: any[] = [], insuranceClaimRows: any[] = [], stockReviews: any[] = []) {
+function makeEmptyContext(reservationRows: any[] = [], insuranceClaimRows: any[] = [], stockReviews: any[] = [], options: { legacyWeeklyCutoff?: string } = {}) {
   const reservationReads: Array<{ index: string; filters: FilterSet }> = [];
   const collectedReads: Array<{ table: string; index: string; filters: FilterSet }> = [];
+  const reservationReturned: Array<{ index: string; filters: FilterSet; count: number }> = [];
   const db = {
     query(table: string) {
       let index = "table_scan";
@@ -57,12 +58,16 @@ function makeEmptyContext(reservationRows: any[] = [], insuranceClaimRows: any[]
           if (table === "insurance_claims") return insuranceClaimRows;
           if (table === "website_stock_review_alerts") return stockReviews;
           if (table !== "reservations") return [];
+          const legacyWeekly = index === "by_account_obsolete_start" && options.legacyWeeklyCutoff !== undefined &&
+            filters.start_date?.some(entry => entry.value === options.legacyWeeklyCutoff);
+          const compare = (a: any, b: any) => a === b ? 0 : a === undefined ? -1 : b === undefined ? 1 : a < b ? -1 : 1;
           const matches = reservationRows.filter((row) => Object.entries(filters).every(([field, entries]) =>
-            entries.every(({ op, value }) => op === "eq" ? row[field] === value
-              : op === "gte" ? row[field] >= (value as any)
-              : op === "lte" ? row[field] <= (value as any)
-              : op === "gt" ? row[field] > (value as any) : row[field] < (value as any)),
+            legacyWeekly && field === "account_slug" ? true : entries.every(({ op, value }) => op === "eq" ? row[field] === value
+              : op === "gte" ? compare(row[field], value) >= 0
+              : op === "lte" ? compare(row[field], value) <= 0
+              : op === "gt" ? compare(row[field], value) > 0 : compare(row[field], value) < 0),
           ));
+          reservationReturned.push({ index, filters: structuredClone(filters), count: matches.length });
           const dates = index.includes("pickup_date") ? ["pickup_date", "start_date"]
             : index.includes("return_date") ? ["return_date"]
             : index.includes("end_date") ? ["end_date"] : ["start_date"];
@@ -85,7 +90,7 @@ function makeEmptyContext(reservationRows: any[] = [], insuranceClaimRows: any[]
     },
     async get() { return null; },
   };
-  return { ctx: { db } as any, reservationReads, collectedReads };
+  return { ctx: { db } as any, reservationReads, collectedReads, reservationReturned };
 }
 
 describe("cached verification rows in Active Rentals", () => {
@@ -223,6 +228,49 @@ describe("owner Active Rentals Website booking groups", () => {
 });
 
 describe("getStatsDrawerData reservation read sharing", () => {
+  it.each([true, false])("keeps full scoped output and undated/old rows while reducing weekly reads (bypass=%s)", async bypass => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date("2027-01-02T12:00:00Z"));
+    try {
+      const when = Date.now() - 86_400_000;
+      const row = (id: string, account_slug: string, start_date: string | undefined, net: number, creation: number) => ({
+        _id: id, _creationTime: creation, account_slug, start_date, status: "cancelled", is_obsolete: true,
+        order_step: "CANCELED", hygglo_order_id: id, hygglo_system_signal: "renter_cancelled",
+        obsolete_at: when, net_to_owner_gbp: net,
+      });
+      const rows = [
+        row("leo-recent", "leo", "2026-03-01", 10, 1),
+        row("leo-boundary", "leo", "2026-01-02", 20, 2),
+        row("leo-old", "leo", "2025-12-31", 30, 3),
+        row("leo-undated", "leo", undefined, 40, 4),
+        row("other-recent", "diogo", "2026-03-01", 100, 5),
+        row("other-old", "dbcinema", "2024-12-31", 200, 6),
+        row("other-undated", "diogo", undefined, 300, 7),
+      ];
+      const candidate = makeEmptyContext(rows);
+      // Simulate the old global indexes + post-filter at the real handler's
+      // weekly read boundary; all other paths and returned objects are shared.
+      const legacy = makeEmptyContext(rows, [], [], { legacyWeeklyCutoff: "2026-01-02" });
+      const args = { accountSlug: "leo", _bypassMv: bypass };
+      const actual = await (getStatsDrawerData as any)._handler(candidate.ctx, args);
+      const expected = await (getStatsDrawerData as any)._handler(legacy.ctx, args);
+      expect(actual).toEqual(expected);
+      expect(actual.missed_revenue.operational_losses).toMatchObject({ renter_cancelled_pending_count: 4, expected_rent_lost_gbp: 100 });
+      const weekly = (f: typeof candidate) => f.reservationReturned.filter(read =>
+        read.index === "by_account_obsolete_start" && read.filters.start_date?.some(entry => entry.value === "2026-01-02"));
+      expect(weekly(candidate)).toHaveLength(2);
+      expect(weekly(candidate).reduce((n, read) => n + read.count, 0)).toBe(4);
+      expect(weekly(legacy).reduce((n, read) => n + read.count, 0)).toBe(7);
+      expect(weekly(candidate).map(read => read.filters.start_date[0].op)).toEqual(["gte", "lt"]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("retains global weekly reads for the all-account view", async () => {
+    const f = makeEmptyContext();
+    await (getStatsDrawerData as any)._handler(f.ctx, { accountSlug: null, _bypassMv: true });
+    const weekly = f.reservationReads.filter(read => read.index === "by_is_obsolete_start_date" && read.filters.is_obsolete?.some(entry => entry.value === true));
+    expect(weekly.some(read => read.filters.start_date?.some(entry => entry.op === "gte"))).toBe(true);
+    expect(weekly.some(read => read.filters.start_date?.some(entry => entry.op === "lt"))).toBe(true);
+  });
   it.each([null, "dbcinema"] as const)("reads each %s reservation once by its effective date", async (accountSlug) => {
     const { ctx, reservationReads } = makeEmptyContext();
 
