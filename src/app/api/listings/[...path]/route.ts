@@ -34,7 +34,6 @@ import {
 } from "@/lib/hygglo/listings";
 import { getR2 } from "@/mastra/lib/r2-client";
 import { GetObjectCommand } from "@aws-sdk/client-s3";
-import { renderFromSource } from "@/lib/render/compose";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -150,16 +149,12 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ path: stri
   }
 
   try {
-    // Resolve the rendered image: from R2, or render it now from a source URL.
+    // The source-image paid renderer is unavailable until it has a safe admission boundary.
     let pngBytes: Buffer;
     if (body.r2Key) {
       pngBytes = await r2Bytes(body.r2Key);
     } else if (body.sourceImageUrl) {
-      pngBytes = await renderFromSource({
-        account: body.renderBrand ?? account,
-        sourceImageUrl: body.sourceImageUrl,
-        title: body.name,
-      });
+      return fail("source_image_render_unavailable", 503);
     } else {
       return fail("create requires r2Key or sourceImageUrl for the image", 400);
     }

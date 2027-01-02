@@ -299,6 +299,7 @@ export default defineConfig({
       "src/trigger/catalog-sync.map.test.ts",
       "src/lib/hygglo-write.test.ts",
       "src/lib/hygglo/listings.test.ts",
+      "src/app/api/listings/listing-paid-render.guard.test.ts",
       "src/lib/chat/dashboard-tools.schema.test.ts",
       "src/lib/renter-bot-policy.test.ts",
       "src/lib/renter-bot-output.test.ts",
