@@ -384,17 +384,12 @@ export const admin_getDerivationBatch = query({
   ): Promise<{ targets: DerivationTargetOut[]; inventory: InventoryRow[] }> => {
     const cap = Math.max(1, Math.min(limit ?? 20, 100));
     const wantForce = !!force;
-    const inventory = projectInventoryRows(await ctx.db.query("items").collect());
-
-    // Existing pool rows — cheap projection used both for the on-demand
-    // path (skip cache hits) and the cron path (skip already-derived).
-    const allPool = await ctx.db.query("listing_info_pool").collect();
-    const poolByKey = new Map<string, { hash: string }>();
-    for (const r of allPool) {
-      poolByKey.set(`${r.account_slug}#${r.product_id}`, {
-        hash: r.source_title_hash,
-      });
-    }
+    const inventory = projectInventoryRows(
+      await ctx.db
+        .query("items")
+        .withIndex("by_status", (q) => q.eq("status", "active"))
+        .collect(),
+    );
 
     // ── On-demand path ─────────────────────────────────────────────────
     // Used by poll-hygglo + UI re-derive button. Caller knows the exact
@@ -452,6 +447,17 @@ export const admin_getDerivationBatch = query({
     }
 
     // ── Cron path ──────────────────────────────────────────────────────
+    // Only the cron path needs the complete pool projection to find stale
+    // and missing derivations. On-demand callers have explicit target keys
+    // and return above without scanning this table.
+    const allPool = await ctx.db.query("listing_info_pool").collect();
+    const poolByKey = new Map<string, { hash: string }>();
+    for (const r of allPool) {
+      poolByKey.set(`${r.account_slug}#${r.product_id}`, {
+        hash: r.source_title_hash,
+      });
+    }
+
     // Scan recent reservations to find active distinct (account, product_id)
     // pairs, then return the ones either missing or with empty hash
     // (forceReDerive marker). Mirrors the old listActiveDistinctProducts +
